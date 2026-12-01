@@ -12,6 +12,7 @@ import { isChartExplorerTimeframe } from "@/domain/chart-explorer";
 import { getDailyTabWorkspace, type DailyTabWorkspace } from "@/server/daily-tab-workspace";
 import { headers } from "next/headers";
 import { isChartLabLocalHost } from "@/server/chart-lab-local";
+import { getPreviousCandidateTrackingPreview, isPreviousCandidateTrackingPreviewEnabled } from "@/server/previous-candidate-tracking";
 
 export type DailyTabPageProps = Readonly<{
   params: Promise<{ date: string }>;
@@ -30,6 +31,7 @@ export default async function DailyTabPage({ params, searchParams }: DailyTabPag
   if (!isBusinessDate(date)) notFound();
   const requestHeaders = await headers();
   const chartLabEnabled = isChartLabLocalHost(requestHeaders.get("host"), requestHeaders.get("x-forwarded-host"));
+  const candidateTrackingEnabled = isPreviousCandidateTrackingPreviewEnabled(requestHeaders.get("host"), requestHeaders.get("x-forwarded-host"));
   const selectedStockCode = typeof query.stock === "string" ? query.stock : null;
   let workspace: DailyTabWorkspace;
   try {
@@ -39,13 +41,14 @@ export default async function DailyTabPage({ params, searchParams }: DailyTabPag
   }
   const panelParams = Promise.resolve({ date });
   const panelQuery = Promise.resolve(query);
+  const previousCandidateTracking = candidateTrackingEnabled ? getPreviousCandidateTrackingPreview(date) : null;
   const chartSymbol = typeof query.symbol === "string" ? query.symbol : Array.isArray(query.symbol) ? query.symbol[0] ?? "" : "";
   const initialSymbol = chartSymbol || selectedStockCode || workspace.candidates?.rows[0]?.stock_code || "";
   const chartTimeframe = isChartExplorerTimeframe(query.timeframe) ? query.timeframe : "1d";
 
   return <DailyTabPanels
-    main={<MainPanel params={panelParams} workspace={workspace} />}
-    watch={<CandidatePanel params={panelParams} searchParams={panelQuery} workspace={workspace} />}
+    main={<MainPanel params={panelParams} workspace={workspace} tracking={previousCandidateTracking} />}
+    watch={<CandidatePanel params={panelParams} searchParams={panelQuery} workspace={workspace} tracking={previousCandidateTracking} />}
     stock={<StockPanel params={panelParams} searchParams={panelQuery} workspace={workspace} />}
     chart={chartLabEnabled ? <ChartExplorerPanel businessDate={date} initialSymbol={initialSymbol} initialTimeframe={chartTimeframe} /> : null}
   />;

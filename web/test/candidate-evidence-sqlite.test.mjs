@@ -41,6 +41,7 @@ test("candidate evidence preserves stored cohort order and drives latest-date-on
     addSummaryRow("2026-10-12", "000001", "삼성전자", 2, "증권사 A (1), 증권사 B (1)", 120000, 130000, "매수");
     addSummaryRow("2026-10-12", "000002", "SK하이닉스", 2, "증권사 A (1)");
     addSummaryRow("2026-10-12", "000003", "NAVER", 3, "증권사 A (1), 증권사 B (1)", 150000, null, "N/A");
+    addSummaryRow("2026-10-12", "000004", "테스트종목", 1, "증권사 A (1)");
     addSummaryRow("2026-10-08", "000001", "삼성전자", 2, "증권사 A (1)");
     addSummaryRow("2026-10-08", "000002", "SK하이닉스", 2, "증권사 A (1)");
 
@@ -61,6 +62,7 @@ test("candidate evidence preserves stored cohort order and drives latest-date-on
     addReportRow("2026-10-12", "000003", "NAVER", "NAVER 기업 검색 서비스 전망", "증권사 A", 150000, "c-1");
     addReportRow("2026-10-12", "000003", "NAVER", "NAVER 사업 실적 전망", "증권사 B", null, "c-2");
     addReportRow("2026-10-12", "000003", "NAVER", "NAVER 시장 분석", "증권사 A", null, "c-3");
+    addReportRow("2026-10-12", "000004", "테스트종목", "자료 확인 대상", "증권사 A", null, "d-1");
 
     const addMarket = database.prepare("INSERT INTO stock_market_daily VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
     addMarket.run("2026-10-12", "000001", "삼성전자", "KOSPI", null, 125000, null, 1.2, null, null, null, 1000, 50000000, null, null, "2026-10-12T20:00:00+09:00", "toss_openapi");
@@ -86,7 +88,11 @@ test("candidate evidence preserves stored cohort order and drives latest-date-on
     database.prepare("INSERT INTO news_intelligence_runs VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)").run(
       "run-b", "2026-10-12", "SK하이닉스", "000002", "[]", "fixture", 20, 1, 0, 1, 1, 1, "{}", "[]", "2026-10-12T10:00:00+09:00",
     );
-    database.prepare("INSERT INTO report_linked_news_evidence VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)").run(
+    database.prepare("INSERT INTO news_intelligence_runs VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)").run(
+      "run-a-incomplete", "2026-10-12", "삼성전자", "000001", "[]", "fixture", 20, 0, 0, 2, 1, 0, "{}", '["timeout"]', "2026-10-12T09:30:00+09:00",
+    );
+    const addNews = database.prepare("INSERT INTO report_linked_news_evidence VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
+    addNews.run(
       "run-b", "e-b", "2026-10-12", "000002", "SK하이닉스", 1, "[\"b-1\"]", 1, 0, null,
       1, "2026-10-12", 1000000, 1, "mainnews", "SK하이닉스 공급 계약 체결",
       "장기 공급 계약을 체결했습니다.", "테스트 뉴스", "2026-10-12T09:30:00+09:00",
@@ -96,8 +102,49 @@ test("candidate evidence preserves stored cohort order and drives latest-date-on
       "https://example.test/sk-contract", "independent", "fixture_verified",
     );
     database.prepare("INSERT INTO operation_events VALUES (?, ?, ?, ?, ?, ?, ?)").run(
-      1, "2026-10-12T09:00:00+09:00", "poll-news", "scheduled-collect", "success", "2026-10-12", "target_stock_codes=000002,000001,999999",
+      1, "2026-10-12T10:01:00+09:00", "poll-news", "scheduled-collect", "success", "2026-10-12", "target_stock_codes=000002,000001,999999",
     );
+    database.prepare("INSERT INTO operation_events VALUES (?, ?, ?, ?, ?, ?, ?)").run(
+      2, "2026-10-12T09:30:00+09:00", "poll-news", "scheduled-collect", "failed", "2026-10-12", "target_stock_codes=000003; error=fixture failure",
+    );
+    database.exec("SAVEPOINT tracking_adverse");
+    for (const [key, relevance, lineage, lane, stockCode, stockName] of [
+      ["market-risk", "market_context", "independent", "mainnews", "000002", "SK하이닉스"],
+      ["recap-risk", "direct", "report_recap", "top2_search", "000002", "SK하이닉스"],
+      ["direct-risk", "direct", "independent", "mainnews", "000002", "SK하이닉스"],
+      ["alias-risk", "direct", "independent", "mainnews", "999999", "SK하이닉스"],
+    ]) {
+      const link = `https://example.test/${key}`;
+      addNews.run(
+        "run-b", key, "2026-10-12", stockCode, stockName, 1, '["b-1"]', 1, 0, null,
+        1, "2026-10-12", 1000000, 1, lane, key, "저장 주의 근거", "테스트 뉴스", "2026-10-12T09:30:00+09:00",
+        link, "SK하이닉스", "direct", "title", relevance, "보존 근거", "Negative", -1, '["Risk/Caution"]',
+        "Negative", "저장 부정 근거", "", "", "", "{}", "2026-10-12T10:01:00+09:00", link, lineage, "fixture_verified",
+      );
+    }
+    const adverseDecision = service.buildCandidateDecisionSourceFromDatabase(database, "2026-10-12", new Date("2026-10-12T10:02:00+09:00"));
+    assert.deepEqual(adverseDecision.population.find((row) => row.stock_code === "000002").adverse_news, [
+      {
+        reference: "news:https://example.test/direct-risk", source: "테스트 뉴스", stock_code: "000002",
+        business_date: "2026-10-12", relevance: "direct", lineage_type: "independent",
+        published_at: "2026-10-12T09:30:00+09:00", received_at: "2026-10-12T10:01:00+09:00",
+      },
+    ]);
+    assert.equal(adverseDecision.population.find((row) => row.stock_code === "000002").news_collection_status, "COMPLETE");
+    assert.equal(adverseDecision.population.find((row) => row.stock_code === "000001").news_collection_status, "INCOMPLETE");
+    assert.equal(adverseDecision.population.find((row) => row.stock_code === "000003").news_collection_status, "FAILED", JSON.stringify(adverseDecision.population.find((row) => row.stock_code === "000003")));
+    assert.equal(adverseDecision.population.find((row) => row.stock_code === "000004").news_collection_status, "NOT_RECORDED");
+    database.exec("ROLLBACK TO tracking_adverse; RELEASE tracking_adverse");
+    database.exec("SAVEPOINT tracking_broker_baseline");
+    addReportRow("2026-10-06", "000001", "삼성전자", "오래된 C 증권 목표가", "C 증권", 95000, "c-broker-old");
+    addReportRow("2026-10-12", "000001", "삼성전자", "새 C 증권 목표가", "C 증권", 115000, "c-broker-latest");
+    const brokerDecision = service.buildCandidateDecisionSourceFromDatabase(database, "2026-10-12");
+    const cTargets = brokerDecision.population.find((row) => row.stock_code === "000001").broker_targets
+      .filter((row) => row.broker === "C 증권");
+    assert.deepEqual(cTargets.map(({ target, business_date }) => [target, business_date]), [
+      [115000, "2026-10-12"], [95000, "2026-10-06"],
+    ]);
+    database.exec("ROLLBACK TO tracking_broker_baseline; RELEASE tracking_broker_baseline");
     database.close();
 
     process.env.STOCK_MONITOR_DB_PATH = databasePath;
@@ -106,6 +153,15 @@ test("candidate evidence preserves stored cohort order and drives latest-date-on
     const now = new Date("2026-10-12T10:00:00+09:00");
     const beforeRead = statSync(databasePath);
     const directRegular = service.getCandidateEvidenceSnapshot("2026-10-12", 8, now);
+    const decisionDatabase = new DatabaseSync(databasePath, { readOnly: true });
+    let capturedRegular;
+    let capturedFallback;
+    try {
+      capturedRegular = service.buildCandidateDecisionSourceFromDatabase(decisionDatabase, "2026-10-12", now);
+      capturedFallback = service.buildCandidateDecisionSourceFromDatabase(decisionDatabase, "2026-10-08", now);
+    } finally {
+      decisionDatabase.close();
+    }
     const targetProgress = directRegular.rows.find((row) => row.stock_code === "000001").target_price_progress;
     assert.equal(targetProgress.gap_available, true);
     assert.equal(targetProgress.progress_available, false);
@@ -298,6 +354,33 @@ test("candidate evidence preserves stored cohort order and drives latest-date-on
     assert.equal(directRegular.rows.find((row) => row.stock_code === "000002").market_reference, null);
     assert.equal(directFallback.selection_basis, "stored_candidate_evidence");
     assert.deepEqual(directFallback.rows.filter((row) => row.selected).map((row) => row.stock_code), ["000002", "000001"]);
+
+    assert.equal(capturedRegular.selection_basis, directRegular.selection_basis);
+    assert.equal(capturedRegular.selection_event_at, "2026-10-12T10:01:00+09:00");
+    assert.equal(capturedRegular.population.length, 4);
+    assert.deepEqual(capturedRegular.population.map((row) => [row.stock_code, row.fallback_rank]), [
+      ["000001", 1], ["000003", 2], ["000002", 3], ["000004", null],
+    ]);
+    assert.deepEqual(capturedRegular.population.find((row) => row.stock_code === "000001").sort_tuple, {
+      eligible: true, value_signal: 0, signal: 6, density: 3, report_count: 2,
+      broker_count: 2, turnover: 50000000, stock_code: "000001",
+    });
+    assert.deepEqual(capturedRegular.top2, directRegular.rows.filter((row) => row.selected).map((row) => row.stock_code));
+    assert.deepEqual(capturedRegular.close_top2,
+      directRegular.close_reassessment.rows.map((row) => row.stock_code));
+    assert.equal(capturedFallback.selection_basis, directFallback.selection_basis);
+    assert.equal(capturedFallback.selection_event_at, null);
+    assert.deepEqual(capturedFallback.top2, directFallback.rows.filter((row) => row.selected).map((row) => row.stock_code));
+    const samsung = capturedRegular.population.find((row) => row.stock_code === "000001");
+    assert.deepEqual(samsung.broker_targets.map(({ broker, target }) => [broker, target]), [
+      ["증권사 A", 120000], ["증권사 B", 130000], ["증권사 A", 90000], ["증권사 A", 100000],
+    ]);
+    assert.ok(samsung.receipts.some((receipt) => receipt.kind === "SUMMARY" && receipt.received_at === "2026-10-12T20:00:00+09:00"));
+    assert.ok(samsung.receipts.some((receipt) => receipt.kind === "REPORT" && receipt.received_at === "2026-10-12T09:05:00+09:00"));
+    const hynix = capturedRegular.population.find((row) => row.stock_code === "000002");
+    assert.equal(hynix.news_complete, true);
+    assert.ok(hynix.receipts.some((receipt) => receipt.kind === "NEWS" && receipt.reference.includes("run-b")));
+    assert.deepEqual(hynix.adverse_news, []);
     assert.equal(oneRoute.rows.length, 1);
     assert.equal(oneRoute.rows[0].selected, true);
 
