@@ -7,6 +7,8 @@ import { dailyFreshnessLabel, isBusinessDate, isDailySnapshot, type DailyStockMa
 import { isCandidateEvidenceSnapshot } from "@/domain/candidate-evidence";
 import type { DailyTabWorkspace } from "@/server/daily-tab-workspace";
 import MainTop2Client from "@/components/client/main-top2";
+import PreviousCandidatePanel from "@/components/server/previous-candidate-panel";
+import type { CandidateTrackingPreview } from "@/server/previous-candidate-tracking";
 
 function Message({ children }: Readonly<{ children: React.ReactNode }>) {
   return <p className="message">{children}</p>;
@@ -22,13 +24,13 @@ function latestCollectionLabel(value: string): string {
       : value === "not_collected" ? "수집 기록 없음" : "상태 확인 필요";
 }
 
-export default async function MainTop2Page({ params, workspace }: Readonly<{ params: Promise<{ date: string }>; workspace: DailyTabWorkspace }>) {
+export default async function MainTop2Page({ params, workspace, tracking = null }: Readonly<{ params: Promise<{ date: string }>; workspace: DailyTabWorkspace; tracking?: CandidateTrackingPreview | null }>) {
   const { date } = await params;
   if (!isBusinessDate(date)) notFound();
   const payload: unknown = workspace.candidates;
   const dailySnapshot: unknown = workspace.daily;
-  if (!payload) return <main><p className="eyebrow">Stock Monitor · 공개 web-view</p><h1>Main · 우선 확인</h1><Message>저장된 후보를 불러오지 못했습니다.</Message></main>;
-  if (!isCandidateEvidenceSnapshot(payload, date)) return <main><p className="eyebrow">Stock Monitor · 공개 web-view</p><h1>Main · 우선 확인</h1><Message>후보 응답 형식을 확인할 수 없습니다.</Message></main>;
+  if (!payload) return <main><p className="eyebrow">Stock Monitor · 공개 web-view</p><h1>Main · 우선 확인</h1><Message>저장된 후보를 불러오지 못했습니다.</Message><PreviousCandidatePanel tracking={tracking} headingId="main-previous-candidate-heading" /></main>;
+  if (!isCandidateEvidenceSnapshot(payload, date)) return <main><p className="eyebrow">Stock Monitor · 공개 web-view</p><h1>Main · 우선 확인</h1><Message>후보 응답 형식을 확인할 수 없습니다.</Message><PreviousCandidatePanel tracking={tracking} headingId="main-previous-candidate-heading" /></main>;
   const candidates = payload.rows.filter((row) => row.selected).slice(0, 2);
   const daily = isDailySnapshot(dailySnapshot, date) ? dailySnapshot : null;
   const mainFreshnessItems = daily?.source_freshness_summary.items.filter((item) => item.key !== "toss_etf" && item.key !== "toss_openapi") ?? [];
@@ -76,6 +78,7 @@ export default async function MainTop2Page({ params, workspace }: Readonly<{ par
         canOverlapIntradayMarketTop={canOverlapIntradayMarketTop}
         intradayMarketTopReason={intradayMarketTopReason}
       />}
+      <PreviousCandidatePanel tracking={tracking} headingId="main-previous-candidate-heading" />
       <div className="main-reading-grid">
         <section className="main-news-feature news-observation-summary" aria-labelledby="main-news-heading">
           <div className="news-observation-summary-head">

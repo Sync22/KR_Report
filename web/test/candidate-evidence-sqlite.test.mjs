@@ -106,6 +106,15 @@ test("candidate evidence preserves stored cohort order and drives latest-date-on
     const now = new Date("2026-10-12T10:00:00+09:00");
     const beforeRead = statSync(databasePath);
     const directRegular = service.getCandidateEvidenceSnapshot("2026-10-12", 8, now);
+    const decisionDatabase = new DatabaseSync(databasePath, { readOnly: true });
+    let capturedRegular;
+    let capturedFallback;
+    try {
+      capturedRegular = service.buildCandidateDecisionSourceFromDatabase(decisionDatabase, "2026-10-12", now);
+      capturedFallback = service.buildCandidateDecisionSourceFromDatabase(decisionDatabase, "2026-10-08", now);
+    } finally {
+      decisionDatabase.close();
+    }
     const targetProgress = directRegular.rows.find((row) => row.stock_code === "000001").target_price_progress;
     assert.equal(targetProgress.gap_available, true);
     assert.equal(targetProgress.progress_available, false);
@@ -298,6 +307,33 @@ test("candidate evidence preserves stored cohort order and drives latest-date-on
     assert.equal(directRegular.rows.find((row) => row.stock_code === "000002").market_reference, null);
     assert.equal(directFallback.selection_basis, "stored_candidate_evidence");
     assert.deepEqual(directFallback.rows.filter((row) => row.selected).map((row) => row.stock_code), ["000002", "000001"]);
+
+    assert.equal(capturedRegular.selection_basis, directRegular.selection_basis);
+    assert.equal(capturedRegular.selection_event_at, "2026-10-12T09:00:00+09:00");
+    assert.equal(capturedRegular.population.length, 3);
+    assert.deepEqual(capturedRegular.population.map((row) => [row.stock_code, row.fallback_rank]), [
+      ["000001", 1], ["000003", 2], ["000002", 3],
+    ]);
+    assert.deepEqual(capturedRegular.population.find((row) => row.stock_code === "000001").sort_tuple, {
+      eligible: true, value_signal: 0, signal: 6, density: 3, report_count: 2,
+      broker_count: 2, turnover: 50000000, stock_code: "000001",
+    });
+    assert.deepEqual(capturedRegular.top2, directRegular.rows.filter((row) => row.selected).map((row) => row.stock_code));
+    assert.deepEqual(capturedRegular.close_top2,
+      directRegular.close_reassessment.rows.map((row) => row.stock_code));
+    assert.equal(capturedFallback.selection_basis, directFallback.selection_basis);
+    assert.equal(capturedFallback.selection_event_at, null);
+    assert.deepEqual(capturedFallback.top2, directFallback.rows.filter((row) => row.selected).map((row) => row.stock_code));
+    const samsung = capturedRegular.population.find((row) => row.stock_code === "000001");
+    assert.deepEqual(samsung.broker_targets.map(({ broker, target }) => [broker, target]), [
+      ["증권사 A", 120000], ["증권사 B", 130000], ["증권사 A", 90000], ["증권사 A", 100000],
+    ]);
+    assert.ok(samsung.receipts.some((receipt) => receipt.kind === "SUMMARY" && receipt.received_at === "2026-10-12T20:00:00+09:00"));
+    assert.ok(samsung.receipts.some((receipt) => receipt.kind === "REPORT" && receipt.received_at === "2026-10-12T09:05:00+09:00"));
+    const hynix = capturedRegular.population.find((row) => row.stock_code === "000002");
+    assert.equal(hynix.news_complete, true);
+    assert.ok(hynix.receipts.some((receipt) => receipt.kind === "NEWS" && receipt.reference.includes("run-b")));
+    assert.deepEqual(hynix.adverse_news, []);
     assert.equal(oneRoute.rows.length, 1);
     assert.equal(oneRoute.rows[0].selected, true);
 

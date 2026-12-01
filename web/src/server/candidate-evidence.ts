@@ -2,6 +2,7 @@ import "server-only";
 
 import type { DatabaseSync } from "node:sqlite";
 
+import type { CandidateDecisionRow, CandidateDecisionSource, CandidateEvidenceReceipt } from "../domain/candidate-decision.ts";
 import { isBusinessDate } from "../domain/daily.ts";
 import type { CandidateEvidenceRow, CandidateEvidenceSnapshot } from "../domain/candidate-evidence.ts";
 import { withReadOnlyDatabase } from "./sqlite.ts";
@@ -34,15 +35,18 @@ type SummaryRow = {
   target_price_min: number | null;
   target_price_max: number | null;
   dominant_opinion: string | null;
+  generated_at: string;
 };
 
 type ReportRow = {
+  id: number;
   business_date: string;
   stock_name: string;
   stock_code: string | null;
   title: string;
   broker_name: string;
   published_at: string;
+  collected_at: string;
   target_price_value: number | null;
   source_url: string | null;
   source_id: string | null;
@@ -118,6 +122,7 @@ type NewsRunRow = {
   stock_code: string | null;
   matched_count: number;
   created_at: string;
+  full_day_complete: number;
 };
 
 type NewsEvidenceRow = {
@@ -148,6 +153,14 @@ type CandidateEvidenceResponse = Omit<CandidateEvidenceSnapshot, "rows"> & {
   close_reassessment: Record<string, unknown>;
   market_flow_context: Record<string, unknown>[];
   rows: CandidateEvidenceRow[];
+};
+
+type RegularSessionDecision = { event_id: number; event_time: string; stock_codes: string[] } | null;
+
+type NewsInputs = {
+  badges: Map<string, Record<string, unknown>>;
+  runs_by_code: Map<string, NewsRunRow[]>;
+  evidence_by_code: Map<string, NewsEvidenceRow[]>;
 };
 
 function queryDate(value: string, days: number): string {
@@ -195,7 +208,7 @@ function uniqueStockCodes(summaries: SummaryRow[]): string[] {
 function readSummaries(database: DatabaseSync, businessDate: string): SummaryRow[] {
   return database.prepare(`
     SELECT business_date, stock_name, stock_code, mention_count, broker_display,
-           target_price_min, target_price_max, dominant_opinion
+           target_price_min, target_price_max, dominant_opinion, generated_at
     FROM daily_stock_summaries
     WHERE business_date = ? AND stock_code IS NOT NULL AND stock_code <> ''
     ORDER BY mention_count DESC, stock_name ASC
@@ -204,7 +217,7 @@ function readSummaries(database: DatabaseSync, businessDate: string): SummaryRow
 
 function readReportsForDate(database: DatabaseSync, businessDate: string): ReportRow[] {
   return database.prepare(`
-    SELECT business_date, stock_name, stock_code, title, broker_name, published_at,
+    SELECT rowid AS id, business_date, stock_name, stock_code, title, broker_name, published_at, collected_at,
            target_price_value, source_url, source_id
     FROM reports
     WHERE business_date = ?
@@ -357,9 +370,9 @@ function readTossBaselines(database: DatabaseSync, businessDate: string, stockCo
   return result;
 }
 
-function readNews(database: DatabaseSync, businessDate: string, stockCodes: string[], nameByCode: Map<string, string>) {
+function readNews(database: DatabaseSync, businessDate: string, stockCodes: string[], nameByCode: Map<string, string>): NewsInputs {
   const runs = database.prepare(`
-    SELECT run_id, target_date, stock_name, stock_code, matched_count, created_at
+    SELECT run_id, target_date, stock_name, stock_code, matched_count, created_at, full_day_complete
     FROM news_intelligence_runs
     WHERE target_date = ?
     ORDER BY created_at DESC, run_id DESC
@@ -397,12 +410,14 @@ function readNews(database: DatabaseSync, businessDate: string, stockCodes: stri
     }
   }
   const badges = new Map<string, Record<string, unknown>>();
+  const evidenceByCode = new Map<string, NewsEvidenceRow[]>();
   for (const stockCode of stockCodes) {
     const name = normalizedName(nameByCode.get(stockCode));
     const runRows = runsByCode.get(stockCode) ?? [];
     const rows = runRows.flatMap((run) => (evidenceByRun.get(run.run_id) ?? []).filter((row) =>
       row.stock_code === stockCode || (!!name && normalizedName(row.stock_name) === name),
     ));
+    evidenceByCode.set(stockCode, rows);
     const badge = rows.length ? candidateNewsBadge(rows, businessDate) : runRows.length ? collectedEmptyCandidateNewsBadge() : emptyNewsBadge();
     if (runRows.length) {
       const latest = [...runRows].sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at) || b.run_id.localeCompare(a.run_id))[0];
@@ -416,7 +431,7 @@ function readNews(database: DatabaseSync, businessDate: string, stockCodes: stri
     }
     badges.set(stockCode, badge);
   }
-  return badges;
+  return { badges, runs_by_code: runsByCode, evidence_by_code: evidenceByCode };
 }
 
 
@@ -804,7 +819,7 @@ function uniqueText(values: string[], limit: number): string[] {
 }
 
 
-function regularSessionCodes(database: DatabaseSync, businessDate: string): string[] {
+function regularSessionDecision(database: DatabaseSync, businessDate: string): RegularSessionDecision {
   const events = database.prepare(`
     SELECT event_time, id, detail
     FROM operation_events
@@ -812,7 +827,7 @@ function regularSessionCodes(database: DatabaseSync, businessDate: string): stri
       AND business_date = ? AND status = 'success'
     ORDER BY event_time DESC, id DESC
     LIMIT 20
-  `).all(businessDate) as unknown as { detail: string | null }[];
+  `).all(businessDate) as unknown as { event_time: string; id: number; detail: string | null }[];
   for (const event of events) {
     for (const part of String(event.detail ?? "").split(";")) {
       const separator = part.indexOf("=");
@@ -825,10 +840,36 @@ function regularSessionCodes(database: DatabaseSync, businessDate: string): stri
         seen.add(code);
         unique.push(code);
       }
-      if (unique.length) return unique.slice(0, 2);
+      if (unique.length) return { event_id: event.id, event_time: event.event_time, stock_codes: unique.slice(0, 2) };
     }
   }
-  return [];
+  return null;
+}
+
+function previousTargetReports(database: DatabaseSync, businessDate: string, stockCodes: string[]): Map<string, ReportRow[]> {
+  if (!stockCodes.length) return new Map();
+  const rows = database.prepare(`
+    WITH previous_dates AS (
+      SELECT stock_code, MAX(business_date) AS business_date
+      FROM reports
+      WHERE stock_code IN (${placeholders(stockCodes.length)})
+        AND business_date < ? AND target_price_value IS NOT NULL
+      GROUP BY stock_code
+    )
+    SELECT r.rowid AS id, r.business_date, r.stock_name, r.stock_code, r.title, r.broker_name,
+           r.published_at, r.collected_at, r.target_price_value, r.source_url, r.source_id
+    FROM reports r
+    JOIN previous_dates p ON p.stock_code = r.stock_code AND p.business_date = r.business_date
+    WHERE r.target_price_value IS NOT NULL
+    ORDER BY r.stock_code, r.broker_name, r.rowid
+  `).all(...stockCodes, businessDate) as unknown as ReportRow[];
+  const result = new Map<string, ReportRow[]>();
+  for (const row of rows) {
+    const list = result.get(String(row.stock_code)) ?? [];
+    list.push(row);
+    result.set(String(row.stock_code), list);
+  }
+  return result;
 }
 
 function eligibleCandidate(row: Record<string, unknown>): boolean {
@@ -1081,6 +1122,7 @@ function buildCandidateEvidenceSnapshot(
   now: Date,
   timezone: string,
   holidays: Set<string>,
+  captureDecisionSource?: (source: CandidateDecisionSource) => void,
 ): CandidateEvidenceResponse {
   if (!isBusinessDate(businessDate)) throw new RangeError("Invalid candidate evidence date");
   if (!Number.isInteger(limit) || limit < 1 || limit > MAX_LIMIT) throw new RangeError("Invalid candidate evidence limit");
@@ -1104,7 +1146,8 @@ function buildCandidateEvidenceSnapshot(
   const marketHistory = readMarketHistory(database, businessDate, stockCodes);
   const marketIndexes = readMarketIndexes(database, businessDate);
   const tossBaselines = readTossBaselines(database, businessDate, stockCodes);
-  const newsBadges = readNews(database, businessDate, stockCodes, namesByCode);
+  const newsInputs = readNews(database, businessDate, stockCodes, namesByCode);
+  const newsBadges = newsInputs.badges;
   const indexBySeries = marketIndexes;
   const rows: Record<string, unknown>[] = [];
 
@@ -1146,7 +1189,8 @@ function buildCandidateEvidenceSnapshot(
 
   sortCandidates(rows);
   const closeRanked = rows.filter(eligibleCandidate).slice(0, 2);
-  const regularCodes = regularSessionCodes(database, businessDate);
+  const regularDecision = regularSessionDecision(database, businessDate);
+  const regularCodes = regularDecision?.stock_codes ?? [];
   const rowsByCode = new Map(rows.map((row) => [String(row.stock_code ?? ""), row]));
   const regularRows = regularCodes.map((code) => rowsByCode.get(code)).filter((row): row is Record<string, unknown> => !!row);
   const selectedRows = regularRows.length ? regularRows : closeRanked;
@@ -1178,6 +1222,104 @@ function buildCandidateEvidenceSnapshot(
       };
     }),
   };
+
+  if (captureDecisionSource) {
+    const fallbackRanks = new Map(rows.filter(eligibleCandidate).map((row, index) => [String(row.stock_code ?? ""), index + 1]));
+    const previousTargetReportsByCode = previousTargetReports(database, businessDate, stockCodes);
+    const missingCodeCount = Number(database.prepare(`
+      SELECT COUNT(*) AS count FROM daily_stock_summaries
+      WHERE business_date = ? AND (stock_code IS NULL OR TRIM(stock_code) = '')
+    `).get(businessDate)?.count ?? 0);
+    const population: CandidateDecisionRow[] = rows
+      .filter((row) => String(row.stock_code ?? "").trim().length > 0)
+      .map((row) => {
+        const stockCode = String(row.stock_code).trim();
+        const sourceReports = [
+          ...(reportsByCode.get(stockCode) ?? []),
+          ...(previousTargetReportsByCode.get(stockCode) ?? []),
+        ];
+        const receipts: CandidateEvidenceReceipt[] = [];
+        const receiptRefs = new Set<string>();
+        const addReceipt = (kind: CandidateEvidenceReceipt["kind"], reference: string, receivedAt: string | null) => {
+          const key = kind + ":" + reference;
+          if (receiptRefs.has(key)) return;
+          receiptRefs.add(key);
+          receipts.push({ kind, reference, received_at: receivedAt });
+        };
+        const brokerTargets: CandidateDecisionRow["broker_targets"] = [];
+        for (const report of sourceReports) {
+          const reference = "report:" + report.id;
+          addReceipt("REPORT", reference, report.collected_at ?? null);
+          if (typeof report.target_price_value === "number" && Number.isFinite(report.target_price_value)) {
+            brokerTargets.push({
+              broker: report.broker_name.trim(),
+              target: report.target_price_value,
+              reference,
+              received_at: report.collected_at ?? null,
+            });
+          }
+        }
+        const summary = summaries.find((item) => item.stock_code === stockCode);
+        if (summary) addReceipt("SUMMARY", "summary:" + businessDate + ":" + stockCode, summary.generated_at ?? null);
+        const market = marketRefs.get(stockCode);
+        if (market) addReceipt("PRICE", "toss-price:" + businessDate + ":" + stockCode, market.fetched_at ?? null);
+        const baseline = tossBaselines.get(stockCode);
+        if (baseline) addReceipt("PRICE", "toss-baseline:" + businessDate + ":" + stockCode, baseline.fetched_at ?? null);
+        const tossFlows = flowRows.sameDay.get(stockCode) ?? [];
+        for (const flow of tossFlows) {
+          addReceipt("FLOW", "toss-flow:" + flow.business_date + ":" + stockCode + ":" + flow.investor_type, flow.fetched_at ?? null);
+        }
+        for (const flow of flowRows.history.get(stockCode) ?? []) {
+          addReceipt("FLOW", "krx-flow:" + flow.business_date + ":" + stockCode + ":" + flow.investor_type, flow.fetched_at ?? null);
+        }
+        const runs = newsInputs.runs_by_code.get(stockCode) ?? [];
+        for (const run of runs) addReceipt("NEWS", "run:" + run.run_id, run.created_at ?? null);
+        const newsRows = newsInputs.evidence_by_code.get(stockCode) ?? [];
+        for (const news of newsRows) addReceipt("NEWS", "evidence:" + news.run_id + ":" + news.evidence_key, news.created_at ?? null);
+        if (regularRows.some((selectedRow) => String(selectedRow.stock_code ?? "") === stockCode) && regularDecision) {
+          addReceipt("COHORT", "poll-news:" + regularDecision.event_id, regularDecision.event_time);
+        }
+        const newsBadge = row.news_observation_badge as Record<string, unknown>;
+        const valueProfile = row.value_profile as Record<string, unknown>;
+        const reportSummary = row.report_summary as Record<string, unknown>;
+        const marketReference = row.market_reference as Record<string, unknown> | null;
+        return {
+          stock_code: stockCode,
+          stock_name: String(row.stock_name ?? ""),
+          fallback_rank: eligibleCandidate(row) ? (fallbackRanks.get(stockCode) ?? null) : null,
+          sort_tuple: {
+            eligible: eligibleCandidate(row),
+            // Freeze the comparator's post-projection value, including its existing zero fallback.
+            value_signal: Number(valueProfile.sort_value_signal ?? 0),
+            signal: Number(row._sort_signal ?? 0),
+            density: Number(row._sort_density ?? 0),
+            report_count: Number(reportSummary.report_count ?? 0),
+            broker_count: Number(row._broker_count ?? 0),
+            turnover: Number(marketReference?.turnover ?? 0),
+            stock_code: stockCode,
+          },
+          why_notable: [...(row.why_notable as string[])],
+          missing_information: [...(row.missing_information as string[])],
+          report_count: Number((row.report_summary as Record<string, unknown>).report_count ?? 0),
+          broker_count: Number(row._broker_count ?? 0),
+          broker_targets: brokerTargets,
+          adverse_news: newsRows.filter(cautionNews).map((news) => ({
+            reference: "evidence:" + news.run_id + ":" + news.evidence_key,
+            received_at: news.created_at ?? null,
+          })),
+          news_complete: runs.length > 0 && runs.every((run) => run.full_day_complete === 1),
+          receipts,
+        };
+      });
+    captureDecisionSource({
+      selection_basis: selectionBasis,
+      selection_event_at: regularRows.length ? regularDecision?.event_time ?? null : null,
+      top2: selectedRows.map((row) => String(row.stock_code ?? "").trim()).filter(Boolean),
+      close_top2: closeReassessment.available ? closeRanked.map((row) => String(row.stock_code ?? "").trim()).filter(Boolean) : null,
+      population,
+      excluded_missing_code_count: missingCodeCount,
+    });
+  }
 
   const picked: Record<string, unknown>[] = [];
   for (const row of outputRows) {
@@ -1233,6 +1375,18 @@ export function buildCandidateEvidenceSnapshotFromDatabase(
 ): CandidateEvidenceResponse {
   const timezone = process.env.STOCK_MONITOR_TIMEZONE?.trim() || "Asia/Seoul";
   return buildCandidateEvidenceSnapshot(database, businessDate, limit, now, timezone, holidayOverrides());
+}
+
+export function buildCandidateDecisionSourceFromDatabase(
+  database: DatabaseSync,
+  businessDate: string,
+  now = new Date(),
+): CandidateDecisionSource {
+  let source: CandidateDecisionSource | null = null;
+  const timezone = process.env.STOCK_MONITOR_TIMEZONE?.trim() || "Asia/Seoul";
+  buildCandidateEvidenceSnapshot(database, businessDate, 1, now, timezone, holidayOverrides(), (value) => { source = value; });
+  if (!source) throw new Error("Candidate decision source was not captured");
+  return source;
 }
 
 export function getCandidateEvidenceSnapshot(businessDate: string, limit = 8, now = new Date()): CandidateEvidenceResponse {

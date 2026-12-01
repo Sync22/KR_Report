@@ -1085,9 +1085,10 @@ def test_decision_journal_dry_run_json_freezes_candidate_pool(tmp_path, monkeypa
     assert payload["writes_db"] is False
     assert payload["business_date"] == "2026-06-24"
     assert payload["candidate_pool_size"] == 3
-    assert payload["selected_top_n"] == 2
+    assert payload["selected_top_n"] == 1
     assert [row["rank"] for row in payload["candidates"]] == [1, 2, 3]
-    assert [row["selected"] for row in payload["candidates"]] == [True, True, False]
+    assert [row["selected"] for row in payload["candidates"]] == [True, False, False]
+    assert payload["selection_basis"] == "stored_candidate_evidence"
     assert payload["candidates"][0]["sort_tuple"]["report_count"] == 2
     assert payload["candidates"][0]["report_count"] == 2
     assert payload["candidates"][0]["broker_count"] == 2

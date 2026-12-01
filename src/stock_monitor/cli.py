@@ -36064,6 +36064,7 @@ def _build_decision_journal_dry_run_payload(
         now=generated_at,
         include_internal=True,
     )
+    rows = list(candidate_snapshot.get("rows") or [])
     summaries = [summary for summary in repository.list_daily_summaries(resolved_date) if summary.stock_code]
     report_count = sum(summary.mention_count for summary in summaries)
     source_freshness = _build_web_view_source_freshness_summary(
@@ -36085,12 +36086,11 @@ def _build_decision_journal_dry_run_payload(
             summaries=summaries,
             priority_stock_codes=[
                 str(row.get("stock_code") or "")
-                for row in list(candidate_snapshot.get("rows") or [])[:2]
-                if str(row.get("stock_code") or "").strip()
+                for row in rows
+                if row.get("selected") is True and str(row.get("stock_code") or "").strip()
             ],
         ),
     )
-    rows = list(candidate_snapshot.get("rows") or [])
     candidates = [
         _decision_journal_candidate_from_web_view_row(row, rank=index + 1, business_date=resolved_date)
         for index, row in enumerate(rows)
@@ -36108,7 +36108,8 @@ def _build_decision_journal_dry_run_payload(
         "business_date": resolved_date.isoformat(),
         "candidate_limit": limit,
         "candidate_pool_size": len(candidates),
-        "selected_top_n": min(2, len(candidates)),
+        "selected_top_n": sum(candidate["selected"] is True for candidate in candidates),
+        "selection_basis": candidate_snapshot.get("selection_basis"),
         "tie_break_policy_version": "decision-journal-tie-break-v0",
         "explainability_status": explainability["status"],
         "explainability_notes": explainability["notes"],
@@ -36178,11 +36179,12 @@ def _decision_journal_candidate_from_web_view_row(
     news_freshness = _decision_journal_news_freshness(news_badge, business_date)
     price_reference_time = _decision_journal_price_reference_time(row)
     target_revision_available = target_revision.get("available") is True
+    selected = row.get("selected") is True
     return {
         "rank": rank,
         "stock_code": row.get("stock_code"),
         "stock_name": row.get("stock_name"),
-        "selected": rank <= 2,
+        "selected": selected,
         "observation_priority": row.get("observation_priority"),
         "why_notable": why_notable,
         "missing_information": missing_information,
@@ -36210,7 +36212,7 @@ def _decision_journal_candidate_from_web_view_row(
             target_revision_available=target_revision_available,
         ),
         "decision_explanation": _decision_journal_decision_explanation(
-            rank=rank,
+            selected=selected,
             why_notable=why_notable,
             missing_information=missing_information,
             reference_notes=reference_notes,
@@ -36252,17 +36254,17 @@ def _decision_journal_price_reference_time(row: dict[str, object]) -> str | None
 
 def _decision_journal_decision_explanation(
     *,
-    rank: int,
+    selected: bool,
     why_notable: list[str],
     missing_information: list[str],
     reference_notes: list[str],
     sort_tuple: dict[str, object],
 ) -> str:
-    selected = "top2 freeze" if rank <= 2 else "outside top2"
+    selection = "top2 freeze" if selected else "outside top2"
     why = "; ".join(why_notable[:2]) if why_notable else "no strong notable marker"
     missing = "; ".join(missing_information[:2]) if missing_information else "no visible missing marker"
     references = "; ".join(reference_notes[:2]) if reference_notes else "stored references only"
-    return f"{selected}; why={why}; missing={missing}; refs={references}; sort={sort_tuple}"
+    return f"{selection}; why={why}; missing={missing}; refs={references}; sort={sort_tuple}"
 
 
 def _decision_journal_top2_explainable(candidates: list[dict[str, object]]) -> bool:
