@@ -241,6 +241,20 @@ test("only explicit timestamped closure ends an observation", () => {
   assert.ok(change.explanations.some((line) => line.text.includes("operator-confirmed-complete")));
 });
 
+test("an older target received later does not replace the latest dated broker target", () => {
+  const previous = priorDecision();
+  const current = decision(CURRENT_DATE, {
+    top2: ["000001"],
+    population: [candidate("000001", { broker_targets: [
+      { broker: "A증권", target: 75000, business_date: CURRENT_DATE, reference: "today-target", received_at: CURRENT_DATE + "T09:00:00+09:00" },
+      { broker: "A증권", target: 69000, business_date: PREVIOUS_DATE, reference: "old-target-late", received_at: CURRENT_DATE + "T10:00:00+09:00" },
+    ] })],
+  });
+  const [change] = comparePreviousCandidates(previous, current, CURRENT_DATE);
+  assert.ok(change.reasons.includes("EVIDENCE_STRENGTHENED"));
+  assert.ok(!change.reasons.includes("EVIDENCE_WEAKENED"));
+});
+
 test("a later verified closure ends only the observation and leaves the initial Top2 intact", () => {
   const previous = priorDecision();
   const current = decision(CURRENT_DATE, {

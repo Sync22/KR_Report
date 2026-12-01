@@ -6,6 +6,8 @@ Decision Journal v0 read-only JSON contract.
 
 The Main and Watch preview compare the selected market day with its immediate verified prior session. The existing selector owns the current Top2. A separate comparison shows the previous Top2 and distinguishes current selection, changes in comparable report evidence, new direct adverse evidence, data gaps, and an explicit observation end. Each explanation links to the relevant stored stock detail and date. Falling out of Top2 leaves observation continuity open.
 
+The comparison retains each broker's latest dated target, including a target from before the stock's most recent prior report date. A late receipt for an older report does not replace a newer dated target. New adverse evidence requires a direct, independent caution item and uses the article identity across collection runs.
+
 ### Development decision ledger v1
 
 The existing Decision Journal uses the selector's explicit `selected` membership. Its `rank` remains presentation order and its candidate limit remains a dry-run display limit. The private v1 capture reads the full coded population, counts excluded missing codes, preserves the actual initial Top2, and stores the independent eligible order and exact close reassessment. It retains the source receipt times, report references and comparable broker targets, reasons, unavailable evidence, and the exact private ordering tuple. Initial and close records have different phase keys. Stock issue codes can be present in the ledger without a stock detail link when the public detail route does not support that code.

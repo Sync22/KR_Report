@@ -24,7 +24,7 @@ export type CandidateDecisionRow = {
   missing_information: string[];
   report_count: number;
   broker_count: number;
-  broker_targets: { broker: string; target: number; reference: string; received_at: string | null }[];
+  broker_targets: { broker: string; target: number; reference: string; received_at: string | null; business_date?: string }[];
   adverse_news: { reference: string; received_at: string | null }[];
   news_complete: boolean;
   receipts: CandidateEvidenceReceipt[];

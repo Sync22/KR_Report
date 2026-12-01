@@ -81,9 +81,13 @@ function latestTargets(decision: CandidateDecision, row: CandidateDecisionRow): 
     const broker = item.broker.trim();
     if (!broker || !item.reference.trim() || !Number.isFinite(item.target) || item.target <= 0 ||
         !receiptAvailable(decision, item.received_at)) continue;
+    const reportDate = item.business_date ?? kstDate(item.received_at!)!;
+    if (reportDate > decision.business_date) continue;
     const old = latest.get(broker);
-    if (!old || (offsetDate(old.received_at) ?? 0) < (offsetDate(item.received_at) ?? 0) ||
-        ((offsetDate(old.received_at) ?? 0) === (offsetDate(item.received_at) ?? 0) && item.reference > old.reference)) {
+    const oldDate = old ? old.business_date ?? kstDate(old.received_at!)! : "";
+    const receiptDifference = (offsetDate(item.received_at) ?? 0) - (offsetDate(old?.received_at ?? null) ?? 0);
+    if (!old || reportDate > oldDate || (reportDate === oldDate &&
+        (receiptDifference > 0 || (receiptDifference === 0 && item.reference > old.reference)))) {
       latest.set(broker, item);
     }
   }

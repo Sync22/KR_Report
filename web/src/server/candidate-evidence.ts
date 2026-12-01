@@ -849,19 +849,21 @@ function regularSessionDecision(database: DatabaseSync, businessDate: string): R
 function previousTargetReports(database: DatabaseSync, businessDate: string, stockCodes: string[]): Map<string, ReportRow[]> {
   if (!stockCodes.length) return new Map();
   const rows = database.prepare(`
-    WITH previous_dates AS (
-      SELECT stock_code, MAX(business_date) AS business_date
-      FROM reports
-      WHERE stock_code IN (${placeholders(stockCodes.length)})
-        AND business_date < ? AND target_price_value IS NOT NULL
-      GROUP BY stock_code
+    WITH prior_targets AS (
+      SELECT r.rowid AS id, r.business_date, r.stock_name, r.stock_code, r.title, r.broker_name,
+             r.published_at, r.collected_at, r.target_price_value, r.source_url, r.source_id,
+             MAX(r.business_date) OVER (PARTITION BY r.stock_code) AS prior_stock_date,
+             ROW_NUMBER() OVER (PARTITION BY r.stock_code, TRIM(r.broker_name)
+               ORDER BY r.business_date DESC, r.collected_at DESC, r.rowid DESC) AS broker_order
+      FROM reports r
+      WHERE r.stock_code IN (${placeholders(stockCodes.length)})
+        AND r.business_date < ? AND r.target_price_value IS NOT NULL
     )
-    SELECT r.rowid AS id, r.business_date, r.stock_name, r.stock_code, r.title, r.broker_name,
-           r.published_at, r.collected_at, r.target_price_value, r.source_url, r.source_id
-    FROM reports r
-    JOIN previous_dates p ON p.stock_code = r.stock_code AND p.business_date = r.business_date
-    WHERE r.target_price_value IS NOT NULL
-    ORDER BY r.stock_code, r.broker_name, r.rowid
+    SELECT id, business_date, stock_name, stock_code, title, broker_name, published_at,
+           collected_at, target_price_value, source_url, source_id
+    FROM prior_targets
+    WHERE business_date = prior_stock_date OR broker_order = 1
+    ORDER BY stock_code, broker_name, id
   `).all(...stockCodes, businessDate) as unknown as ReportRow[];
   const result = new Map<string, ReportRow[]>();
   for (const row of rows) {
@@ -1256,6 +1258,7 @@ function buildCandidateEvidenceSnapshot(
               target: report.target_price_value,
               reference,
               received_at: report.collected_at ?? null,
+              business_date: report.business_date,
             });
           }
         }
@@ -1283,6 +1286,8 @@ function buildCandidateEvidenceSnapshot(
         const valueProfile = row.value_profile as Record<string, unknown>;
         const reportSummary = row.report_summary as Record<string, unknown>;
         const marketReference = row.market_reference as Record<string, unknown> | null;
+        const priorBrokers = new Set(brokerTargets.filter((target) => target.business_date !== businessDate).map((target) => target.broker));
+        const noBrokerBaseline = brokerTargets.some((target) => target.business_date === businessDate && !priorBrokers.has(target.broker));
         return {
           stock_code: stockCode,
           stock_name: String(row.stock_name ?? ""),
@@ -1299,14 +1304,15 @@ function buildCandidateEvidenceSnapshot(
             stock_code: stockCode,
           },
           why_notable: [...(row.why_notable as string[])],
-          missing_information: [...(row.missing_information as string[])],
+          missing_information: [...(row.missing_information as string[]), ...(noBrokerBaseline ? ["일부 증권사 이전 목표가 없음"] : [])],
           report_count: Number((row.report_summary as Record<string, unknown>).report_count ?? 0),
           broker_count: Number(row._broker_count ?? 0),
           broker_targets: brokerTargets,
-          adverse_news: newsRows.filter(cautionNews).map((news) => ({
-            reference: "evidence:" + news.run_id + ":" + news.evidence_key,
-            received_at: news.created_at ?? null,
-          })),
+          adverse_news: uniqueNewsRows(newsRows.filter((news) => news.lineage_type === "independent" && primaryCautionNews(news)))
+            .flatMap((news) => {
+              const identity = news.canonical_url?.trim() || news.url?.trim();
+              return identity ? [{ reference: "news:" + identity, received_at: news.created_at ?? null }] : [];
+            }),
           news_complete: runs.length > 0 && runs.every((run) => run.full_day_complete === 1),
           receipts,
         };
