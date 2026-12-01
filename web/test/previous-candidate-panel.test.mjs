@@ -129,10 +129,134 @@ test("previous-candidate panel reports origins and links stored reasons to each 
     assert.match(missingCurrent, /오늘 판단 자료 없음/);
     assert.match(missingCurrent, /저장된 리포트 집중 근거/);
     assert.doesNotMatch(missingCurrent, /TOP2_UNKNOWN|LIFECYCLE_UNDETERMINED|EVIDENCE_COMPARISON_UNAVAILABLE/);
-    assert.match(missingCurrent, /생애주기 미확정/);
+    assert.match(missingCurrent, /종료 여부 미확정/);
     assert.equal(nodes(watchPanel, "details")[0].props.open, true);
 
     assert.equal(Panel({ tracking: null }), null);
+  } finally {
+    delete globalThis.__trackingJsx;
+  }
+});
+
+test("Watch selects one multi-day episode and distinguishes INITIAL from partial CLOSE", async () => {
+  globalThis.__trackingJsx = (type, props) => ({ type, props });
+  try {
+    const Panel = await loadPanel();
+    const checkpoint = {
+      business_date: "2026-06-04",
+      origin: "CAPTURED",
+      decision_as_of: "2026-06-04T16:00:00+09:00",
+      selection_status: "TOP2_REMOVED",
+      selection_rank: 3,
+      evidence_changes: ["TARGET_RAISED"],
+      data_gaps: [],
+      evidence_level: "CAPTURED",
+      capture_outcome: "COMPLETE",
+      data_completeness: { reports: "COMPLETE", news: "COMPLETE", toss_price: "PARTIAL", toss_flow: "NOT_RECORDED", close_snapshot: "NOT_RECORDED" },
+      summary: "동일 증권사 목표가가 상향됐습니다.",
+      details: [{ label: "오늘 달라진 사실", text: "A증권 목표가 660000원 → 700000원", dates: ["2026-01-21", "2026-06-04"] }],
+      receipt_times: [{ kind: "REPORT", received_at: "2026-06-04T15:00:00+09:00" }],
+      close_origin: "CAPTURED",
+      close_decision_as_of: "2026-06-04T20:05:00+09:00",
+      close_receipt_times: [{ kind: "PRICE", received_at: "2026-06-04T20:00:00+09:00" }],
+      report_count: 1,
+      close_capture_outcome: "PARTIAL",
+      close_data_completeness: { reports: "COMPLETE", news: "PARTIAL", toss_price: "COMPLETE", toss_flow: "PARTIAL", close_snapshot: "PARTIAL" },
+      close_top2_status: "TOP2_RETAINED",
+      close_initial_comparison: {
+        initial_decision_id: "decision-1",
+        status: "COMPARED",
+        initial_top2: ["128940", "000660"],
+        close_top2: ["000660", "128940"],
+        added: [],
+        removed: [],
+        order_changed: true,
+      },
+    };
+    const hanmi = {
+      observation_id: "128940:2026-01-21",
+      stock_code: "128940",
+      stock_name: "한미약품",
+      started_on: "2026-01-21",
+      start_rank: 1,
+      start_reason: ["증권사 리포트"],
+      latest_selected_on: "2026-06-04",
+      latest_selected_rank: 1,
+      baseline_comparison_date: "2026-06-04",
+      baseline_comparison: {
+        evidence_changes: ["TARGET_RAISED"],
+        data_gaps: [],
+        evidence_level: "CAPTURED",
+        summary: "동일 증권사 목표가가 상향됐습니다.",
+        details: [],
+      },
+      lifecycle: "TRACKING",
+      ended_on: null,
+      closure_reason: null,
+      selection_status: "TOP2_REMOVED",
+      evidence_level: "CAPTURED",
+      summary: "동일 증권사 목표가가 상향됐습니다.",
+      checkpoints: [checkpoint],
+    };
+    const other = {
+      ...hanmi,
+      observation_id: "271560:2026-02-12",
+      stock_code: "271560",
+      stock_name: "오리온",
+      started_on: "2026-02-12",
+      latest_selected_on: "2026-06-02",
+      baseline_comparison_date: null,
+      baseline_comparison: null,
+      checkpoints: [{ ...checkpoint, business_date: "2026-06-02", close_capture_outcome: null, close_data_completeness: null, close_initial_comparison: null }],
+    };
+    const tracking = {
+      date: "2026-06-05",
+      previous_date: "2026-06-04",
+      current_origin: "CAPTURED",
+      previous_origin: "CAPTURED",
+      today_top2: [],
+      changes: [],
+      observations: [hanmi, other],
+      unavailable_reason: null,
+    };
+    const watchPanel = Panel({ tracking, detail: true, selectedObservationId: hanmi.observation_id });
+    const markup = text(watchPanel);
+    assert.match(markup, /한미약품 \(128940\)/);
+    assert.match(markup, /선정 당시 대비/);
+    assert.match(markup, /660000원 → 700000원/);
+    assert.match(markup, /CLOSE 당시 기록 · 부분 완료/);
+    assert.match(markup, /INITIAL 완료 · 보고서 완료 · 뉴스 완료 · Toss 가격 부분 완료 · Toss 수급 미기록 · 마감 미기록/);
+    assert.match(markup, /종가 Top2 오늘 Top2 유지/);
+    assert.match(markup, /Toss 수급 부분 완료 · 마감 부분 완료/);
+    assert.match(markup, /INITIAL과 CLOSE 비교 · 종가 순서 변경/);
+    assert.match(markup, /보고서 수신/);
+    assert.match(markup, /CLOSE 가격 수신/);
+    assert.ok(markup.includes(new Intl.DateTimeFormat("ko-KR", {
+      dateStyle: "short", timeStyle: "short", timeZone: "Asia/Seoul",
+    }).format(new Date("2026-06-04T15:00:00+09:00"))));
+    assert.equal(markup.match(/660000원 → 700000원/g)?.length, 1);
+    assert.ok(markup.includes("observation=128940%3A2026-01-21"));
+    const mainPanel = Panel({ tracking, detail: false });
+    const mainMarkup = text(mainPanel);
+    assert.match(mainMarkup, /한미약품/);
+    assert.match(mainMarkup, /오리온/);
+    assert.match(mainMarkup, /목표가 상향/);
+    assert.doesNotMatch(mainMarkup, /660000원 → 700000원/);
+    const reconstructedPanel = Panel({ tracking: {
+      ...tracking,
+      observations: [{
+        ...hanmi,
+        checkpoints: [{
+          ...checkpoint,
+          close_origin: "RECONSTRUCTED",
+          close_decision_as_of: null,
+          close_capture_outcome: null,
+          close_data_completeness: null,
+        }],
+      }],
+    }, detail: true });
+    assert.match(text(reconstructedPanel), /CLOSE 저장 자료 재구성/);
+    assert.doesNotMatch(text(reconstructedPanel), /CLOSE 저장 자료 재구성 · 완료/);
   } finally {
     delete globalThis.__trackingJsx;
   }

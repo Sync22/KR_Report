@@ -5,6 +5,7 @@ from argparse import Namespace
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -1108,6 +1109,233 @@ def test_decision_journal_dry_run_json_freezes_candidate_pool(tmp_path, monkeypa
     assert "flow_freshness" in payload["candidates"][0]
     assert "news_direct_count" in payload["candidates"][0]
     assert "target_revision_available" in payload["candidates"][0]
+
+
+def test_scheduled_poll_records_capture_receipt_after_summaries_and_isolates_capture_failure(
+    tmp_path, monkeypatch, capsys,
+) -> None:
+    completion_now = datetime.now(ZoneInfo("Asia/Seoul")) + timedelta(seconds=1)
+    fixed_now = completion_now - timedelta(seconds=2)
+
+    class PollTime(datetime):
+        calls = 0
+
+        @classmethod
+        def now(cls, tz=None):
+            cls.calls += 1
+            return fixed_now if cls.calls == 1 else completion_now
+
+    monkeypatch.setattr(cli_module, "datetime", PollTime)
+    monkeypatch.setenv("STOCK_MONITOR_CANDIDATE_LIFECYCLE_CAPTURE", "1")
+    monkeypatch.setattr(cli_module, "_scheduled_skip_reason", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(cli_module, "_operation_profile_skip_reason", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(cli_module, "is_within_time_window", lambda *_args, **_kwargs: True)
+    config = RuntimeConfig.from_env(root_dir=tmp_path)
+    repository = StockMonitorRepository(config.db_path, timezone=config.timezone)
+    repository.initialize()
+    capture_calls = []
+
+    def fail_capture(command, **_kwargs):
+        capture_calls.append(command)
+        raise FileNotFoundError("Node capture runner unavailable")
+
+    monkeypatch.setattr(cli_module.subprocess, "Popen", fail_capture)
+
+    def completed_poll(*_args, **kwargs):
+        assert repository.list_daily_summaries(fixed_now.date()) == []
+        assert repository.list_operation_events(
+            component="poll", event_type="candidate-decision-ready", business_date=fixed_now.date(),
+        ) == []
+        repository.record_operation_event(OperationEvent(
+            event_time=fixed_now,
+            component="poll",
+            event_type="manual-poll",
+            status="success",
+            detail=f"api_item_parse_errors=0; candidate_capture_token={kwargs['candidate_capture_token']}",
+        ))
+        repository.insert_reports(
+            [
+                Report(
+                    business_date=fixed_now.date(),
+                    stock_name="삼성전자",
+                    stock_code="005930",
+                    title="당일 리포트",
+                    broker_name="테스트증권",
+                    published_at=fixed_now.replace(hour=8),
+                    collected_at=fixed_now,
+                    source_id="candidate-ready-report",
+                    identity_key="candidate-ready-report",
+                )
+            ]
+        )
+        repository.rebuild_daily_summaries(fixed_now.date())
+        return 0
+
+    monkeypatch.setattr(cli_module, "_run_manual_poll", completed_poll)
+
+    result = cli_module._run_scheduled_poll(
+        config, repository, limit=50, dry_run=False, headless=True, send_intraday_alert=False,
+    )
+
+    events = repository.list_operation_events(
+        component="poll", event_type="candidate-decision-ready", business_date=fixed_now.date(),
+    )
+    assert result == 0
+    assert len(events) == 1
+    assert events[0].status == "success"
+    assert events[0].business_date == fixed_now.date()
+    assert events[0].event_time >= fixed_now
+    assert len(capture_calls) == 1
+    assert "--phase" in capture_calls[0]
+    assert "INITIAL" in capture_calls[0]
+    assert "Node capture runner unavailable" in capsys.readouterr().err
+
+
+def test_scheduled_poll_failure_does_not_create_candidate_capture_receipt(tmp_path, monkeypatch) -> None:
+    fixed_now = datetime(2026, 12, 2, 9, 5, tzinfo=ZoneInfo("Asia/Seoul"))
+
+    class PollTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 12, 2, 9, 5, tzinfo=tz)
+
+    monkeypatch.setattr(cli_module, "datetime", PollTime)
+    monkeypatch.setenv("STOCK_MONITOR_CANDIDATE_LIFECYCLE_CAPTURE", "1")
+    monkeypatch.setattr(cli_module, "_scheduled_skip_reason", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(cli_module, "_operation_profile_skip_reason", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(cli_module, "is_within_time_window", lambda *_args, **_kwargs: True)
+    config = RuntimeConfig.from_env(root_dir=tmp_path)
+    repository = StockMonitorRepository(config.db_path, timezone=config.timezone)
+    repository.initialize()
+    monkeypatch.setattr(cli_module, "_run_manual_poll", lambda *_args, **_kwargs: (_ for _ in ()).throw(RuntimeError("poll failed")))
+
+    with pytest.raises(RuntimeError, match="poll failed"):
+        cli_module._run_scheduled_poll(
+            config, repository, limit=50, dry_run=False, headless=True, send_intraday_alert=False,
+        )
+
+    assert repository.list_operation_events(
+        component="poll", event_type="candidate-decision-ready", business_date=fixed_now.date(),
+    ) == []
+
+
+def test_scheduled_poll_does_not_capture_stale_same_day_summaries(tmp_path, monkeypatch) -> None:
+    fixed_now = datetime(2026, 12, 2, 9, 5, tzinfo=ZoneInfo("Asia/Seoul"))
+
+    class PollTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 12, 2, 9, 5, tzinfo=tz)
+
+    monkeypatch.setattr(cli_module, "datetime", PollTime)
+    monkeypatch.setenv("STOCK_MONITOR_CANDIDATE_LIFECYCLE_CAPTURE", "1")
+    monkeypatch.setattr(cli_module, "_scheduled_skip_reason", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(cli_module, "_operation_profile_skip_reason", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(cli_module, "is_within_time_window", lambda *_args, **_kwargs: True)
+    config = RuntimeConfig.from_env(root_dir=tmp_path)
+    repository = StockMonitorRepository(config.db_path, timezone=config.timezone)
+    repository.initialize()
+    repository.insert_reports(
+        [
+            Report(
+                business_date=fixed_now.date(),
+                stock_name="삼성전자",
+                stock_code="005930",
+                title="기존 리포트",
+                broker_name="테스트증권",
+                published_at=fixed_now.replace(hour=8),
+                collected_at=fixed_now.replace(hour=8, minute=30),
+                source_id="stale-candidate-report",
+                identity_key="stale-candidate-report",
+            )
+        ]
+    )
+    repository.rebuild_daily_summaries(fixed_now.date())
+    with repository.connect() as connection, connection:
+        connection.execute(
+            "UPDATE daily_stock_summaries SET generated_at = ? WHERE business_date = ?",
+            ("2026-12-02T08:45:00+09:00", fixed_now.date().isoformat()),
+        )
+    def completed_old_date_poll(*_args, **kwargs):
+        repository.record_operation_event(OperationEvent(
+            event_time=fixed_now,
+            component="poll",
+            event_type="manual-poll",
+            status="success",
+            detail=f"api_item_parse_errors=0; candidate_capture_token={kwargs['candidate_capture_token']}",
+        ))
+        return 0
+
+    monkeypatch.setattr(cli_module, "_run_manual_poll", completed_old_date_poll)
+    monkeypatch.setattr(cli_module.subprocess, "Popen", lambda *_args, **_kwargs: pytest.fail("stale summaries must not launch capture"))
+
+    result = cli_module._run_scheduled_poll(
+        config, repository, limit=50, dry_run=False, headless=True, send_intraday_alert=False,
+    )
+
+    assert result == 0
+    assert repository.list_operation_events(
+        component="poll", event_type="candidate-decision-ready", business_date=fixed_now.date(),
+    ) == []
+
+
+def test_close_candidate_capture_receipt_binds_the_current_toss_attempt(tmp_path, monkeypatch) -> None:
+    business_date = date(2026, 12, 2)
+    start = datetime(2026, 12, 2, 20, 4, tzinfo=ZoneInfo("Asia/Seoul"))
+    token = "this-run-token"
+    monkeypatch.setenv("STOCK_MONITOR_CANDIDATE_LIFECYCLE_CAPTURE", "1")
+    config = RuntimeConfig.from_env(root_dir=tmp_path)
+    repository = StockMonitorRepository(config.db_path, timezone=config.timezone)
+    repository.initialize()
+    repository.insert_reports(
+        [
+            Report(
+                business_date=business_date,
+                stock_name="삼성전자",
+                stock_code="005930",
+                title="당일 리포트",
+                broker_name="테스트증권",
+                published_at=datetime(2026, 12, 2, 8, 0),
+                collected_at=datetime(2026, 12, 2, 8, 30),
+                source_id="close-ready-report",
+                identity_key="close-ready-report",
+            )
+        ]
+    )
+    repository.rebuild_daily_summaries(business_date)
+    repository.record_operation_event(OperationEvent(
+        event_time=start - timedelta(seconds=1), component="toss-market-context", event_type="capture",
+        status="completed", business_date=business_date, detail="candidate_capture_token=old-run",
+    ))
+    repository.record_operation_event(OperationEvent(
+        event_time=start + timedelta(seconds=1), component="toss-market-context", event_type="capture",
+        status="partial", business_date=business_date, detail=f"candidate_capture_token={token}; missing_domains=top20",
+    ))
+    repository.record_operation_event(OperationEvent(
+        event_time=start + timedelta(seconds=2), component="toss-market-context", event_type="capture",
+        status="failed", business_date=business_date, detail="command_error=retry failed",
+    ))
+    repository.record_operation_event(OperationEvent(
+        event_time=start + timedelta(seconds=3), component="after-close-news", event_type="collect",
+        status="failed", business_date=business_date, detail="test failure",
+    ))
+    with repository.connect() as connection:
+        expected = connection.execute(
+            "SELECT id FROM operation_events WHERE detail LIKE ?", (f"%{token}%",),
+        ).fetchone()
+
+    ready = cli_module._record_candidate_decision_ready(
+        config, repository, business_date=business_date, phase="CLOSE", not_before=start, source_event_token=token,
+    )
+
+    assert ready is not None
+    detail = json.loads(ready["detail"])
+    assert detail["source_event_id"] == int(expected["id"])
+    assert detail["source_event_time"] == (start + timedelta(seconds=1)).isoformat()
+    assert detail["source_status"] == "partial"
+    assert detail["after_close_news_status"] == "failed"
+    assert detail["summary_count"] == 1
+    assert detail["capture_token"]
 
 
 def test_decision_journal_dry_run_recent_business_days_wraps_read_only_runs(tmp_path, monkeypatch, capsys) -> None:

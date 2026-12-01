@@ -277,23 +277,25 @@ function describe(previous: CandidateDecision, current: CandidateDecision | null
   ];
 }
 
-export function comparePreviousCandidates(
+function compareCandidates(
   previous: CandidateDecision | null,
   current: CandidateDecision | null,
   expectedCurrentDate: string,
   laterClosures: CandidateDecision["closed_observations"] = [],
+  stockCodes: readonly string[] = previous?.top2 ?? [],
 ): CandidateChange[] {
   if (!previous) return [];
   if (current !== null && current.business_date !== expectedCurrentDate) current = null;
   const earlierRows = new Map(previous.population.map((row) => [row.stock_code, row]));
   const currentRows = new Map(current?.population.map((row) => [row.stock_code, row]) ?? []);
-  return previous.top2.map((stockCode, index) => {
+  return [...new Set(stockCodes)].map((stockCode) => {
     const previousRow = earlierRows.get(stockCode);
     const currentRow = currentRows.get(stockCode);
     const closure = explicitClosures(current, stockCode, laterClosures);
+    const previousSelectedIndex = previous.top2.indexOf(stockCode);
     const selectedIndex = current?.top2.indexOf(stockCode) ?? -1;
     const todaySelected = current ? selectedIndex >= 0 : null;
-    const displacement = current && currentRow && !todaySelected
+    const displacement = current && previousSelectedIndex >= 0 && currentRow && !todaySelected
       ? selectionCounterfactual(previous, current, currentRow) : null;
     const comparableDecision = current !== null && previous.phase === current.phase && previous.policy_version === current.policy_version;
     const comparableSelection = comparableDecision && previous.selection_basis === current?.selection_basis;
@@ -386,7 +388,7 @@ export function comparePreviousCandidates(
       reasons: orderedReasons,
       previous_date: previous.business_date,
       current_date: current?.business_date ?? expectedCurrentDate,
-      previous_rank: index + 1,
+      previous_rank: previousSelectedIndex >= 0 ? previousSelectedIndex + 1 : previousRow?.fallback_rank ?? 0,
       current_rank: currentRank,
       today_selected: todaySelected,
       selection_status: selectionStatus,
@@ -399,4 +401,22 @@ export function comparePreviousCandidates(
         displacement, closure, deltas, newAdverse, gaps, summary),
     };
   });
+}
+
+export function comparePreviousCandidates(
+  previous: CandidateDecision | null,
+  current: CandidateDecision | null,
+  expectedCurrentDate: string,
+  laterClosures: CandidateDecision["closed_observations"] = [],
+): CandidateChange[] {
+  return compareCandidates(previous, current, expectedCurrentDate, laterClosures);
+}
+
+export function compareCandidateObservation(
+  previous: CandidateDecision,
+  current: CandidateDecision | null,
+  stockCode: string,
+  expectedCurrentDate: string,
+): CandidateChange | null {
+  return compareCandidates(previous, current, expectedCurrentDate, [], [stockCode])[0] ?? null;
 }

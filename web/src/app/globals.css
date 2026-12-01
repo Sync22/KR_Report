@@ -717,6 +717,29 @@ details[open] > .disclosure-summary::after { content: "▾ 접기"; }
 .previous-candidate-facts li { display: flex; flex-wrap: wrap; gap: 4px 8px; line-height: 1.4; }
 .previous-candidate-facts time { color: var(--sm-muted); font-size: 10px; }
 .previous-candidate-empty { margin: 8px 0; color: var(--sm-muted); font-size: 12px; }
+.previous-candidate-watch-link { grid-column: 2; grid-row: 2; margin: 0; font-size: 11px; }
+.previous-candidate-watch-link a, .previous-candidate-observation-list a { color: var(--sm-accent); font-weight: 700; text-underline-offset: 3px; }
+.previous-candidate-observation-list { margin: 8px 0 12px; border-bottom: 1px solid var(--sm-line); font-size: 11px; }
+.previous-candidate-observation-list > summary { padding: 7px 0; color: var(--sm-accent); cursor: pointer; font-weight: 700; }
+.previous-candidate-observation-list ul { display: grid; gap: 5px; max-height: 240px; overflow: auto; margin: 0; padding: 0 0 8px; list-style: none; }
+.previous-candidate-observation-list li { display: grid; gap: 2px; padding: 5px 0; border-top: 1px solid var(--sm-line); }
+.previous-candidate-observation-list li > span { color: var(--sm-muted); }
+.previous-candidate-observation-list a[aria-current="page"] { color: var(--sm-ink); text-decoration-thickness: 2px; }
+.previous-candidate-observation > header { display: flex; flex-wrap: wrap; gap: 5px 10px; align-items: baseline; font-size: 12px; font-weight: 700; }
+.previous-candidate-observation > header a { color: var(--sm-accent); text-underline-offset: 3px; }
+.previous-candidate-observation > header span { color: var(--sm-muted); font-size: 10px; font-weight: 400; }
+.previous-candidate-observation .previous-candidate-summary { margin: 6px 0; font-size: 12px; line-height: 1.5; }
+.previous-candidate-timeline { margin-top: 8px; border-top: 1px solid var(--sm-line); }
+.previous-candidate-start-reason, .previous-candidate-baseline, .previous-candidate-close { margin: 6px 0; font-size: 11px; line-height: 1.45; }
+.previous-candidate-days { display: grid; gap: 8px; margin: 8px 0 0; padding: 0; list-style: none; }
+.previous-candidate-days > li { padding: 8px 0; border-top: 1px solid var(--sm-line); font-size: 11px; }
+.previous-candidate-days > li > header { display: flex; flex-wrap: wrap; gap: 4px 10px; align-items: baseline; color: var(--sm-muted); }
+.previous-candidate-days > li > header time { color: var(--sm-ink); font-weight: 750; }
+.previous-candidate-days > li > header a { color: var(--sm-accent); text-underline-offset: 3px; }
+.previous-candidate-days > li > p { margin: 5px 0; line-height: 1.45; }
+.previous-candidate-receipt-times { display: flex; flex-wrap: wrap; gap: 3px 12px; margin: 5px 0; padding: 0; list-style: none; color: var(--sm-muted); font-size: 10px; }
+.previous-candidate-receipt-times li { display: flex; flex-wrap: wrap; gap: 4px; }
+.previous-candidate-close { color: var(--sm-accent); }
 .stock-summary-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .stock-summary-heading h1 { flex: 1; min-width: 0; }
 .stock-summary-page .stock-summary-table-wrap { max-height: none; overflow-x: auto; overscroll-behavior: contain; border: 0; border-radius: 0; background: transparent; }

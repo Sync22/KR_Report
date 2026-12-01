@@ -4,6 +4,8 @@ export type CandidateEvidenceReceipt = {
   kind: "REPORT" | "SUMMARY" | "NEWS" | "PRICE" | "FLOW" | "COHORT";
   reference: string;
   received_at: string | null;
+  published_at?: string;
+  publication_time_precision?: "DATE_ONLY" | "SOURCE_TIMESTAMP";
 };
 
 export type CandidateAdverseNewsEvidence = {
@@ -14,6 +16,7 @@ export type CandidateAdverseNewsEvidence = {
   relevance: "direct";
   lineage_type: "independent";
   published_at: string;
+  publication_time_precision: "DATE_ONLY" | "SOURCE_TIMESTAMP";
   received_at: string;
 };
 
@@ -26,6 +29,7 @@ export type LegacyCandidateAdverseNewsReference = {
   relevance?: never;
   lineage_type?: never;
   published_at?: never;
+  publication_time_precision?: never;
 };
 
 export type CandidateDecisionRow = {
@@ -46,7 +50,15 @@ export type CandidateDecisionRow = {
   missing_information: string[];
   report_count: number;
   broker_count: number;
-  broker_targets: { broker: string; target: number; reference: string; received_at: string | null; business_date?: string }[];
+  broker_targets: {
+    broker: string;
+    target: number;
+    reference: string;
+    received_at: string | null;
+    business_date?: string;
+    published_at?: string;
+    publication_time_precision?: "DATE_ONLY" | "SOURCE_TIMESTAMP";
+  }[];
   adverse_news: (CandidateAdverseNewsEvidence | LegacyCandidateAdverseNewsReference)[];
   news_complete: boolean;
   news_collection_status?: "COMPLETE" | "INCOMPLETE" | "FAILED" | "NOT_RECORDED";
@@ -62,6 +74,36 @@ export type CandidateDecisionSource = {
   excluded_missing_code_count: number;
 };
 
+export type CandidateDataCompletenessStatus = "COMPLETE" | "PARTIAL" | "NOT_RECORDED";
+
+export type CandidateDataCompleteness = {
+  reports: CandidateDataCompletenessStatus;
+  news: CandidateDataCompletenessStatus;
+  toss_price: CandidateDataCompletenessStatus;
+  toss_flow: CandidateDataCompletenessStatus;
+  close_snapshot: CandidateDataCompletenessStatus;
+};
+
+export type CandidateCaptureEventReference = {
+  event_id: number;
+  component: string;
+  event_type: string;
+  status: string;
+  event_time: string;
+};
+
+export type CandidateInitialComparison = {
+  initial_decision_id: string | null;
+  status: "COMPARED" | "INITIAL_MISSING";
+  initial_top2: string[] | null;
+  close_top2: string[];
+  added: string[];
+  removed: string[];
+  order_changed: boolean;
+};
+
+export type CandidateObservationReference = { stock_code: string; observation_id: string };
+
 export type CandidateDecisionInput = CandidateDecisionSource & {
   business_date: string;
   phase: "INITIAL" | "CLOSE";
@@ -71,10 +113,16 @@ export type CandidateDecisionInput = CandidateDecisionSource & {
   policy_version: string;
   selector_revision: string | null;
   closed_observations: { stock_code: string; reason: string; received_at: string }[];
+  capture_outcome?: "COMPLETE" | "PARTIAL";
+  data_completeness?: CandidateDataCompleteness;
+  capture_event_reference?: CandidateCaptureEventReference;
+  capture_trigger_event_reference?: CandidateCaptureEventReference;
+  initial_comparison?: CandidateInitialComparison;
 };
 
 export type CandidateDecision = CandidateDecisionInput & {
-  schema_version: 1;
+  schema_version: 1 | 2;
+  observations: CandidateObservationReference[];
   input_hash: string;
   result_hash: string;
   decision_id: string;

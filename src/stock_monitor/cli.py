@@ -2325,8 +2325,12 @@ def main(argv: list[str] | None = None) -> int:
             as_json=args.json,
         )
     if args.command == "toss-market-context-capture":
+        capture_started_at = datetime.now(ZoneInfo(config.timezone))
+        capture_event_token = secrets.token_hex(16) if (
+            os.getenv("STOCK_MONITOR_CANDIDATE_LIFECYCLE_CAPTURE") == "1" and args.live and args.scheduled
+        ) else None
         try:
-            return _run_toss_market_context_capture(
+            exit_code = _run_toss_market_context_capture(
                 config,
                 repository,
                 business_date=args.date,
@@ -2335,7 +2339,25 @@ def main(argv: list[str] | None = None) -> int:
                 confirm_save=args.confirm_save,
                 scheduled=args.scheduled,
                 as_json=args.json,
+                candidate_capture_token=capture_event_token,
             )
+            if exit_code == 0 and args.live and args.scheduled:
+                try:
+                    ready_event = _record_candidate_decision_ready(
+                        config,
+                        repository,
+                        business_date=args.date,
+                        phase="CLOSE",
+                        not_before=capture_started_at,
+                        source_event_token=capture_event_token,
+                    )
+                    if ready_event:
+                        _launch_candidate_decision_capture(
+                            config, business_date=args.date, phase="CLOSE", event_id=ready_event["id"],
+                        )
+                except Exception as exc:
+                    print(f"Candidate CLOSE decision capture failed: {exc}", file=sys.stderr)
+            return exit_code
         except Exception as exc:
             if not args.scheduled:
                 raise
@@ -8326,6 +8348,7 @@ def _run_toss_market_context_capture(
     scheduled: bool,
     as_json: bool,
     toss_provider: TossPriorityQuoteProvider | None = None,
+    candidate_capture_token: str | None = None,
 ) -> int:
     plan = {
         "surface": "toss-market-context-capture",
@@ -8908,6 +8931,7 @@ def _run_toss_market_context_capture(
                     f"stock_universe_markets={','.join(f'{market}:{universe_market_counts.get(market, 0)}' for market in TOSS_KR_STOCK_UNIVERSE_MARKETS)}; "
                     f"missing_domains={','.join(missing_domains) or '-'}; "
                     f"stock_universe_diagnostics={json.dumps(universe_diagnostics, separators=(',', ':'))}"
+                    + (f"; candidate_capture_token={candidate_capture_token}" if candidate_capture_token else "")
                 ),
             )
         )
@@ -10870,6 +10894,7 @@ def _run_manual_poll(
     send_intraday_alert: bool,
     collect_top_candidate_news: bool = False,
     scheduled_run_at: datetime | None = None,
+    candidate_capture_token: str | None = None,
 ) -> int:
     reports, inspection = fetch_reports(config, limit=limit, headless=headless)
     print(f"API pages fetched: {inspection.api_pages_fetched}")
@@ -10912,6 +10937,7 @@ def _run_manual_poll(
                     if scheduled_run_at is not None
                     else ""
                 )
+                + (f"; candidate_capture_token={candidate_capture_token}" if candidate_capture_token else "")
             ),
         )
     )
@@ -18423,7 +18449,8 @@ def _run_scheduled_poll(
         print(f"Skipping poll: {detail}")
         return 0
 
-    return _run_manual_poll(
+    capture_token = secrets.token_hex(16) if os.getenv("STOCK_MONITOR_CANDIDATE_LIFECYCLE_CAPTURE") == "1" else None
+    exit_code = _run_manual_poll(
         config,
         repository,
         limit=limit,
@@ -18433,7 +18460,224 @@ def _run_scheduled_poll(
         send_intraday_alert=send_intraday_alert,
         collect_top_candidate_news=True,
         scheduled_run_at=now,
+        candidate_capture_token=capture_token,
     )
+    if exit_code == 0 and not dry_run:
+        try:
+            ready_event = _record_candidate_decision_ready(
+                config, repository, business_date=today, phase="INITIAL", not_before=now,
+                source_event_token=capture_token,
+            )
+            if ready_event:
+                _launch_candidate_decision_capture(config, business_date=today, phase="INITIAL", event_id=ready_event["id"])
+        except Exception as exc:
+            print(f"Candidate INITIAL decision capture could not start: {exc}", file=sys.stderr)
+    return exit_code
+
+
+def _record_candidate_decision_ready(
+    config: RuntimeConfig,
+    repository: StockMonitorRepository,
+    *,
+    business_date: date,
+    phase: str,
+    not_before: datetime | None = None,
+    source_event_token: str | None = None,
+) -> dict[str, object] | None:
+    if os.getenv("STOCK_MONITOR_CANDIDATE_LIFECYCLE_CAPTURE") != "1":
+        return None
+    summaries = repository.list_daily_summaries(business_date)
+    if not summaries:
+        return None
+    if phase == "INITIAL":
+        if not not_before or not any(summary.generated_at >= not_before for summary in summaries):
+            return None
+        if not source_event_token:
+            return None
+        with repository.connect() as connection:
+            poll_event = connection.execute(
+                """
+                SELECT id, event_time, status, detail
+                FROM operation_events
+                WHERE component = 'poll' AND event_type = 'manual-poll' AND status = 'success'
+                  AND event_time >= ? AND INSTR(COALESCE(detail, ''), ?) > 0
+                ORDER BY event_time DESC, id DESC
+                LIMIT 1
+                """,
+                (not_before.isoformat(), source_event_token),
+            ).fetchone()
+        if not poll_event:
+            return None
+        poll_fields = {}
+        for part in str(poll_event["detail"] or "").split(";"):
+            key, separator, value = part.strip().partition("=")
+            if separator:
+                poll_fields[key] = value
+        try:
+            parse_errors = int(poll_fields.get("api_item_parse_errors", "0"))
+        except ValueError:
+            parse_errors = None
+        component = "poll"
+        event_type = "candidate-decision-ready"
+        detail = json.dumps({
+            "producer": "scheduled-poll",
+            "source_event_id": int(poll_event["id"]),
+            "source_event_time": str(poll_event["event_time"]),
+            "source_status": str(poll_event["status"]),
+            "source_capture_token": source_event_token,
+            "api_item_parse_errors": parse_errors,
+            "summary_count": len(summaries),
+        }, separators=(",", ":"))
+        status = "success"
+        source_event = None
+    elif phase == "CLOSE":
+        component = "candidate-decision"
+        event_type = "capture-ready"
+        status = "success"
+        source_event = None
+        detail = ""
+    else:
+        raise ValueError("Candidate decision capture phase must be INITIAL or CLOSE")
+
+    if phase == "CLOSE":
+        with repository.connect() as connection:
+            toss_event = connection.execute(
+                """
+                SELECT id, event_time, status
+                FROM operation_events
+                WHERE component = 'toss-market-context' AND event_type = 'capture'
+                  AND business_date = ? AND status IN ('completed', 'partial')
+                  AND (? IS NULL OR event_time >= ?)
+                  AND (? IS NULL OR INSTR(COALESCE(detail, ''), ?) > 0)
+                ORDER BY event_time DESC, id DESC
+                LIMIT 1
+                """,
+                (
+                    business_date.isoformat(),
+                    not_before.isoformat() if not_before else None,
+                    not_before.isoformat() if not_before else None,
+                    source_event_token,
+                    source_event_token,
+                ),
+            ).fetchone()
+            after_close_news = connection.execute(
+                """
+                SELECT status
+                FROM operation_events
+                WHERE component = 'after-close-news' AND event_type = 'collect' AND business_date = ?
+                  AND (? IS NULL OR event_time >= ?)
+                ORDER BY event_time DESC, id DESC
+                LIMIT 1
+                """,
+                (
+                    business_date.isoformat(),
+                    not_before.isoformat() if not_before else None,
+                    not_before.isoformat() if not_before else None,
+                ),
+            ).fetchone()
+        if not toss_event:
+            return None
+        source_event = {
+            "id": int(toss_event["id"]),
+            "event_time": str(toss_event["event_time"]),
+            "status": str(toss_event["status"]),
+        }
+        detail = json.dumps({
+            "source_event_id": source_event["id"],
+            "source_event_time": source_event["event_time"],
+            "source_status": source_event["status"],
+            "after_close_news_status": str(after_close_news["status"]) if after_close_news else "NOT_RECORDED",
+            "summary_count": len(summaries),
+        }, separators=(",", ":"))
+
+    capture_token = secrets.token_hex(16)
+    if phase == "INITIAL":
+        detail = json.dumps({
+            "producer": "scheduled-poll",
+            "capture_token": capture_token,
+            "summary_count": len(summaries),
+        }, separators=(",", ":"))
+    else:
+        detail = json.dumps({**json.loads(detail), "capture_token": capture_token}, separators=(",", ":"))
+    repository.record_operation_event(_operation_event(
+        config,
+        component=component,
+        event_type=event_type,
+        status=status,
+        business_date=business_date,
+        detail=detail,
+    ))
+    with repository.connect() as connection:
+        row = connection.execute(
+            """
+            SELECT id, event_time, status, component, event_type, business_date, detail
+            FROM operation_events
+            WHERE component = ? AND event_type = ? AND business_date = ? AND detail = ?
+            ORDER BY id DESC
+            LIMIT 1
+            """,
+            (component, event_type, business_date.isoformat(), detail),
+        ).fetchone()
+    if row is None:
+        return None
+    return dict(row)
+
+
+def _launch_candidate_decision_capture(
+    config: RuntimeConfig,
+    *,
+    business_date: date,
+    phase: str,
+    event_id: int,
+) -> bool:
+    if os.getenv("STOCK_MONITOR_CANDIDATE_LIFECYCLE_CAPTURE") != "1":
+        return False
+    ledger_path = os.getenv("STOCK_MONITOR_CANDIDATE_TRACKING_LEDGER", "data/candidate-decisions")
+    command = [
+        "node",
+        "--conditions=react-server",
+        "--experimental-strip-types",
+        str(config.root_dir / "web" / "scripts" / "capture-candidate-decision.mjs"),
+        "--db",
+        str(config.db_path),
+        "--ledger",
+        ledger_path,
+        "--date",
+        business_date.isoformat(),
+        "--phase",
+        phase,
+        "--record",
+        "--require-event",
+        "--event-id",
+        str(event_id),
+    ]
+    ledger_root = Path(ledger_path)
+    if not ledger_root.is_absolute():
+        ledger_root = config.root_dir / ledger_root
+    log_path = ledger_root / ".attempts" / business_date.isoformat() / phase / f"{event_id}.log"
+    try:
+        log_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        with log_path.open("ab") as log:
+            process = subprocess.Popen(
+                command,
+                cwd=config.root_dir,
+                stdin=subprocess.DEVNULL,
+                stdout=log,
+                stderr=subprocess.STDOUT,
+                close_fds=True,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0,
+            )
+        try:
+            log_path.chmod(0o600)
+        except OSError:
+            pass
+    except OSError as exc:
+        with log_path.open("a", encoding="utf-8") as log:
+            log.write(f"Capture worker launch failed: {exc}\n")
+        print(f"Candidate {phase} decision capture could not start: {exc}", file=sys.stderr)
+        return False
+    print(f"Candidate {phase} decision capture queued for event {event_id} (pid={process.pid}).", file=sys.stderr)
+    return True
 
 
 def _format_krx_flow_amount(value: int) -> str:

@@ -18,11 +18,13 @@ export default async function CandidateEvidencePage({
   searchParams,
   workspace,
   tracking = null,
+  selectedObservationId = null,
 }: Readonly<{
   params: Promise<{ date: string }>;
   searchParams: Promise<{ stock?: string | string[] }>;
   workspace: DailyTabWorkspace;
   tracking?: CandidateTrackingPreview | null;
+  selectedObservationId?: string | null;
 }>) {
   const [{ date }, query] = await Promise.all([params, searchParams]);
   if (!isBusinessDate(date)) notFound();
@@ -34,7 +36,7 @@ export default async function CandidateEvidencePage({
         <section className="daily-briefing watch-candidate-panel" aria-labelledby="watch-candidates-heading">
           <div className="section-header"><h1 id="watch-candidates-heading">오늘의 관찰 후보 ({date})</h1><span className="status-pill">우선 확인</span></div>
           <Message>저장 후보 근거를 불러오지 못했습니다. 잠시 후 다시 확인해 주세요.</Message>
-          <PreviousCandidatePanel tracking={tracking} headingId="watch-previous-candidate-heading" />
+          <PreviousCandidatePanel tracking={tracking} headingId="watch-previous-candidate-heading" selectedObservationId={selectedObservationId} />
         </section>
       </main>
     );
@@ -46,7 +48,7 @@ export default async function CandidateEvidencePage({
         <section className="daily-briefing watch-candidate-panel" aria-labelledby="watch-candidates-heading">
           <div className="section-header"><h1 id="watch-candidates-heading">오늘의 관찰 후보 ({date})</h1><span className="status-pill">우선 확인</span></div>
           <Message>후보 근거 응답 형식을 확인할 수 없습니다.</Message>
-          <PreviousCandidatePanel tracking={tracking} headingId="watch-previous-candidate-heading" />
+          <PreviousCandidatePanel tracking={tracking} headingId="watch-previous-candidate-heading" selectedObservationId={selectedObservationId} />
         </section>
       </main>
     );
@@ -65,7 +67,7 @@ export default async function CandidateEvidencePage({
           <span className="status-pill">우선 확인</span>
         </div>
         <p className="brief">후보를 고르면 종목 탭에서 리포트, 뉴스 근거, 가격·수급 기준을 한 번에 확인합니다.</p>
-        <PreviousCandidatePanel tracking={tracking} headingId="watch-previous-candidate-heading" />
+        <PreviousCandidatePanel tracking={tracking} headingId="watch-previous-candidate-heading" selectedObservationId={selectedObservationId} stockCode={requestedStockCode} />
         <p className="data-note">서버가 정한 저장 후보 순서 · 기준일 {payload.business_date} · 실시간 조회 없음</p>
 
         {!payload.available || payload.rows.length === 0 ? (
