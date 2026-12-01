@@ -2,9 +2,9 @@
 
 Approved Toss REST read-only boundaries, the official API inventory, and manual lab probes.
 
-## Current API And Documentation Status (2026-11-24)
+## Current API And Documentation Status (2026-12-01)
 
-- The official [latest REST OpenAPI document](https://openapi.tossinvest.com/openapi-docs/latest/openapi.json) was checked on 2026-11-24. Version `1.2.28` has 40 paths, 43 operations, and 109 schemas. All 41 previously documented method/path/operationId tuples remain. The two additions are investor trading rankings and account transaction history.
+- The official [latest REST OpenAPI document](https://openapi.tossinvest.com/openapi-docs/latest/openapi.json) was checked on 2026-12-01. Version `1.2.31` has 40 paths, 43 operations, and 109 schemas. The counts and every method/path/operationId tuple match the `1.2.28` inventory. The previous schema bodies were not compared field by field.
 - There is no repository workflow, script, or Task Scheduler job for spec updates. The active Codex automation **Toss OpenAPI nightly spec check** runs daily at 22:00 KST. It compares the official version, path/operation/schema counts, and the exact method/path/operationId set; it never reads secrets or calls Toss runtime APIs. It updates this document only when those checked values change and commits/pushes `main` only when the worktree is clean and synchronized. It does not diff every request/response schema field or provider runtime behavior. This automation is separate from the `codex/toss-openapi` branch.
 - `StockMonitor-TossCloseSnapshot` collects market data; it does not monitor API-spec changes. Market-data reads use fixed REST GET operations; live token issuance uses the fixed OAuth endpoint. The separate WebSocket AsyncAPI is not connected.
 - The local Chart Lab report-focus monitor now has a separate, fixed `GET /api/v1/candles` profile using `interval=1m`, `count=200`, and `MARKET_DATA_CHART`; it calls only after the user starts the loopback monitor and only during the Toss KRX regular session. The existing cached Toss calendar determines session/holiday boundaries. This development implementation has not made a live provider request; the required calendar/chart permission and rate budget remain to be verified on the target host.
@@ -385,8 +385,8 @@ contract is the [Toss OpenAPI Read-Only Lab Contract](#toss-openapi-read-only-la
 
 | Item | Value |
 | --- | --- |
-| Snapshot date | `2026-11-24` |
-| Official spec version | `1.2.28` |
+| Snapshot date | `2026-12-01` |
+| Official spec version | `1.2.31` |
 | OpenAPI document version | `3.1.0` |
 | Base server | `https://openapi.tossinvest.com` |
 | Paths | 40 |
@@ -710,6 +710,8 @@ This inventory was built from official documentation endpoints only:
   operations, and `109` schemas. It added `getInvestorTradingRankings` and
   `getTransactions`, with no removed method/path/operationId tuple. The
   previous schema bodies were not compared field by field.
+- The `2026-12-01` `1.2.31` recheck retained all `40` paths, `43` operations,
+  `109` schemas, and every documented method/path/operationId tuple.
 
 
 <!-- Merged from: docs/codex/toss-openapi-lab.md -->
