@@ -424,7 +424,9 @@ function targetJourney(database: DatabaseSync, rows: ReportRow[], businessDate: 
       if (price !== null) observed.push(price);
     });
     const verifiedHit = observation.status === "HIT" && observation.evidence_level === "VERIFIED";
-    const status = verifiedHit ? "hit" : observation.status === "OBSERVING" ? "in_progress" : "no_market_data";
+    const status = verifiedHit ? "hit" : observation.status === "OBSERVING" ||
+      (observation.status === "INSUFFICIENT_DATA" && observation.observed_through !== null)
+      ? "in_progress" : "no_market_data";
     return {
       report_date: row.business_date,
       broker_name: row.broker_name,

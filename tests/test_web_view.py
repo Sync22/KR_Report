@@ -6090,7 +6090,7 @@ def test_web_view_stock_detail_target_journey_tracks_report_target_events(tmp_pa
     assert journey["available"] is True
     assert journey["source"] == "stored_reports_and_stock_market_daily"
     assert journey["price_basis"] == "high_price_then_close_price"
-    assert [item["status"] for item in journey["items"]] == ["no_market_data"] * 3
+    assert [item["status"] for item in journey["items"]] == ["in_progress"] * 3
     pending, close_crossing, high_crossing = journey["items"]
     assert pending["report_date"] == "2026-06-04"
     assert pending["broker_name"] == "CC Securities"

@@ -114,7 +114,7 @@ def evaluate_target_observation(input_value: dict[str, Any]) -> dict[str, Any]:
         if cutoff_day < report_day:
             return _finish(result, reasons, "INVALID_OUTCOME_CUTOFF")
 
-    if cutoff_day.year not in DEFAULT_MARKET_HOLIDAY_COVERAGE_YEARS and expected_end is None:
+    if cutoff_day.year not in DEFAULT_MARKET_HOLIDAY_COVERAGE_YEARS:
         return _finish(result, reasons, "UNSUPPORTED_CALENDAR")
     if expected_end is not None:
         cutoff_day = min(cutoff_day, date.fromisoformat(expected_end))

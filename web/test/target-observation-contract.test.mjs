@@ -69,3 +69,12 @@ test("target contract uses the same published holiday set regardless of runtime 
     else process.env.STOCK_MONITOR_HOLIDAYS = previous;
   }
 });
+
+test("target calendar limits coverage without estimating the next year's sessions", () => {
+  assert.equal(targetWindowEnd("2024-04-09", 1), "2024-04-11");
+  assert.equal(targetWindowEnd("2025-01-24", 1), "2025-01-31");
+  assert.equal(targetWindowEnd("2026-12-30", 0), "2026-12-30");
+  assert.equal(targetWindowEnd("2026-12-30", 1), null);
+  assert.equal(targetTradingDaysAfter("2026-12-30", "2027-01-04"), null);
+  assert.equal(targetWindowEnd("2027-01-04", 0), null);
+});

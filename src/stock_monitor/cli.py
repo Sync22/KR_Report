@@ -38579,7 +38579,9 @@ def _build_web_view_target_journey(
         verified_hit = observation["status"] == "HIT" and observation["evidence_level"] == "VERIFIED"
         if verified_hit:
             status = "hit"
-        elif observation["status"] == "OBSERVING":
+        elif observation["status"] == "OBSERVING" or (
+            observation["status"] == "INSUFFICIENT_DATA" and observation["observed_through"] is not None
+        ):
             status = "in_progress"
         else:
             status = "no_market_data"

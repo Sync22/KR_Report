@@ -204,7 +204,8 @@ test("stock detail reader matches the Python public DTO using exact Toss and his
     assert.equal(snapshot.reports.find((report) => report.broker_name === "신한투자증권")?.target_price_display, "목표가 없음");
     assert.equal(snapshot.reports.find((report) => report.broker_name === "신한투자증권")?.opinion_display, "의견 없음");
     const journey = snapshot.target_journey.items[0];
-    assert.equal(journey.status, "no_market_data");
+    assert.equal(journey.status, "in_progress");
+    assert.ok(journey.observed_through);
     assert.equal(journey.observation.schema_version, 1);
     assert.equal(journey.observation.mode, "RETROSPECTIVE_OUTCOME");
     assert.equal(journey.observation.report_business_date, businessDate);

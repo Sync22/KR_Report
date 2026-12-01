@@ -34,6 +34,14 @@ def test_target_window_end_counts_confirmed_2026_market_sessions() -> None:
     assert target_window_end("2026-08-14", 20) == "2026-09-14"
 
 
+def test_target_calendar_coverage_and_year_end_boundary() -> None:
+    assert target_window_end("2024-04-09", 1) == "2024-04-11"
+    assert target_window_end("2025-01-24", 1) == "2025-01-31"
+    assert target_window_end("2026-12-30", 0) == "2026-12-30"
+    assert target_window_end("2026-12-30", 1) is None
+    assert target_window_end("2027-01-04", 0) is None
+
+
 def test_retrospective_bar_can_be_fetched_after_its_session() -> None:
     case = copy.deepcopy(next(case for case in FIXTURE["cases"] if case["name"] == "D2"))
     case["input"]["prices"][1]["price_fetched_at"] = "2026-10-01T18:00:00+09:00"

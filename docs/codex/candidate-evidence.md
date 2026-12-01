@@ -516,6 +516,8 @@ Existing response shapes retain compatibility fields. New stock-detail items exp
 
 The DESK replay matched the independent diagnostic results for 30/30 frozen reports and produced matching Python and Next results across both modes. On 24 sampled dates, all 43 stored Top2 selections matched the pre-change order. Two D+12 crossings remain provisional. Verified price eligibility is 0/30, so Phase 3 remains HOLD for confirmed product results.
 
+Target trading dates use the checked 2024–2026 market calendar. A report date, requested cutoff, or required horizon outside that coverage is held as `UNSUPPORTED_CALENDAR`. The compatibility `no_market_data` value indicates no usable calendar-scoped price rows. Existing rows with unverified evidence retain the compatibility `in_progress` value, while `observation.status` remains `INSUFFICIENT_DATA` and controls the displayed explanation.
+
 This document fixes the P1-prep boundary for target-price based observation.
 
 It can support observation-candidate recommendation, but it does not approve public numeric scoring, investment grades, buy/sell judgment, or automatic historical report backfill.
