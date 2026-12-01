@@ -218,6 +218,50 @@ test("reports only current direct adverse evidence", () => {
   assert.ok(change.explanations.every((line) => !line.text.includes("다른 종목 자료")));
 });
 
+for (const { evidence, targets, fact } of [
+  { evidence: "TARGET_RAISED", targets: [75000, 67000], fact: "상향" },
+  { evidence: "TARGET_LOWERED", targets: [65000, 67000], fact: "하향" },
+  { evidence: "TARGET_CONFLICT", targets: [75000, 64000], fact: "상향·하향 상충" },
+]) {
+  test(`${evidence} and verified new adverse news share one dated evidence summary`, () => {
+    const previous = priorDecision({ origin: "CAPTURED" });
+    previous.population[0].broker_targets.push({
+      broker: "B증권", target: 67000, business_date: PREVIOUS_DATE,
+      reference: "earlier-b-target", received_at: PREVIOUS_DATE + "T09:00:00+09:00",
+    });
+    const article = {
+      reference: "new-direct-adverse", source: "테스트 언론", stock_code: "000001", business_date: CURRENT_DATE,
+      relevance: "direct", lineage_type: "independent", published_at: CURRENT_DATE + "T09:00:00+09:00",
+      received_at: CURRENT_DATE + "T10:00:00+09:00",
+    };
+    const current = decision(CURRENT_DATE, {
+      origin: "CAPTURED",
+      top2: ["000001", "000002"],
+      population: [candidate("000001", {
+        broker_targets: targets.map((target, index) => ({
+          broker: ["A증권", "B증권"][index], target, business_date: CURRENT_DATE,
+          reference: `current-target-${index}`, received_at: CURRENT_DATE + "T09:30:00+09:00",
+        })),
+        adverse_news: [article],
+      }), candidate("000002")],
+    });
+
+    const [change] = comparePreviousCandidates(previous, current, CURRENT_DATE);
+    assert.equal(change.selection_status, "TOP2_RETAINED");
+    assert.equal(change.lifecycle, "TRACKING");
+    assert.deepEqual(change.evidence_changes, [evidence, "NEW_ADVERSE_EVIDENCE"]);
+    assert.equal(change.summary, `동일 증권사 목표가 ${fact}과 직접·독립 기사의 새 부정 내용이 확인됐습니다.`);
+    const details = change.explanations.find((line) => line.label === "오늘 달라진 사실");
+    assert.deepEqual(details.dates, [PREVIOUS_DATE, CURRENT_DATE]);
+    assert.match(details.text, /테스트 언론.*T10:00:00\+09:00/);
+
+    article.received_at = CURRENT_DATE + "T20:01:00+09:00";
+    const [beforeReceipt] = comparePreviousCandidates(previous, current, CURRENT_DATE);
+    assert.deepEqual(beforeReceipt.evidence_changes, [evidence]);
+    assert.doesNotMatch(beforeReceipt.summary, /부정 내용/);
+  });
+}
+
 test("does not turn absent current rows into termination or evidence weakening", () => {
   const previous = priorDecision();
   const current = decision(CURRENT_DATE, {

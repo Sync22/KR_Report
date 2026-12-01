@@ -207,19 +207,26 @@ function candidateChangeSummary(changes: CandidateEvidenceChange[], gaps: Candid
                                 comparableTargets: boolean, comparableNews: boolean): string {
   if (gaps.includes("CURRENT_DECISION_UNAVAILABLE")) return "오늘 판단 기록이 없어 비교할 수 없습니다.";
   if (gaps.includes("CURRENT_POPULATION_ABSENT")) return "오늘 저장 후보 모집단에서 종목을 찾지 못했습니다.";
-  let evidenceText: string;
-  if (changes.includes("TARGET_CONFLICT")) evidenceText = "동일 증권사 목표가 상향과 하향이 엇갈립니다.";
-  else if (changes.includes("TARGET_RAISED")) evidenceText = "동일 증권사 목표가가 상향됐습니다.";
-  else if (changes.includes("TARGET_LOWERED")) evidenceText = "동일 증권사 목표가가 하향됐습니다.";
-  else if (changes.includes("NEW_ADVERSE_EVIDENCE")) evidenceText = "직접·독립 기사에 새 부정 내용이 있습니다.";
-  else if (changes.includes("NO_CONFIRMED_CHANGE")) {
-    evidenceText = comparableTargets && !comparableNews
+  const conflict = changes.includes("TARGET_CONFLICT");
+  const targetChange = conflict ? "상향·하향 상충"
+    : changes.includes("TARGET_RAISED") ? "상향"
+      : changes.includes("TARGET_LOWERED") ? "하향" : null;
+  if (changes.includes("NEW_ADVERSE_EVIDENCE")) {
+    return targetChange
+      ? `동일 증권사 목표가 ${targetChange}과 직접·독립 기사의 새 부정 내용이 확인됐습니다.`
+      : "직접·독립 기사에 새 부정 내용이 있습니다.";
+  }
+  if (targetChange) {
+    return conflict ? "동일 증권사 목표가 상향과 하향이 엇갈립니다." : `동일 증권사 목표가가 ${targetChange}됐습니다.`;
+  }
+  if (changes.includes("NO_CONFIRMED_CHANGE")) {
+    return comparableTargets && !comparableNews
       ? "비교한 동일 증권사 목표가는 달라지지 않았습니다."
       : !comparableTargets && comparableNews
         ? "직접·독립 기사에서 새 부정 내용을 찾지 못했습니다."
         : "비교 가능한 목표가와 직접·독립 뉴스에서 확인된 변화가 없습니다.";
-  } else evidenceText = "비교 가능한 근거 자료가 부족해 변화 여부를 확인할 수 없습니다.";
-  return evidenceText;
+  }
+  return "비교 가능한 근거 자료가 부족해 변화 여부를 확인할 수 없습니다.";
 }
 
 function describe(previous: CandidateDecision, current: CandidateDecision | null,
