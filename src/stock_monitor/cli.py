@@ -1687,7 +1687,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     operator_review_parser.add_argument("--port", type=int, default=8767)
     operator_review_parser.add_argument(
-        "--live", action="store_true", help="Enable the explicit operator Toss investor rankings and program-trades lookups.",
+        "--live", action="store_true", help="Enable the explicit operator Toss investor rankings lookup.",
     )
     operator_review_parser.add_argument(
         "--confirm-token-reissue", action="store_true",

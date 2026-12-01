@@ -28,27 +28,6 @@ Approved Toss REST read-only boundaries, the official API inventory, and manual 
 - `GET /api/v1/stocks/{symbol}/warnings` and all other unapproved APIs remain deferred.
 - These decisions supersede the pre-key planning language below. The current operational details are in [market-data-runbook.md](market-data-runbook.md) and [mini-pc-runbook.md](mini-pc-runbook.md).
 
-## Operator Review Program Trades
-
-The official [Toss REST OpenAPI document](https://openapi.tossinvest.com/openapi-docs/latest/openapi.json) version 1.2.31 defines `GET /api/v1/stocks/{symbol}/program-trades`, operation ID `getStockProgramTrades`, in the `STOCK_TRADING_TREND` rate group. It accepts `count` and inclusive `until`. This project fixes count at 10 and the date to the selected report business date. The API returns newest-first daily records, up to that count, with optional `nextUntil`. V1 does not follow that cursor.
-
-The endpoint is approved only for the explicit button in the loopback operator-review panel. It aggregates KRX trades, excludes NXT, reports share quantities rather than traded value, and may update the current-day record until market close. Neither the response nor the provider supplies a per-record update or finality time.
-
-The route uses the stored selected-date candidate cohort and rejects symbols outside it. Its `date` and `symbol` query parameters are strictly validated. It is GET-only and requires the same direct-loopback, host, origin, Fetch Metadata, and forwarded-header checks as the existing operator lookup, plus `X-Operator-Review-Action: program-trades`. Opening the page, changing the date or candidate, and refreshing do not call Toss.
-
-Program-trade and investor-ranking requests share one in-memory OAuth token owner and process-wide in-flight lock. Token issuance remains gated by `operator-review --live --confirm-token-reissue`. The process does not issue another token on expiry or HTTP 401. A 429 honors `Retry-After` and the request can be retried only after an explicit user action. Rate-limit cooldowns are scoped by each operation's Toss rate group. Redirects remain disabled and the fixed official HTTPS host is enforced.
-
-The parsed response rejects invalid integer strings, negative buy/sell volumes, inconsistent net volumes, dates after the requested date, duplicate dates, and non-descending records. The operator projection preserves exact quantities as integer strings, totals only returned rows, and distinguishes a successful empty response from provider or schema errors. Results are in memory only: no SQLite table, scheduler, Telegram, public web-view, Paper Trading, or admin-gui integration is added.
-
-Verify offline with:
-
-```powershell
-python -m pytest tests/test_operator_program_trades.py tests/test_operator_program_trades_transport.py tests/test_operator_review.py tests/test_operator_investor_rankings.py
-python -m pytest tests/test_operator_program_trades_browser.py
-```
-
-These checks use synthetic responses and local HTTP/UI fixtures. They do not establish live permissions, actual update timing, live rate limits, or cross-host OAuth effects. Before the first live lookup, use a development Toss client whose token can be reissued without affecting the operating PC, then get explicit approval for a single-symbol request. Never use the operating PC's active client for development validation.
-
 ## Daily Top2 Candle Chart — Original UI Decision (2026-09-29)
 
 The original raw-candle chart route remains available. The Main UI now uses the combined Top2 technical-indicator panel documented below; that panel offers 50/100/200 trading-day display windows, defaults to 200, initially selects RSI 14, and uses adjusted prices. The 30/90/180 choice recorded below is historical and was superseded by the current 50/100/200 selector on 2026-10-10.
@@ -214,8 +193,7 @@ Forbidden outside the explicitly promoted read-only projections:
   market/reference endpoints: `prices` and fixed same-day stock
   `investor-trading` for the promoted `web-view` top-2 path; fixed Top20 ranking
   and KOSPI/KOSDAQ aggregate investor-trading references for the promoted
-  market-context projection; fixed count=10 `program-trades` for explicit
-  server-validated loopback operator-review candidate lookups; and
+  market-context projection; and
   `stocks`/`market-calendar-kr` for manual probes.
 - Capturing real account, holding, order, conditional-order, buying-power,
   sellable-quantity, or commission data.
@@ -242,7 +220,7 @@ Forbidden outside the explicitly promoted read-only projections:
 | --- | --- | --- |
 | Auth | `POST /oauth2/token` | Document only. No call before keys and explicit approval. |
 | Market Data | `GET /api/v1/prices`, `orderbook`, `trades`, `price-limits`, `candles` | `prices` is allowlisted for top-2 current price; `candles` is allowlisted only for the selected-date server-derived Top2 chart/indicator projection with `interval=1d`, `adjusted=true`, 200 bars per page, and at most four pages. `1m`, arbitrary symbols, and other market-data queries remain unapproved. |
-| Stock Info | `GET /api/v1/stocks`, `GET /api/v1/stocks/all`, `GET /api/v1/stocks/{symbol}/warnings`, and five daily trading-trend endpoints | `stocks/all` is allowlisted for fixed KOSPI/KOSDAQ/KR_ETC queries in the existing 20:05 capture; Top2 `investor-trading` remains bounded; `program-trades` is allowed only for explicit stored-candidate operator review. Warnings, short selling, credit trades, and securities lending remain deferred. |
+| Stock Info | `GET /api/v1/stocks`, `GET /api/v1/stocks/all`, `GET /api/v1/stocks/{symbol}/warnings`, and five daily trading-trend endpoints | `stocks/all` is allowlisted for fixed KOSPI/KOSDAQ/KR_ETC queries in the existing 20:05 capture; Top2 `investor-trading` remains bounded. Warnings and other daily trend endpoints remain deferred. |
 | Market Info | `GET /api/v1/exchange-rate`, `GET /api/v1/market-calendar/KR`, `GET /api/v1/market-calendar/US` | KR calendar is allowlisted only for the explicit read-only operator date-check CLI. Exchange rate and US calendar remain deferred. |
 | Ranking | `GET /api/v1/rankings` | Fixed `MARKET_TRADING_AMOUNT / KR / realtime / count=20` is allowlisted for the latest-date Top20 market-context projection only. Other ranking queries remain documentation only. |
 | Market Indicators | `GET /api/v1/market-indicators/prices`, `.../{symbol}/candles`, `.../{symbol}/investor-trading` | Fixed KOSPI/KOSDAQ current prices and same-day aggregate investor-trading references are allowlisted for the market-context projection. Other indicator queries remain documentation only; this is not stock-level KRX flow. |
@@ -260,7 +238,7 @@ Forbidden outside the explicitly promoted read-only projections:
 | Default/public `web-view` | Top-2 `우선 확인` current-price, same-day provisional investor-volume, current KOSPI/KOSDAQ prices, provisional aggregate investor flow, latest-date Top20 market-context projections, the explicitly requested selected-date Top2 chart/indicator projection, and GET-only search over eligible stored listing cache. | Show source, requested business date, actual candle count/date, and listing-cache reference date. The Main Top2 data and condition contract is in [data-governance.md](data-governance.md#main-top2-technical-indicator-projection). No arbitrary symbols, account/order data, public score, or trading call. |
 | Loopback lab `web-view` preview | Superseded by the promoted top-2 projection. | New visual experiments still require separate review before broadening the main path. |
 | `admin-gui` | Nothing Toss-connected. | Coarse readiness status only after lab contract and secret redaction are implemented; no token/account display. |
-| `operator-review` | Loopback-only GET panel for stored candidate evidence, explicit investor-ranking lookups, and explicit server-validated program-trade lookups. | Both live lookups use the shared in-memory session and existing live/token-reissue startup gates. Program-trade data remains transient and limited to the selected date's stored candidate cohort. |
+| `operator-review` | Implemented as a separate loopback-only GET panel for selected-date stored candidate evidence; it does not fetch live Toss data. | Do not reuse this panel for live Toss probes without a separate source review and contract. |
 | Telegram | Scheduled market-briefing slots may show the bounded current-price and market context; on-demand stock lookup uses the stored Toss universe before Naver fallback. | No live Toss request from a lookup command; no account/order data, numerical score, or trading instruction. |
 | Scheduler | Existing `StockMonitor-TossCloseSnapshot` at 20:05 captures market context and the three fixed KR stock-universe lists. Calendar checks remain manual. | No new scheduler registration, broad polling, or account/order endpoint calls. |
 | Production DB | The existing 20:05 capture writes the bounded market context and `toss_stock_universe_cache` behind the current schema and live/token/save gates. | Calendar checks do not write DB. A schema migration must be applied through the documented operator procedure before the capture can run with this version. |
@@ -493,7 +471,7 @@ Default retry policy for any future lab client:
 | Stock Info | `GET` | `/api/v1/stocks/all` | `listStocks` | No | required `market`; optional `status`, `securityType`, `commonShare` | `STOCK_ALL` | Fixed KOSPI/KOSDAQ/KR_ETC once-daily capture; stored lookup and Top20 classification only. |
 | Stock Info | `GET` | `/api/v1/stocks/{symbol}/warnings` | `getStockWarnings` | No | path `symbol` | `STOCK` | Future caution/reference allowlist. |
 | Stock Info | `GET` | `/api/v1/stocks/{symbol}/investor-trading` | `getStockInvestorTrading` | No | fixed path KR Top2 `symbol`, `count=1`, latest-date `until` | `STOCK_TRADING_TREND` | Promoted only as current-day provisional foreigner/institution net-volume reference beside the existing Top2. No DB write, candidate ordering, or trading call. |
-| Stock Info | `GET` | `/api/v1/stocks/{symbol}/program-trades` | `getStockProgramTrades` | No | stored-candidate path KR `symbol`, fixed `count=10`, inclusive selected-date `until` | `STOCK_TRADING_TREND` | Explicit loopback operator-review button only. KRX shares, no NXT or traded value, current-day data can change before close, no automatic pagination, and provider finality/update time unknown. |
+| Stock Info | `GET` | `/api/v1/stocks/{symbol}/program-trades` | `getStockProgramTrades` | No | path KR `symbol`, optional `count` max 100/`until` | `STOCK_TRADING_TREND` | Document only. Daily stock-level trend; source semantics must be reviewed before any lab use. |
 | Stock Info | `GET` | `/api/v1/stocks/{symbol}/short-selling` | `getStockShortSelling` | No | path KR `symbol`, optional `count` max 100/`until` | `STOCK_TRADING_TREND` | Document only. Daily stock-level trend; source semantics must be reviewed before any lab use. |
 | Stock Info | `GET` | `/api/v1/stocks/{symbol}/credit-trades` | `getStockCreditTrades` | No | path KR `symbol`, optional `count` max 100/`until` | `STOCK_TRADING_TREND` | Document only. Daily stock-level trend; source semantics must be reviewed before any lab use. |
 | Stock Info | `GET` | `/api/v1/stocks/{symbol}/securities-lending` | `getStockSecuritiesLending` | No | path KR `symbol`, optional `count` max 100/`until` | `STOCK_TRADING_TREND` | Document only. Daily stock-level trend; source semantics must be reviewed before any lab use. |

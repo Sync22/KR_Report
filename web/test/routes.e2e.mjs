@@ -839,7 +839,7 @@ test("Next.js does not expose access-code login or logout routes", async () => {
 });
 
 test("operator paths are not present on the public app", async () => {
-  for (const path of ["/api/status", "/admin", "/operator-review", "/api/operator-review/program-trades?date=2026-10-20&symbol=000003"]) {
+  for (const path of ["/api/status", "/admin", "/operator-review"]) {
     const response = await fetch(new URL(path, origin));
     assert.equal(response.status, 404, `${path} must stay unavailable`);
   }

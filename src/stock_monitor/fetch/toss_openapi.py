@@ -8,7 +8,6 @@ from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from types import MappingProxyType
-from typing import cast
 from urllib import error, parse, request
 
 from stock_monitor.config import _parse_bool, _read_dotenv
@@ -18,7 +17,6 @@ TOSS_OPENAPI_BASE_URL = "https://openapi.tossinvest.com"
 TOSS_OPENAPI_MAX_RESPONSE_BYTES = 1_048_576
 _SYMBOL_PATTERN = re.compile(r"^\d{6}$")
 _MARKET_RANKING_SYMBOL_PATTERN = re.compile(r"^[0-9A-Z]{6}$")
-_PROGRAM_TRADE_SYMBOL_PATTERN = re.compile(r"(?=[0-9A-Z]{0,5}[0-9])[0-9A-Z]{6}")
 _INVESTOR_RANKING_AMOUNT_PATTERN = re.compile(r"^[1-9][0-9]{0,29}$")
 _FORBIDDEN_GROUPS = ("account", "asset", "order-info", "order-history", "order", "conditional-order")
 _PRICE_FIELDS = frozenset({"symbol", "timestamp", "lastPrice", "currency"})
@@ -97,12 +95,6 @@ _STOCK_INVESTOR_TRADING_RECORD_FIELDS = frozenset(
 )
 _INVESTOR_TRADING_VOLUME_FIELDS = frozenset({"buyVolume", "sellVolume", "netBuyVolume"})
 _STOCK_INSTITUTION_TRADING_VOLUME_FIELDS = _INVESTOR_TRADING_VOLUME_FIELDS | frozenset({"breakdown"})
-_PROGRAM_TRADES_RESPONSE_FIELDS = frozenset({"nextUntil", "records"})
-_PROGRAM_TRADE_RECORD_FIELDS = frozenset({"date", "arbitrage", "nonArbitrage"})
-_PROGRAM_TRADING_VOLUME_FIELDS = frozenset({"buyVolume", "sellVolume", "netBuyVolume"})
-_PROGRAM_TRADE_INTEGER_PATTERN = re.compile(r"^-?(?:0|[1-9][0-9]*)$")
-_PROGRAM_TRADE_NONNEGATIVE_INTEGER_PATTERN = re.compile(r"^(?:0|[1-9][0-9]*)$")
-TOSS_PROGRAM_TRADES_COUNT = 10
 
 
 class TossOpenApiSafetyError(RuntimeError):
@@ -178,20 +170,6 @@ class TossInvestorRanking:
     ranked_at: datetime | None
     net_buy: tuple[TossInvestorRankingItem, ...]
     net_sell: tuple[TossInvestorRankingItem, ...]
-
-
-@dataclass(frozen=True)
-class TossProgramTradeVolume:
-    buy_volume: int
-    sell_volume: int
-    net_buy_volume: int
-
-
-@dataclass(frozen=True)
-class TossProgramTradeRecord:
-    date: date
-    arbitrage: TossProgramTradeVolume
-    non_arbitrage: TossProgramTradeVolume
 
 
 @dataclass(frozen=True)
@@ -319,20 +297,12 @@ _INVESTOR_TRADING_RANKINGS_ENDPOINT = TossReadonlyEndpoint(
     "RANKING",
     fixed_params=(("count", "10"),),
 )
-_PROGRAM_TRADES_ENDPOINT = TossReadonlyEndpoint(
-    "stock-program-trades",
-    "getStockProgramTrades",
-    "/api/v1/stocks/{symbol}/program-trades",
-    "STOCK_TRADING_TREND",
-    fixed_params=(("count", str(TOSS_PROGRAM_TRADES_COUNT)),),
-    path_symbol=True,
-)
 _FIXED_READONLY_ENDPOINTS = (
     _PROBE_READONLY_ENDPOINTS
     + _MARKET_CONTEXT_ENDPOINTS
     + (_PRIORITY_STOCK_DAILY_CANDLES_ENDPOINT, _PRIORITY_STOCK_DAILY_HISTORY_ENDPOINT)
     + _STOCK_UNIVERSE_ENDPOINTS
-    + (_INVESTOR_TRADING_RANKINGS_ENDPOINT, _PROGRAM_TRADES_ENDPOINT)
+    + (_INVESTOR_TRADING_RANKINGS_ENDPOINT,)
 )
 TOSS_READONLY_ENDPOINTS: Mapping[str, TossReadonlyEndpoint] = MappingProxyType(
     {endpoint.key: endpoint for endpoint in _PROBE_READONLY_ENDPOINTS}
@@ -532,22 +502,16 @@ def fetch_toss_readonly_endpoint(
         "priority-stock-daily-history",
         "priority-investor-trading",
         "investor-trading-rankings",
-        "stock-program-trades",
     } else list
     if not isinstance(result, expected_type):
         raise TossOpenApiParseError(f"Toss OpenAPI {endpoint.key} response had an unexpected shape.")
     try:
-        if endpoint.key == "stock-program-trades":
-            if "error" in payload:
-                raise TossOpenApiParseError("Toss OpenAPI program trades response mixed result and error.")
-            result = _parse_program_trades_response(result, params=params)
-        else:
-            _validate_readonly_result(endpoint, result, params=params)
+        _validate_readonly_result(endpoint, result, params=params)
     except TossOpenApiParseError:
         raise
     except RuntimeError as exc:
         raise TossOpenApiValidationError(str(exc)) from None
-    row_count = len(result) if isinstance(result, (list, tuple)) else 1
+    row_count = len(result) if isinstance(result, list) else 1
     return TossReadonlyResponse(
         endpoint=endpoint,
         result=result,
@@ -584,36 +548,6 @@ def fetch_toss_investor_rankings(
     if set(raw_result) != {"foreigner", "institution", "individual"}:
         raise RuntimeError("Toss investor ranking result had an unexpected shape.")
     return {investor: _parse_investor_ranking(raw_result[investor]) for investor in raw_result}
-
-
-def is_toss_program_trade_symbol(symbol: object) -> bool:
-    return isinstance(symbol, str) and _PROGRAM_TRADE_SYMBOL_PATTERN.fullmatch(symbol) is not None
-
-
-def fetch_toss_program_trades(
-    *,
-    base_url: str,
-    access_token: str,
-    symbol: str,
-    until: date,
-    timeout_seconds: float,
-    live_enabled: bool = False,
-    urlopen: Callable[..., object] = _urlopen_no_redirect,
-) -> tuple[TossProgramTradeRecord, ...]:
-    if not is_toss_program_trade_symbol(symbol):
-        raise TossOpenApiSafetyError("Toss program trades require a six-character Korean stock code.")
-    if not isinstance(until, date) or isinstance(until, datetime):
-        raise TossOpenApiSafetyError("Toss program trades require an ISO reference date.")
-    response = fetch_toss_readonly_endpoint(
-        base_url=base_url,
-        access_token=access_token,
-        endpoint=_PROGRAM_TRADES_ENDPOINT,
-        params={"symbol": symbol, "count": str(TOSS_PROGRAM_TRADES_COUNT), "until": until.isoformat()},
-        timeout_seconds=timeout_seconds,
-        live_enabled=live_enabled,
-        urlopen=urlopen,
-    )
-    return cast(tuple[TossProgramTradeRecord, ...], response.result)
 
 
 def run_toss_readonly_probe(
@@ -704,22 +638,6 @@ def _build_readonly_params(
 
 
 def _validate_fetch_params(endpoint: TossReadonlyEndpoint, params: dict[str, str]) -> None:
-    if endpoint.key == "stock-program-trades":
-        if set(params) != {"symbol", "count", "until"} or any(
-            not isinstance(value, str) for value in params.values()
-        ):
-            raise TossOpenApiSafetyError("Toss program trades require the fixed symbol, count, and until fields.")
-        if not is_toss_program_trade_symbol(params["symbol"]):
-            raise TossOpenApiSafetyError("Toss program trades require a six-character Korean stock code.")
-        if params["count"] != str(TOSS_PROGRAM_TRADES_COUNT):
-            raise TossOpenApiSafetyError("Toss program trades allow only the fixed ten-record request.")
-        try:
-            query_date = date.fromisoformat(params["until"])
-        except ValueError:
-            raise TossOpenApiSafetyError("Toss program trades require an ISO reference date.") from None
-        if query_date.isoformat() != params["until"]:
-            raise TossOpenApiSafetyError("Toss program trades require a canonical ISO reference date.")
-        return
     if endpoint.key in {"priority-stock-daily-candles", "priority-stock-daily-history"}:
         if set(params) != {"symbol", "interval", "count", "before", "adjusted"}:
             raise TossOpenApiSafetyError("Toss priority daily candles require the fixed bounded query fields.")
@@ -1030,80 +948,6 @@ def _parse_investor_ranking(value: object) -> TossInvestorRanking:
         net_buy=_parse_investor_ranking_items(value["netBuyRankings"], amount_field="netBuyAmount"),
         net_sell=_parse_investor_ranking_items(value["netSellRankings"], amount_field="netSellAmount"),
     )
-
-
-def _parse_program_trade_date(value: object, *, label: str) -> date:
-    if not isinstance(value, str):
-        raise RuntimeError(f"Toss OpenAPI program trade {label} was not an ISO date.")
-    try:
-        parsed_date = date.fromisoformat(value)
-    except ValueError:
-        raise RuntimeError(f"Toss OpenAPI program trade {label} was not an ISO date.") from None
-    if parsed_date.isoformat() != value:
-        raise RuntimeError(f"Toss OpenAPI program trade {label} was not a canonical ISO date.")
-    return parsed_date
-
-
-def _parse_program_trade_volume(value: object, *, label: str) -> TossProgramTradeVolume:
-    volume = _validate_object(value, allowed=_PROGRAM_TRADING_VOLUME_FIELDS, label=label)
-    if set(volume) != _PROGRAM_TRADING_VOLUME_FIELDS:
-        raise RuntimeError(f"Toss OpenAPI {label} omitted required fields.")
-    buy = volume["buyVolume"]
-    sell = volume["sellVolume"]
-    net = volume["netBuyVolume"]
-    if (
-        not isinstance(buy, str)
-        or not _PROGRAM_TRADE_NONNEGATIVE_INTEGER_PATTERN.fullmatch(buy)
-        or len(buy) > 30
-        or not isinstance(sell, str)
-        or not _PROGRAM_TRADE_NONNEGATIVE_INTEGER_PATTERN.fullmatch(sell)
-        or len(sell) > 30
-        or not isinstance(net, str)
-        or not _PROGRAM_TRADE_INTEGER_PATTERN.fullmatch(net)
-        or len(net) > 30
-        or int(buy) - int(sell) != int(net)
-    ):
-        raise RuntimeError(f"Toss OpenAPI {label} had invalid or inconsistent volume values.")
-    return TossProgramTradeVolume(
-        buy_volume=int(buy),
-        sell_volume=int(sell),
-        net_buy_volume=int(net),
-    )
-
-
-def _parse_program_trades_response(
-    value: object,
-    *,
-    params: dict[str, str],
-) -> tuple[TossProgramTradeRecord, ...]:
-    response = _validate_object(value, allowed=_PROGRAM_TRADES_RESPONSE_FIELDS, label="program trades")
-    if "records" not in response:
-        raise RuntimeError("Toss OpenAPI program trades response omitted records.")
-    next_until = response.get("nextUntil")
-    if next_until is not None:
-        _parse_program_trade_date(next_until, label="nextUntil")
-    raw_records = response["records"]
-    if not isinstance(raw_records, list) or len(raw_records) > TOSS_PROGRAM_TRADES_COUNT:
-        raise RuntimeError("Toss OpenAPI program trades response exceeded the fixed ten-record limit.")
-    until = _parse_program_trade_date(params["until"], label="until")
-    records = []
-    previous_date = None
-    for raw in raw_records:
-        record = _validate_object(raw, allowed=_PROGRAM_TRADE_RECORD_FIELDS, label="program trade record")
-        if set(record) != _PROGRAM_TRADE_RECORD_FIELDS:
-            raise RuntimeError("Toss OpenAPI program trade record omitted required fields.")
-        trade_date = _parse_program_trade_date(record["date"], label="record date")
-        if trade_date > until or (previous_date is not None and trade_date >= previous_date):
-            raise RuntimeError("Toss OpenAPI program trade records are outside the requested descending date range.")
-        records.append(TossProgramTradeRecord(
-            date=trade_date,
-            arbitrage=_parse_program_trade_volume(record["arbitrage"], label="program trade arbitrage"),
-            non_arbitrage=_parse_program_trade_volume(
-                record["nonArbitrage"], label="program trade non-arbitrage",
-            ),
-        ))
-        previous_date = trade_date
-    return tuple(records)
 
 
 def _parse_investor_ranking_items(value: object, *, amount_field: str) -> tuple[TossInvestorRankingItem, ...]:
