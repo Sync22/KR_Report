@@ -23,6 +23,7 @@ export type DailyTabPageProps = Readonly<{
     limit?: string | string[];
     symbol?: string | string[];
     timeframe?: string | string[];
+    observation?: string | string[];
   }>;
 }>;
 
@@ -42,13 +43,14 @@ export default async function DailyTabPage({ params, searchParams }: DailyTabPag
   const panelParams = Promise.resolve({ date });
   const panelQuery = Promise.resolve(query);
   const previousCandidateTracking = candidateTrackingEnabled ? getPreviousCandidateTrackingPreview(date) : null;
+  const selectedObservationId = typeof query.observation === "string" ? query.observation : null;
   const chartSymbol = typeof query.symbol === "string" ? query.symbol : Array.isArray(query.symbol) ? query.symbol[0] ?? "" : "";
   const initialSymbol = chartSymbol || selectedStockCode || workspace.candidates?.rows[0]?.stock_code || "";
   const chartTimeframe = isChartExplorerTimeframe(query.timeframe) ? query.timeframe : "1d";
 
   return <DailyTabPanels
     main={<MainPanel params={panelParams} workspace={workspace} tracking={previousCandidateTracking} />}
-    watch={<CandidatePanel params={panelParams} searchParams={panelQuery} workspace={workspace} tracking={previousCandidateTracking} />}
+    watch={<CandidatePanel params={panelParams} searchParams={panelQuery} workspace={workspace} tracking={previousCandidateTracking} selectedObservationId={selectedObservationId} />}
     stock={<StockPanel params={panelParams} searchParams={panelQuery} workspace={workspace} />}
     chart={chartLabEnabled ? <ChartExplorerPanel businessDate={date} initialSymbol={initialSymbol} initialTimeframe={chartTimeframe} /> : null}
   />;

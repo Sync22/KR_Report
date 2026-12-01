@@ -2,21 +2,36 @@
 
 Decision Journal v0 read-only JSON contract.
 
-## Previous Candidate Tracking Preview
+## Candidate Lifecycle V1 development preview
 
-The Main and Watch preview compare the selected market day with its immediate verified prior session. The existing selector owns the current Top2. A separate comparison shows the previous Top2 and distinguishes current selection, changes in comparable report evidence, new direct adverse evidence, data gaps, and an explicit observation end. Each explanation links to the relevant stored stock detail and date. Falling out of Top2 leaves observation continuity open.
+The existing selector owns the Main Top2. The separate lifecycle panel starts an observation at the first recorded Top2 selection for a stock and follows it through the verified exchange sessions. Consecutive selection and reappearance after exclusion continue the same observation. A later selection starts a new observation after an explicit closure. Gaps in candidate, report, or collection data leave the episode open and are shown with the date they affect.
 
 The comparison retains each broker's latest dated target, including a target from before the stock's most recent prior report date. A late receipt for an older report does not replace a newer dated target. New adverse evidence requires a direct, independent caution item and uses the article identity across collection runs.
 
 The preview separates three decisions. `selection_status` describes Top2 membership, `evidence_changes` records observed facts such as a comparable broker-target change, and `lifecycle` describes the tracked observation. A broker target increase or decrease describes that report's revision. Opposite revisions become `TARGET_CONFLICT`. Membership and lifecycle do not establish a change in the underlying evidence.
 
-The compact Main panel shows membership, the most important confirmed fact, and evidence coverage. The details disclosure holds broker values, dated source links, open questions, and lifecycle. Watch displays the same review evidence without repeating the Main Top2 list. A missing current population row, missing inputs, incomplete or failed collection, noncomparable decision policies, and an unexplained exclusion remain separate. Legacy records without collection metadata show the status as unknown. `RECONSTRUCTED` identifies a comparison of later-stored data.
+Main shows the starting date, a concise interpretation of the selection and evidence change, and the observation status. Watch exposes dated checkpoints and links to stored stock detail. A missing current population row, missing inputs, incomplete or failed collection, noncomparable decision policies, and an unexplained exclusion remain distinct. Legacy records without collection metadata show the status as unknown. `RECONSTRUCTED` identifies a replay of later-stored data. Stock-detail target observations use the [Phase 3A contract](candidate-evidence.md#phase-3a--target-outcome-contract-v1). A crossing in stored prices with unresolved source semantics is provisional.
 
 ### Development decision ledger v1
 
 The existing Decision Journal uses the selector's explicit `selected` membership. Its `rank` remains presentation order and its candidate limit remains a dry-run display limit. The private v1 capture reads the full coded population, counts excluded missing codes, preserves the actual initial Top2, and stores the independent eligible order and exact close reassessment. It retains the source receipt times, report references and comparable broker targets, reasons, unavailable evidence, and the exact private ordering tuple. Initial and close records have different phase keys. Stock issue codes can be present in the ledger without a stock detail link when the public detail route does not support that code.
 
-The ledger is a directory of content-addressed JSON records separate from SQLite. It seals inputs and results with distinct SHA‑256 hashes and verifies them on read. Writes are explicit, exclusive, and idempotent for the same record. The browser only reads. `CAPTURED` records preserve a point-in-time selector evaluation on the same KST business date and require timestamped evidence actually received by the capture cutoff and an identified selector revision. The selection event timestamp is kept separately from the observation cutoff. Historical rebuilds use `RECONSTRUCTED`, with no original `decision_as_of`. A reconstructed record cannot replace an existing captured initial decision. Internal sort inputs and evidence identifiers do not reach the rendered preview.
+The ledger is a directory of content-addressed JSON records separate from SQLite. It seals inputs and results with distinct SHA-256 hashes and verifies them on read. Writes are exclusive and idempotent. New JSON records carry the capture outcome and completeness of reports, news, Toss price, Toss flow, and the close snapshot. They retain the existing keys `phase` for decision phase and `policy_version` for selection policy version. The reader retains compatibility with the original JSON records. `CAPTURED` records preserve a selector evaluation on the same KST business date. The committed event time and evidence cutoff are recorded with the selector revision. Historical rebuilds use `RECONSTRUCTED` and leave the original `decision_as_of` unavailable. The reader prefers a captured decision over a reconstruction. Internal sort inputs and private source identifiers stay in the ledger.
+
+### Collection completion
+
+| Phase | Committed evidence | Record |
+| --- | --- | --- |
+| INITIAL | `poll/candidate-decision-ready` follows the current Poll's report insert, same-day summary rebuild, and candidate-news step. It links to the corresponding `poll/manual-poll` result and its parse-error count. | Freeze the first valid candidate set and ordered Top2 with available receipt times and coverage. |
+| CLOSE | `candidate-decision/capture-ready` follows the linked `toss-market-context/capture` completion or partial completion and records the after-close news state. See the [market-data runbook](market-data-runbook.md#read-scheduler-and-capture-status-separately). | Freeze the available close reassessment, record completed or partial coverage, and compare with the frozen INITIAL when it exists. |
+
+The clock defines a collection window. The capture uses committed receipts and a SQLite read transaction that includes the WAL. Receipts after the decision cutoff are outside its inputs. A failed or blocked attempt stays an outcome without a decision. Automatic capture only accepts dates in the verified trading calendar through 2026. A 2027 event records a blocked outcome until that calendar is approved.
+
+A verified selection can contain zero, one, or two stocks. An empty set of saved summaries requires positive confirmation from the report source. CLOSE requires committed candidate coverage to record an empty reassessment. If there are no summaries, it also needs an earlier verified INITIAL for the same session. If a candidate decision cannot be calculated, the attempt records a failure and leaves the phase without a decision.
+
+For the DESK collector, opt in with `STOCK_MONITOR_CANDIDATE_LIFECYCLE_CAPTURE=1` and set `STOCK_MONITOR_CANDIDATE_TRACKING_LEDGER` to its private ledger root. The scheduled entry points launch the Node runner without waiting for its decision. Read the attempt outcome at `.attempts/<date>/<phase>/<event-id>.json` and the worker log beside it. An interrupted worker releases its phase lock and its retry identifies the unfinished attempt. The reader uses the validated decision record for captured facts.
+
+### Read-only replay
 
 Use a development SQLite snapshot with no outstanding WAL. Build the existing Next app before starting its dedicated loopback preview.
 
@@ -25,16 +40,19 @@ Push-Location web
 npm run build
 Pop-Location
 $env:STOCK_MONITOR_CANDIDATE_TRACKING_LEDGER = 'C:\path\to\development-ledger'
+$env:STOCK_MONITOR_CANDIDATE_TRACKING_PREVIEW_PORT = '3011'
 node web/scripts/preview-candidate-tracking.mjs 'C:\path\to\development-snapshot.db'
 ```
 
 Open the loopback URL printed by the runner and select a date on its existing Main or Watch page. The dedicated preview permits stored GET and HEAD routes only. It rejects provider lookups and chart monitor control. End the preview process to close the local listener.
 
-The capture runner is `web/scripts/capture-candidate-decision.mjs`. It reads the SQLite snapshot in an immutable transaction and writes the separate ledger only when explicitly invoked. Run it with Node's `react-server` condition and `--experimental-strip-types`. Use its `--db`, `--ledger`, `--date`, and `--phase` arguments. Historical capture defaults to reconstruction. The `--record` option requires provenance and cutoff validation against the current selector revision. `--close-observation CODE --closure-reason TEXT` attaches a timestamped fact to a verified capture. The reader can apply a later closure without replacing the initial Top2.
+The capture runner is `web/scripts/capture-candidate-decision.mjs`. Run it with Node's `react-server` condition and `--experimental-strip-types`. Its `--db`, `--ledger`, `--date`, and `--phase` arguments identify the source and destination. The default mode writes a `RECONSTRUCTED` replay. To retry a committed DESK event, use `--record --require-event --event-id ID` with its original date and phase. The runner validates the source and readiness events, opens a WAL-aware read-only transaction, and serializes publishing per date and phase outside the source database.
 
-The DESK stored snapshot reproduced every public candidate DTO across 219 dates. The 2026-11-24 preview reported reasons as unknown for 오리온 and AJ네트웍스 after their 2026-11-23 selection because current rows were missing. The 2026-06-04 preview reported that 한미약품 stayed selected from the prior open session on 2026-06-02, with evidence gaps shown separately. Both historical examples are `RECONSTRUCTED`.
+For an explicit closure on a verified session, use `--record --phase CLOSE --close-observation CODE --closure-reason TEXT`. The standalone closure record is separate from INITIAL or CLOSE candidate selection. It preserves the operator-received time and works on a date without a candidate decision.
 
-This is a development-only preview. Operational placement of the ledger, retention, capture timing and any scheduler integration require separate approval and operational validation. There is no SQLite schema migration for this preview.
+The capture process needs write access to the ledger root and the preview needs read access. Provision a private local directory and inherit an NTFS ACL from that directory on Windows. Keep the reader account read-only when deploying with separate identities. Back up the ledger alongside the corresponding SQLite snapshot using the operator-configured backup location and retention policy. Verify the restored JSON files with `readCandidateDecision` before use. Preserve each tracked observation's starting decision and its recorded closure when applying a retention policy.
+
+This is a DESK development preview. Operational placement, backup and retention, account permissions, capture timing, and scheduler integration require separate approval and operational verification. SQLite stays at schema 13.
 
 ## Included sections
 - Decision Journal v0 JSON Contract

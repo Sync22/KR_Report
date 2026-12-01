@@ -1,6 +1,8 @@
 import json
 from datetime import datetime
 from pathlib import Path
+from types import SimpleNamespace
+from zoneinfo import ZoneInfo
 
 import stock_monitor.cli as cli_module
 import stock_monitor.fetch.naver_research as naver_research_module
@@ -13,6 +15,7 @@ from stock_monitor.fetch.naver_research import (
     _parse_api_item,
     _parse_candidate_row,
     fetch_reports,
+    inspection_to_fixture_payload,
     parse_reports_from_inspection_fixture_payload,
 )
 
@@ -328,3 +331,45 @@ def test_poll_skips_malformed_write_dates_and_records_parse_error_count(tmp_path
     assert len(reports) == 1
     assert reports[0].source_id == "94123"
     assert "api_item_parse_errors=6" in events[0].detail
+
+
+def test_inspection_fixture_preserves_a_confirmed_empty_api_collection() -> None:
+    inspection = PageInspection(
+        url="https://stock.naver.com",
+        title="",
+        tab_clicked=True,
+        network_urls=(),
+        api_pages_fetched=1,
+        api_items=(),
+        candidate_rows=(),
+        api_empty_response_confirmed=True,
+        api_response_unverified=False,
+    )
+
+    payload = inspection_to_fixture_payload(
+        inspection,
+        collected_at=datetime(2026, 12, 2, 8, 30, tzinfo=ZoneInfo("Asia/Seoul")),
+        timezone="Asia/Seoul",
+    )
+
+    assert payload["api_empty_response_confirmed"] is True
+    assert payload["api_response_unverified"] is False
+    assert payload["api_items"] == []
+    assert payload["candidate_rows"] == []
+
+    legacy_inspection = SimpleNamespace(
+        url="https://stock.naver.com",
+        title="",
+        tab_clicked=False,
+        network_urls=(),
+        api_pages_fetched=1,
+        api_items=(),
+        candidate_rows=(),
+    )
+    legacy_payload = inspection_to_fixture_payload(
+        legacy_inspection,
+        collected_at=datetime(2026, 12, 2, 8, 30, tzinfo=ZoneInfo("Asia/Seoul")),
+        timezone="Asia/Seoul",
+    )
+    assert legacy_payload["api_empty_response_confirmed"] is False
+    assert legacy_payload["api_response_unverified"] is False

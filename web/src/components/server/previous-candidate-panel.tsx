@@ -32,9 +32,30 @@ const gapLabels: Record<Tracking["changes"][number]["data_gaps"][number], string
 };
 
 const lifecycleLabels: Record<Tracking["changes"][number]["lifecycle"], string> = {
-  TRACKING: "추적 중",
+  TRACKING: "추적 중 · 종료 미확인",
   EXPLICITLY_ENDED: "명시적 관찰 종료",
-  LIFECYCLE_UNDETERMINED: "관찰 생애주기 미확정",
+  LIFECYCLE_UNDETERMINED: "종료 여부 미확정",
+};
+
+const episodeSelectionLabels: Record<Tracking["observations"][number]["selected_date_status"], string> = {
+  TOP2_RETAINED: "포함",
+  TOP2_REMOVED: "제외",
+  TOP2_UNKNOWN: "미확인",
+};
+
+const checkpointSelectionLabels: Record<Tracking["changes"][number]["selection_status"], string> = {
+  TOP2_RETAINED: "포함",
+  TOP2_REMOVED: "제외",
+  TOP2_UNKNOWN: "미확인",
+};
+
+const receiptKindLabels: Record<Observation["checkpoints"][number]["receipt_times"][number]["kind"], string> = {
+  REPORT: "보고서",
+  SUMMARY: "요약",
+  NEWS: "뉴스",
+  PRICE: "가격",
+  FLOW: "수급",
+  COHORT: "선정 자료",
 };
 
 function originLabel(origin: Tracking["current_origin"]): string {
@@ -76,11 +97,189 @@ function StockLink({ date, code, name }: Readonly<{ date: string; code: string; 
   return href ? <Link href={href} prefetch={false}>{name} ({code})</Link> : <span>{name}</span>;
 }
 
+type Observation = Tracking["observations"][number];
+type CompletenessStatus = NonNullable<Observation["checkpoints"][number]["data_completeness"]>["reports"];
+
+function observationHref(date: string, observationId: string, stockCode: string | null): string {
+  const query = new URLSearchParams({ observation: observationId });
+  if (stockCode) query.set("stock", stockCode);
+  return "/daily/" + date + "/candidates?" + query;
+}
+
+function shortDate(date: string): string {
+  return date.slice(5).replace("-", ".");
+}
+
+function observationSummary(item: Observation, selectedDate: string): string {
+  const latest = item.checkpoints.at(-1);
+  const baselineChanges = item.baseline_comparison?.evidence_changes ?? [];
+  const comparison = baselineChanges.map((change) => changeLabels[change]).join(" · ") || "비교 자료 부족";
+  const latestChanges = latest?.evidence_changes.filter((change) =>
+    change !== "NO_CONFIRMED_CHANGE" && change !== "EVIDENCE_COMPARISON_UNAVAILABLE" && !baselineChanges.includes(change)) ?? [];
+  const recent = latestChanges.length ? " · 최근 " + latestChanges.map((change) => changeLabels[change]).join(" · ") : "";
+  const lastEvidence = item.last_evidence_date
+    ? (item.last_evidence_origin === "RECONSTRUCTED" ? "마지막 저장 근거일 " : "마지막 근거일 ") + shortDate(item.last_evidence_date)
+    : "근거일 미확인";
+  const comparisonDate = item.baseline_comparison_date ? " (비교 " + shortDate(item.baseline_comparison_date) + ")" : "";
+  const endDate = item.ended_on ? " · 종료 확인 " + shortDate(item.ended_on) : "";
+  return shortDate(item.started_on) + " 시작 · 최초 선정 " + originLabel(item.start_origin) +
+    " · 사유 " + (item.start_reason[0] ?? "자료 없음") +
+    " · 최근 Top2 포함 " + shortDate(item.latest_selected_on) +
+    " · 선택일 " + shortDate(selectedDate) + " Top2 " + episodeSelectionLabels[item.selected_date_status] +
+    " · " + lastEvidence + " · 선정 당시 대비 " + comparison + comparisonDate + recent +
+    " · " + lifecycleLabels[item.lifecycle] + endDate + ".";
+}
+
+function receivedAt(value: string): string {
+  return new Intl.DateTimeFormat("ko-KR", {
+    dateStyle: "short", timeStyle: "short", timeZone: "Asia/Seoul",
+  }).format(new Date(value));
+}
+
+function completenessLabel(status: CompletenessStatus): string {
+  return status === "COMPLETE" ? "완료" : status === "PARTIAL" ? "부분 완료" : "미기록";
+}
+
+function completenessSummary(data: Observation["checkpoints"][number]["data_completeness"]): string {
+  if (!data) return "";
+  return "보고서 " + completenessLabel(data.reports) + " · 뉴스 " + completenessLabel(data.news) +
+    " · Toss 가격 " + completenessLabel(data.toss_price) + " · Toss 수급 " + completenessLabel(data.toss_flow) +
+    " · 마감 " + completenessLabel(data.close_snapshot);
+}
+
+function closeCaptureLabel(origin: Observation["checkpoints"][number]["close_origin"], outcome: Observation["checkpoints"][number]["close_capture_outcome"]): string {
+  const source = origin === "RECONSTRUCTED" ? "CLOSE 저장 자료 재구성" : origin === "CAPTURED" ? "CLOSE 당시 기록" : "CLOSE 결과 기록";
+  return outcome === "COMPLETE" ? source + " · 완료" : outcome === "PARTIAL" ? source + " · 부분 완료" : source;
+}
+
+function ObservationTimeline({ item }: Readonly<{ item: Observation }>) {
+  return (
+    <div className="previous-candidate-timeline">
+      <ol className="previous-candidate-days">
+        {[...item.checkpoints].reverse().map((checkpoint) => {
+          const close = checkpoint.close_capture_outcome != null ||
+            checkpoint.close_data_completeness != null || checkpoint.close_origin != null ||
+            (checkpoint.close_top2_status !== undefined && checkpoint.close_top2_status !== "TOP2_UNKNOWN");
+          const comparison = checkpoint.close_initial_comparison;
+          return <li key={checkpoint.business_date}>
+            <header>
+              <time dateTime={checkpoint.business_date}>{checkpoint.business_date}</time>
+              <span>{checkpoint.origin ? "INITIAL · " + originLabel(checkpoint.origin) : "INITIAL 판단 자료 없음"}</span>
+              <span>INITIAL Top2 {checkpointSelectionLabels[checkpoint.selection_status]}</span>
+              <span><StockLink date={checkpoint.business_date} code={item.stock_code} name="해당일 근거 보기" /></span>
+            </header>
+            {checkpoint.decision_as_of ? <p>판단 기준 <time dateTime={checkpoint.decision_as_of}>{receivedAt(checkpoint.decision_as_of)}</time></p> : null}
+            <p>{checkpoint.summary}</p>
+            {checkpoint.capture_outcome || checkpoint.data_completeness ? <p className="previous-candidate-close">
+              INITIAL {checkpoint.capture_outcome === "COMPLETE" ? "완료" : checkpoint.capture_outcome === "PARTIAL" ? "부분 완료" : "결과 기록"}
+              {checkpoint.data_completeness ? " · " + completenessSummary(checkpoint.data_completeness) : ""}
+            </p> : null}
+            {checkpoint.evidence_changes.length ? <p className="previous-candidate-change-labels">
+              {checkpoint.evidence_changes.map((change) => <span key={change}>{changeLabels[change]}</span>)}
+            </p> : null}
+            {checkpoint.data_gaps.length ? <p className="previous-candidate-gap-labels">
+              {checkpoint.data_gaps.map((gap) => <span key={gap}>{gapLabels[gap]}</span>)}
+            </p> : null}
+            {checkpoint.details.length ? <ul className="previous-candidate-facts">
+              {checkpoint.details.map((fact, index) => <li key={fact.label + index}><span>{fact.text}</span></li>)}
+            </ul> : null}
+            {checkpoint.receipt_times.length ? <ul className="previous-candidate-receipt-times">
+              {checkpoint.receipt_times.map((receipt) => <li key={receipt.kind + receipt.received_at}>
+                <span>{receiptKindLabels[receipt.kind]} 수신</span>
+                <time dateTime={receipt.received_at}>{receivedAt(receipt.received_at)}</time>
+              </li>)}
+            </ul> : null}
+            {close ? <p className="previous-candidate-close">
+              {closeCaptureLabel(checkpoint.close_origin, checkpoint.close_capture_outcome)} · 종가 Top2 {checkpointSelectionLabels[checkpoint.close_top2_status]}
+              {checkpoint.close_decision_as_of ? " · CLOSE 판단 기준 " + receivedAt(checkpoint.close_decision_as_of) : ""}
+              {checkpoint.close_data_completeness ? " · " + completenessSummary(checkpoint.close_data_completeness) : ""}
+            </p> : null}
+            {checkpoint.close_receipt_times.length ? <ul className="previous-candidate-receipt-times">
+              {checkpoint.close_receipt_times.map((receipt) => <li key={"CLOSE" + receipt.kind + receipt.received_at}>
+                <span>CLOSE {receiptKindLabels[receipt.kind]} 수신</span>
+                <time dateTime={receipt.received_at}>{receivedAt(receipt.received_at)}</time>
+              </li>)}
+            </ul> : null}
+            {comparison ? <p className="previous-candidate-close">
+              {comparison.status === "INITIAL_MISSING" ? "INITIAL 기록 없이 CLOSE만 캡처됨" : "INITIAL과 CLOSE 비교"}
+              {comparison.added.length ? " · 종가 추가 " + comparison.added.join(", ") : ""}
+              {comparison.removed.length ? " · 종가 제외 " + comparison.removed.join(", ") : ""}
+              {comparison.order_changed ? " · 종가 순서 변경" : ""}
+              {!comparison.added.length && !comparison.removed.length && !comparison.order_changed && comparison.status === "COMPARED" ? " · Top2 구성과 순서 동일" : ""}
+            </p> : null}
+          </li>;
+        })}
+      </ol>
+      {item.ended_on ? <p className="previous-candidate-gap-labels">관찰 종료 확인 {item.ended_on} · {item.closure_reason}</p> : null}
+    </div>
+  );
+}
+
+function LifecycleObservations({
+  tracking,
+  detail,
+  selectedObservationId,
+  stockCode,
+}: Readonly<{
+  tracking: Tracking;
+  detail: boolean;
+  selectedObservationId: string | null;
+  stockCode: string | null;
+}>) {
+  const observations = tracking.observations.filter((item) => item.started_on < tracking.date)
+    .sort((left, right) => right.latest_selected_on.localeCompare(left.latest_selected_on) ||
+      left.latest_selected_rank - right.latest_selected_rank || left.stock_code.localeCompare(right.stock_code));
+  if (!observations.length) return <p className="previous-candidate-empty">연결할 이전 관찰 후보가 없습니다.</p>;
+  const visible = detail ? observations : observations.slice(0, 2);
+  const selected = visible.find((item) => item.observation_id === selectedObservationId) ?? visible[0]!;
+  return detail ? (
+    <>
+      <details className="previous-candidate-observation-list">
+        <summary>이전 관찰 기록 {observations.length}건</summary>
+        <ul>
+          {observations.map((item) => <li key={item.observation_id}>
+            <Link href={observationHref(tracking.date, item.observation_id, stockCode)} prefetch={false}
+              aria-current={item.observation_id === selected?.observation_id ? "page" : undefined}>
+              {item.stock_name} ({item.stock_code}) · 시작 {shortDate(item.started_on)} · 최근 Top2 {shortDate(item.latest_selected_on)}
+            </Link>
+            <span>선택일 Top2 {episodeSelectionLabels[item.selected_date_status]} · {lifecycleLabels[item.lifecycle]}</span>
+          </li>)}
+        </ul>
+      </details>
+      <article className="previous-candidate-observation" aria-label={selected.stock_name + " 이전 관찰 이력"}>
+        <header>
+          <StockLink date={selected.started_on} code={selected.stock_code} name={selected.stock_name} />
+        </header>
+        <p className="previous-candidate-summary">{observationSummary(selected, tracking.date)}</p>
+        <ObservationTimeline item={selected} />
+      </article>
+    </>
+  ) : <ul className="previous-candidate-list">
+    {visible.map((item) => <li className="previous-candidate-item" key={item.observation_id}>
+      <div className="previous-candidate-stock">
+        <StockLink date={item.started_on} code={item.stock_code} name={item.stock_name} />
+      </div>
+      <p className={"previous-candidate-summary previous-candidate-evidence-" + (item.baseline_comparison?.evidence_level.toLowerCase() ?? "unavailable")}>
+        {observationSummary(item, tracking.date)}
+        <span className="previous-candidate-evidence-level">
+          {"선정 당시 비교 · " + (item.baseline_comparison?.evidence_level
+            ? evidenceLevelLabel(item.baseline_comparison.evidence_level) : "비교 자료 없음")}
+        </span>
+      </p>
+      <p className="previous-candidate-watch-link">
+        <Link href={observationHref(tracking.date, item.observation_id, stockCode)} prefetch={false}>Watch에서 전체 이력 보기 →</Link>
+      </p>
+    </li>)}
+  </ul>;
+}
+
 export default function PreviousCandidatePanel({
   tracking,
   headingId = "previous-candidate-heading",
   detail = true,
-}: Readonly<{ tracking: Tracking | null; headingId?: string; detail?: boolean }>) {
+  selectedObservationId = null,
+  stockCode = null,
+}: Readonly<{ tracking: Tracking | null; headingId?: string; detail?: boolean; selectedObservationId?: string | null; stockCode?: string | null }>) {
   if (!tracking) return null;
   return (
     <section className="previous-candidate-panel" data-detail={detail ? "full" : "compact"} aria-labelledby={headingId}>
@@ -92,7 +291,9 @@ export default function PreviousCandidatePanel({
       {tracking.unavailable_reason ? (
         <p className="previous-candidate-empty" role="status">{unavailableLabel(tracking.unavailable_reason)}</p>
       ) : null}
-      {!tracking.previous_date ? (
+      {tracking.observations?.length ? (
+        <LifecycleObservations tracking={tracking} detail={detail} selectedObservationId={selectedObservationId} stockCode={stockCode} />
+      ) : !tracking.previous_date ? (
         null
       ) : tracking.changes.length ? (
         <ul className="previous-candidate-list">

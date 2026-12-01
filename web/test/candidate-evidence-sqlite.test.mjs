@@ -108,6 +108,10 @@ test("candidate evidence preserves stored cohort order and drives latest-date-on
       2, "2026-10-12T09:30:00+09:00", "poll-news", "scheduled-collect", "failed", "2026-10-12", "target_stock_codes=000003; error=fixture failure",
     );
     database.exec("SAVEPOINT tracking_adverse");
+    addReport.run(
+      "삼성전자", "000001", "날짜만 저장된 이전 목표가", "증권사 C", "2026-10-08T00:00:00+09:00", "2026-10-08",
+      "90000", 90000, null, "N/A", "2026-10-08T09:00:00+09:00", "https://example.test/date-only-report", "date-only-report", "date-only-report",
+    );
     for (const [key, relevance, lineage, lane, stockCode, stockName] of [
       ["market-risk", "market_context", "independent", "mainnews", "000002", "SK하이닉스"],
       ["recap-risk", "direct", "report_recap", "top2_search", "000002", "SK하이닉스"],
@@ -122,14 +126,46 @@ test("candidate evidence preserves stored cohort order and drives latest-date-on
         "Negative", "저장 부정 근거", "", "", "", "{}", "2026-10-12T10:01:00+09:00", link, lineage, "fixture_verified",
       );
     }
-    const adverseDecision = service.buildCandidateDecisionSourceFromDatabase(database, "2026-10-12", new Date("2026-10-12T10:02:00+09:00"));
+    addReport.run(
+      "SK하이닉스", "000002", "수신 시각 이후 리포트", "증권사 C", "2026-10-12T10:01:00+09:00", "2026-10-12",
+      null, null, null, "N/A", "2026-10-12T10:02:00.000001+09:00", "https://example.test/future-report", "future-report", "future-report",
+    );
+    addNews.run(
+      "run-b", "future-news", "2026-10-12", "000002", "SK하이닉스", 1, '["b-1"]', 1, 0, null,
+      1, "2026-10-12", 1000000, 1, "mainnews", "수신 시각 이후 뉴스",
+      "판단 시각 이후에 저장된 뉴스입니다.", "테스트 뉴스", "2026-10-12T10:02:00+09:00",
+      "https://example.test/future-news", "SK하이닉스", "direct", "title", "direct", "판단 시각 이후 자료",
+      "Negative", -1, '["Risk/Caution"]', "Negative", "저장 부정 근거", "negative_direct_news",
+      "review", "판단 시각 이후 자료", "{}", "2026-10-12T10:02:00.000001+09:00",
+      "https://example.test/future-news", "independent", "fixture_verified",
+    );
+    database.prepare("UPDATE daily_stock_summaries SET generated_at = ? WHERE business_date = ?")
+      .run("2026-10-12T10:00:00+09:00", "2026-10-12");
+    const decisionAsOf = new Date("2026-10-12T10:02:00+09:00");
+    database.exec("SAVEPOINT future_summary_timestamp");
+    database.prepare("UPDATE daily_stock_summaries SET generated_at = ? WHERE business_date = ? AND stock_code = ?")
+      .run("2026-10-12T10:02:00.000001+09:00", "2026-10-12", "000002");
+    const futureSummary = service.buildCandidateDecisionSourceFromDatabase(database, "2026-10-12", decisionAsOf, "2026-10-12T10:02:00.000000+09:00");
+    assert.equal(futureSummary.population.some((row) => row.stock_code === "000002"), false);
+    database.exec("ROLLBACK TO future_summary_timestamp; RELEASE future_summary_timestamp");
+    database.exec("SAVEPOINT inconsistent_summary_cohort");
+    database.prepare("UPDATE daily_stock_summaries SET mention_count = ? WHERE business_date = ? AND stock_code = ?")
+      .run(3, "2026-10-12", "000002");
+    const inconsistentSummary = service.buildCandidateDecisionSourceFromDatabase(database, "2026-10-12", decisionAsOf, "2026-10-12T10:02:00.000000+09:00");
+    assert.equal(inconsistentSummary.population.some((row) => row.stock_code === "000002"), false);
+    database.exec("ROLLBACK TO inconsistent_summary_cohort; RELEASE inconsistent_summary_cohort");
+    const adverseDecision = service.buildCandidateDecisionSourceFromDatabase(database, "2026-10-12", decisionAsOf, decisionAsOf);
+    assert.equal(adverseDecision.population.find((row) => row.stock_code === "000002").broker_count, 1);
     assert.deepEqual(adverseDecision.population.find((row) => row.stock_code === "000002").adverse_news, [
       {
         reference: "news:https://example.test/direct-risk", source: "테스트 뉴스", stock_code: "000002",
         business_date: "2026-10-12", relevance: "direct", lineage_type: "independent",
-        published_at: "2026-10-12T09:30:00+09:00", received_at: "2026-10-12T10:01:00+09:00",
+        published_at: "2026-10-12T09:30:00+09:00", publication_time_precision: "SOURCE_TIMESTAMP",
+        received_at: "2026-10-12T10:01:00+09:00",
       },
     ]);
+    assert.equal(adverseDecision.population.find((row) => row.stock_code === "000001").receipts
+      .some((receipt) => receipt.published_at === "2026-10-08T00:00:00+09:00" && receipt.publication_time_precision === "DATE_ONLY"), true);
     assert.equal(adverseDecision.population.find((row) => row.stock_code === "000002").news_collection_status, "COMPLETE");
     assert.equal(adverseDecision.population.find((row) => row.stock_code === "000001").news_collection_status, "INCOMPLETE");
     assert.equal(adverseDecision.population.find((row) => row.stock_code === "000003").news_collection_status, "FAILED", JSON.stringify(adverseDecision.population.find((row) => row.stock_code === "000003")));
