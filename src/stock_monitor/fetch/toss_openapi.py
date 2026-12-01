@@ -18,6 +18,7 @@ TOSS_OPENAPI_BASE_URL = "https://openapi.tossinvest.com"
 TOSS_OPENAPI_MAX_RESPONSE_BYTES = 1_048_576
 _SYMBOL_PATTERN = re.compile(r"^\d{6}$")
 _MARKET_RANKING_SYMBOL_PATTERN = re.compile(r"^[0-9A-Z]{6}$")
+_PROGRAM_TRADE_SYMBOL_PATTERN = re.compile(r"(?=[0-9A-Z]{0,5}[0-9])[0-9A-Z]{6}")
 _INVESTOR_RANKING_AMOUNT_PATTERN = re.compile(r"^[1-9][0-9]{0,29}$")
 _FORBIDDEN_GROUPS = ("account", "asset", "order-info", "order-history", "order", "conditional-order")
 _PRICE_FIELDS = frozenset({"symbol", "timestamp", "lastPrice", "currency"})
@@ -537,6 +538,8 @@ def fetch_toss_readonly_endpoint(
         raise TossOpenApiParseError(f"Toss OpenAPI {endpoint.key} response had an unexpected shape.")
     try:
         if endpoint.key == "stock-program-trades":
+            if "error" in payload:
+                raise TossOpenApiParseError("Toss OpenAPI program trades response mixed result and error.")
             result = _parse_program_trades_response(result, params=params)
         else:
             _validate_readonly_result(endpoint, result, params=params)
@@ -583,6 +586,10 @@ def fetch_toss_investor_rankings(
     return {investor: _parse_investor_ranking(raw_result[investor]) for investor in raw_result}
 
 
+def is_toss_program_trade_symbol(symbol: object) -> bool:
+    return isinstance(symbol, str) and _PROGRAM_TRADE_SYMBOL_PATTERN.fullmatch(symbol) is not None
+
+
 def fetch_toss_program_trades(
     *,
     base_url: str,
@@ -593,8 +600,8 @@ def fetch_toss_program_trades(
     live_enabled: bool = False,
     urlopen: Callable[..., object] = _urlopen_no_redirect,
 ) -> tuple[TossProgramTradeRecord, ...]:
-    if not isinstance(symbol, str) or not _SYMBOL_PATTERN.fullmatch(symbol):
-        raise TossOpenApiSafetyError("Toss program trades accept only six-digit Korean stock codes.")
+    if not is_toss_program_trade_symbol(symbol):
+        raise TossOpenApiSafetyError("Toss program trades require a six-character Korean stock code.")
     if not isinstance(until, date) or isinstance(until, datetime):
         raise TossOpenApiSafetyError("Toss program trades require an ISO reference date.")
     response = fetch_toss_readonly_endpoint(
@@ -702,8 +709,8 @@ def _validate_fetch_params(endpoint: TossReadonlyEndpoint, params: dict[str, str
             not isinstance(value, str) for value in params.values()
         ):
             raise TossOpenApiSafetyError("Toss program trades require the fixed symbol, count, and until fields.")
-        if not _SYMBOL_PATTERN.fullmatch(params["symbol"]):
-            raise TossOpenApiSafetyError("Toss program trades accept only six-digit Korean stock codes.")
+        if not is_toss_program_trade_symbol(params["symbol"]):
+            raise TossOpenApiSafetyError("Toss program trades require a six-character Korean stock code.")
         if params["count"] != str(TOSS_PROGRAM_TRADES_COUNT):
             raise TossOpenApiSafetyError("Toss program trades allow only the fixed ten-record request.")
         try:

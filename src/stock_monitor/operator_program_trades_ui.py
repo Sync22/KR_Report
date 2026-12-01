@@ -52,6 +52,7 @@ PROGRAM_TRADES_HTML = """
       <section id="program-trades-chart-section" aria-labelledby="program-trades-chart-heading" hidden>
         <h3 id="program-trades-chart-heading">일별 순매수 수량</h3>
         <p>양수는 순매수, 음수는 순매도입니다. 파란 계열은 차익, 보라 계열은 비차익입니다.</p>
+        <p id="program-trades-chart-axis-caption">관측일을 순서대로 같은 간격에 표시합니다.</p>
         <div id="program-trades-chart-scroll" role="region" aria-label="프로그램매매 일별 막대 차트" tabindex="0"></div>
       </section>
       <section id="program-trades-table-section" aria-labelledby="program-trades-table-heading" hidden>
@@ -196,26 +197,19 @@ PROGRAM_TRADES_SCRIPT = r"""
     function renderProgramTradeChart(records, reportDate, reportDayState) {
       const svgNamespace = 'http://www.w3.org/2000/svg';
       const svg = document.createElementNS(svgNamespace, 'svg');
-      const width = Math.max(700, records.length * 90 + 130);
+      const ascending = [...records].sort((first, second) => first.date.localeCompare(second.date));
+      const reportDayIndex = ascending.findIndex(record => record.date === reportDate);
+      const reportDayPresent = reportDayState === 'PRESENT' && reportDayIndex >= 0;
+      const slotCount = ascending.length + (reportDayPresent ? 0 : 1);
+      const width = Math.max(700, (slotCount - 1) * 90 + 130);
       const height = 260;
       const left = 54;
       const right = width - 30;
       const baseline = 128;
       const maxBarHeight = 74;
-      const dateNumber = value => {
-        const [year, month, day] = value.split('-').map(Number);
-        return Math.floor(Date.UTC(year, month - 1, day) / 86400000);
-      };
-      const ascending = [...records].sort((first, second) => first.date.localeCompare(second.date));
-      const reportDay = dateNumber(reportDate);
-      const firstDay = ascending.length ? dateNumber(ascending[0].date) : reportDay;
-      let startDay = Math.min(firstDay, reportDay);
-      let endDay = Math.max(firstDay, reportDay);
-      if (startDay === endDay) {
-        startDay -= 1;
-        endDay += 1;
-      }
-      const xForDay = day => left + (day - startDay) * (right - left) / (endDay - startDay);
+      const xForSlot = slot => slotCount === 1
+        ? (left + right) / 2
+        : left + slot * (right - left) / (slotCount - 1);
       const values = ascending.flatMap(record => [
         programTradeInteger(record.arbitrage.net_buy_volume),
         programTradeInteger(record.non_arbitrage.net_buy_volume),
@@ -264,8 +258,8 @@ PROGRAM_TRADES_SCRIPT = r"""
         text.textContent = label;
         svg.appendChild(text);
       });
-      ascending.forEach(record => {
-        const center = xForDay(dateNumber(record.date));
+      ascending.forEach((record, index) => {
+        const center = xForSlot(index);
         const series = [
           ['arbitrage', '차익', 'program-trades-arbitrage', record.arbitrage.net_buy_volume, -16],
           ['non_arbitrage', '비차익', 'program-trades-non-arbitrage', record.non_arbitrage.net_buy_volume, 4],
@@ -301,7 +295,8 @@ PROGRAM_TRADES_SCRIPT = r"""
         svg.appendChild(tick);
       });
       const marker = document.createElementNS(svgNamespace, 'line');
-      const markerX = xForDay(reportDay);
+      const reportDaySlot = reportDayPresent ? reportDayIndex : ascending.length;
+      const markerX = xForSlot(reportDaySlot);
       marker.setAttribute('id', 'program-trades-chart-report-day');
       marker.setAttribute('x1', String(markerX));
       marker.setAttribute('x2', String(markerX));
@@ -311,10 +306,21 @@ PROGRAM_TRADES_SCRIPT = r"""
       marker.setAttribute('aria-label', reportDate + ' 리포트 발표일');
       svg.appendChild(marker);
       const markerLabel = document.createElementNS(svgNamespace, 'text');
-      markerLabel.setAttribute('x', String(Math.min(markerX + 5, right - 92)));
+      markerLabel.setAttribute('x', String(markerX - 5));
+      markerLabel.setAttribute('text-anchor', 'end');
       markerLabel.setAttribute('y', '36');
-      markerLabel.textContent = reportDayState === 'PRESENT' ? '리포트 발표일' : '리포트일 · 기록 없음';
+      markerLabel.textContent = reportDayPresent ? '리포트 발표일'
+        : reportDayState === 'MISSING' ? '리포트일 · 기록 없음' : '리포트일 · 기록 상태 확인 불가';
       svg.appendChild(markerLabel);
+      if (!reportDayPresent) {
+        const reportTick = document.createElementNS(svgNamespace, 'text');
+        reportTick.setAttribute('x', String(markerX));
+        reportTick.setAttribute('y', String(height - 14));
+        reportTick.setAttribute('text-anchor', 'middle');
+        reportTick.textContent = reportDate.slice(5);
+        reportTick.setAttribute('aria-label', reportDate);
+        svg.appendChild(reportTick);
+      }
       const xAxis = document.createElementNS(svgNamespace, 'line');
       xAxis.setAttribute('x1', String(left));
       xAxis.setAttribute('x2', String(right));
@@ -428,9 +434,7 @@ PROGRAM_TRADES_SCRIPT = r"""
 
     function setProgramTradeCandidates(candidates, availability = 'available') {
       invalidateProgramTradeRequest();
-      programTradeCandidates = (Array.isArray(candidates) ? candidates : [])
-        .filter(candidate => /^[0-9]{6}$/.test(candidate.stock_code || ''))
-        .slice(0, 10);
+      programTradeCandidates = (Array.isArray(candidates) ? candidates : []).slice(0, 10);
       programTradeCandidate = null;
       programTradeSelect.replaceChildren(new Option('종목을 선택하세요.', ''));
       programTradeCandidates.forEach(candidate => {

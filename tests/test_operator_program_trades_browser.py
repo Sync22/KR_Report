@@ -28,6 +28,14 @@ def test_program_trades_browser_explicit_lookup_and_stale_results() -> None:
         "why_notable": [],
         "stored_flow": None,
     }
+    candidate_three = {
+        "stock_code": "0101N0",
+        "stock_name": "혼합 코드 종목",
+        "report_count": 1,
+        "brokers": "테스트 증권",
+        "why_notable": [],
+        "stored_flow": None,
+    }
     records = [
         {
             "date": "2026-11-30",
@@ -91,14 +99,17 @@ def test_program_trades_browser_explicit_lookup_and_stale_results() -> None:
     missing_report_day_payload = {
         **success_payload,
         "data_state": "REPORT_DAY_MISSING",
-        "records": records[1:],
+        "records": [
+            {**records[1], "date": "2026-10-02"},
+            {**records[0], "date": "2026-10-01"},
+        ],
         "aggregates": {
-            "record_count": 1,
-            "first_date": "2026-11-27",
-            "last_date": "2026-11-27",
-            "arbitrage_net_buy_volume": "-10",
-            "non_arbitrage_net_buy_volume": "3",
-            "total_net_buy_volume": "-7",
+            "record_count": 2,
+            "first_date": "2026-10-01",
+            "last_date": "2026-10-02",
+            "arbitrage_net_buy_volume": "900719925474099312335",
+            "non_arbitrage_net_buy_volume": "-2",
+            "total_net_buy_volume": "900719925474099312333",
             "report_day_net_buy_volume": None,
         },
         "report_day_record_state": "MISSING",
@@ -139,7 +150,7 @@ def test_program_trades_browser_explicit_lookup_and_stale_results() -> None:
         "source": "stored_review",
         "empty_state": "저장된 후보가 없습니다.",
         "candidates": [base_candidate],
-        "program_trade_candidates": [candidate_one, candidate_two],
+        "program_trade_candidates": [candidate_one, candidate_two, candidate_three],
     }
     html = render_operator_review_html(
         "2026-11-30", investor_rankings_enabled=False, program_trades_enabled=True,
@@ -184,12 +195,12 @@ def test_program_trades_browser_explicit_lookup_and_stale_results() -> None:
             )
             page.goto("http://operator-review.test/?date=2026-11-30")
             page.wait_for_function(
-                "window.baseCalls?.length === 1 && document.querySelectorAll('#program-trades-symbol option').length === 3"
+                "window.baseCalls?.length === 1 && document.querySelectorAll('#program-trades-symbol option').length === 4"
             )
             assert page.evaluate("window.programTradeCalls.length") == 0
             page.reload()
             page.wait_for_function(
-                "window.baseCalls?.length === 2 && document.querySelectorAll('#program-trades-symbol option').length === 3"
+                "window.baseCalls?.length === 2 && document.querySelectorAll('#program-trades-symbol option').length === 4"
             )
             assert page.evaluate("window.programTradeCalls.length") == 0
             assert page.locator("#cards article").count() == 1
@@ -203,7 +214,14 @@ def test_program_trades_browser_explicit_lookup_and_stale_results() -> None:
             page.evaluate("payload => window.setProgramTradeCandidates(payload.program_trade_candidates)", base_payload)
 
             page.locator("#program-trades-symbol").select_option("005930")
+            select = page.locator("#program-trades-symbol")
+            select.focus()
+            select.press("End")
+            select.press("Enter")
+            assert select.input_value() == "0101N0"
+            assert "혼합 코드 종목 · 0101N0" in page.locator("#program-trades-candidate").inner_text()
             assert page.evaluate("window.programTradeCalls.length") == 0
+            select.select_option("005930")
             candidate_text = page.locator("#program-trades-candidate").inner_text()
             assert "저장된 투자자 수급 참고" in candidate_text
             assert "900,719,925,474,099,312,345원" in candidate_text
@@ -288,6 +306,12 @@ def test_program_trades_browser_explicit_lookup_and_stale_results() -> None:
             assert "리포트 기준일 기록은 없습니다" in page.locator("#program-trades-status").inner_text()
             assert "기록 없음" in page.locator("#program-trades-chart").evaluate("node => node.textContent")
             assert page.locator("#program-trades-chart-report-day").get_attribute("aria-label") == "2026-11-30 리포트 발표일"
+            arbitrage_x = page.locator("#program-trades-chart .program-trades-arbitrage[aria-label]").evaluate_all(
+                "nodes => nodes.map(node => Number(node.getAttribute('x')))"
+            )
+            assert len(arbitrage_x) == 2
+            assert arbitrage_x[1] - arbitrage_x[0] > 100
+            assert "관측일을 순서대로 같은 간격에 표시합니다" in page.locator("#program-trades-chart-axis-caption").inner_text()
 
             button.click()
             page.wait_for_function("window.programTradeCalls.length === 6")
@@ -327,5 +351,60 @@ def test_program_trades_browser_explicit_lookup_and_stale_results() -> None:
             assert page.locator("#program-trades-lookup").is_disabled()
             assert page.locator("#program-trades-status").inner_text() == "저장된 리포트 영업일을 선택하세요."
             assert page.evaluate("window.programTradeCalls.length") == 7
+        finally:
+            browser.close()
+
+
+def test_operator_review_ignores_stored_response_after_date_changes() -> None:
+    from playwright.sync_api import sync_playwright
+
+    payload = {
+        "business_date": "2026-11-30",
+        "source": "stored_review",
+        "empty_state": "OLD DATE BRIEFING",
+        "candidates": [],
+        "program_trade_candidates": [{
+            "stock_code": "005930",
+            "stock_name": "OLD DATE CANDIDATE",
+            "report_count": 1,
+            "brokers": "테스트 증권",
+            "why_notable": ["이전 날짜 근거"],
+            "stored_flow": None,
+        }],
+    }
+    html = render_operator_review_html(
+        "2026-11-30", investor_rankings_enabled=False, program_trades_enabled=True,
+    )
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(headless=True)
+        try:
+            page = browser.new_page()
+            page.add_init_script(script="""
+              window.baseRequestStarted = false;
+              window.resolveBaseRequest = null;
+              window.fetch = () => new Promise(resolve => {
+                window.baseRequestStarted = true;
+                window.resolveBaseRequest = payload => resolve({
+                  ok: true, status: 200, json: async () => payload,
+                });
+              });
+            """)
+            page.route(
+                "http://operator-review.test/**",
+                lambda route: route.fulfill(status=200, content_type="text/html", body=html),
+            )
+            page.goto("http://operator-review.test/?date=2026-11-30")
+            page.wait_for_function(
+                "window.baseRequestStarted === true && typeof window.resolveBaseRequest === 'function'",
+                timeout=3000,
+            )
+            page.locator("#business-date").fill("2026-12-01")
+            page.evaluate("""async payload => {
+              window.resolveBaseRequest(payload);
+              await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+            }""", payload)
+            assert "OLD DATE BRIEFING" not in page.locator("#cards").inner_text()
+            assert page.locator("#program-trades-symbol option").count() == 1
+            assert page.locator("#program-trades-lookup").is_disabled()
         finally:
             browser.close()

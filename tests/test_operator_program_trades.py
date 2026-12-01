@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import json
-from datetime import timedelta
+from datetime import datetime, timedelta
 from http import HTTPStatus
 from http.client import HTTPConnection
 from threading import Thread
@@ -10,6 +10,8 @@ from types import SimpleNamespace
 import pytest
 
 from stock_monitor import cli, operator_review_server as review
+from stock_monitor.db.repository import StockMonitorRepository
+from stock_monitor.models import Report
 from stock_monitor.operator_investor_rankings import InvestorRankingsUnavailable
 from test_operator_investor_rankings import DAY, stored_review
 
@@ -92,7 +94,7 @@ def test_candidate_list_is_local_ordered_and_program_lookup_is_exact(get_review,
     for headers in ({}, {**SAME_ORIGIN, "Host": "example.com"}, {**SAME_ORIGIN, "Forwarded": "proto=https"}):
         assert get(stored_path, headers) == (200, payload)
     assert lookup.calls == []
-    lookup.records = [record(DAY, 9_007_199_254_740_993, -7), record(DAY - timedelta(days=4), -10, 14)]
+    lookup.records = [record(DAY, 18_446_744_073_709_551_617, -7), record(DAY - timedelta(days=4), -10, 14)]
 
     status, payload = get(PATH)
 
@@ -110,14 +112,14 @@ def test_candidate_list_is_local_ordered_and_program_lookup_is_exact(get_review,
     assert payload["fetched_at_kst"].endswith("+09:00")
     assert payload["records"][0] == {
         "date": str(DAY),
-        "arbitrage": {"buy_volume": "9007199254740993", "sell_volume": "0", "net_buy_volume": "9007199254740993"},
+        "arbitrage": {"buy_volume": "18446744073709551617", "sell_volume": "0", "net_buy_volume": "18446744073709551617"},
         "non_arbitrage": {"buy_volume": "0", "sell_volume": "7", "net_buy_volume": "-7"},
-        "total_net_buy_volume": "9007199254740986",
+        "total_net_buy_volume": "18446744073709551610",
     }
     assert payload["aggregates"] == {
         "record_count": 2, "first_date": str(DAY - timedelta(days=4)), "last_date": str(DAY),
-        "arbitrage_net_buy_volume": "9007199254740983", "non_arbitrage_net_buy_volume": "7",
-        "total_net_buy_volume": "9007199254740990", "report_day_net_buy_volume": "9007199254740986",
+        "arbitrage_net_buy_volume": "18446744073709551607", "non_arbitrage_net_buy_volume": "7",
+        "total_net_buy_volume": "18446744073709551614", "report_day_net_buy_volume": "18446744073709551610",
     }
 
 
@@ -149,7 +151,7 @@ def test_empty_candidate_date_and_unapproved_or_malformed_symbols_make_no_calls(
     assert get(f"/api/operator-review?date={old_date}", SAME_ORIGIN)[1]["program_trade_candidates"] == []
     status, payload = get(PATH.replace(str(DAY), old_date))
     assert (status, payload["data_state"], payload["fetched_at_kst"]) == (200, "NO_CANDIDATES", None)
-    for symbol in ("000011", "999999"):
+    for symbol in ("000011", "999999", "0102N0"):
         status, payload = get(PATH.replace(SYMBOL, symbol))
         assert (status, payload["data_state"]) == (403, "NOT_CANDIDATE")
     for malformed in (
@@ -241,3 +243,29 @@ def test_program_lookup_route_is_absent_from_python_web_view(tmp_path):
             connection.close()
             server.shutdown()
             thread.join(timeout=3)
+
+
+def test_stored_alphanumeric_krx_report_candidate_can_be_looked_up(tmp_path):
+    symbol = "0101N0"
+    config = SimpleNamespace(db_path=tmp_path / "reports.db", timezone="Asia/Seoul", holiday_overrides=())
+    repository = StockMonitorRepository(config.db_path, timezone=config.timezone)
+    repository.initialize()
+    published = datetime.combine(DAY, datetime.min.time())
+    repository.insert_reports([Report("Sample", "Report", "Broker", published, published, DAY, symbol)])
+    repository.rebuild_daily_summaries(DAY)
+    before = config.db_path.read_bytes()
+
+    status, _, body = review._route_operator_review_request(
+        "GET", f"/api/operator-review?date={DAY}", config, same_origin_fetch=True,
+    )
+    assert status == HTTPStatus.OK
+    assert [candidate["stock_code"] for candidate in json.loads(body)["program_trade_candidates"]] == [symbol]
+
+    lookup = ProgramLookup()
+    status, _, body = review._route_operator_review_request(
+        "GET", PATH.replace(SYMBOL, symbol), config, investor_rankings=lookup, program_action=True,
+    )
+    assert status == HTTPStatus.OK
+    assert json.loads(body)["data_state"] == "NO_DATA"
+    assert lookup.calls == [(symbol, DAY)]
+    assert config.db_path.read_bytes() == before

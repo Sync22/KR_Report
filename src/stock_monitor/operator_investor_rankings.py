@@ -61,8 +61,8 @@ class TossInvestorRankingsLookup:
         return self._lookup("RANKING", self._fetch_investor_rankings)
 
     def program_trades(self, symbol: str, until: date) -> tuple[toss_openapi.TossProgramTradeRecord, ...]:
-        if not isinstance(symbol, str) or not re.fullmatch(r"[0-9]{6}", symbol):
-            raise ValueError("Toss program trades require a six-digit Korean stock code.")
+        if not toss_openapi.is_toss_program_trade_symbol(symbol):
+            raise ValueError("Toss program trades require a six-character Korean stock code.")
         if not isinstance(until, date) or isinstance(until, datetime):
             raise ValueError("Toss program trades require a report date.")
         return self._lookup(

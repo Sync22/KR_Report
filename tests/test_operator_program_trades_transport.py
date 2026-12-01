@@ -45,15 +45,17 @@ class ProgramTransport:
         return FakeResponse(json.dumps({"result": self.result}).encode())
 
 
-def test_fetch_program_trades_uses_fixed_count_and_parses_exact_integer_values():
+@pytest.mark.parametrize("symbol", ["005930", "0101N0"])
+def test_fetch_program_trades_uses_fixed_count_and_parses_exact_integer_values(symbol):
     large_volume = "900719925474099300000000000000"
     payload = program_result(trade_record(DAY.isoformat(), buy=large_volume, sell="0"))
+    payload["nextUntil"] = "2026-10-19"
     transport = ProgramTransport(payload)
 
     records = toss_openapi.fetch_toss_program_trades(
         base_url=toss_openapi.TOSS_OPENAPI_BASE_URL,
         access_token=ACCESS_TOKEN,
-        symbol="005930",
+        symbol=symbol,
         until=DAY,
         timeout_seconds=5,
         live_enabled=True,
@@ -64,9 +66,9 @@ def test_fetch_program_trades_uses_fixed_count_and_parses_exact_integer_values()
     assert records[0].date == DAY
     assert records[0].arbitrage.buy_volume == int(large_volume)
     assert records[0].arbitrage.net_buy_volume == int(large_volume)
-    http_request = transport.requests[0]
+    (http_request,) = transport.requests
     assert http_request.full_url == (
-        "https://openapi.tossinvest.com/api/v1/stocks/005930/program-trades?count=10&until=2026-10-20"
+        f"https://openapi.tossinvest.com/api/v1/stocks/{symbol}/program-trades?count=10&until=2026-10-20"
     )
     assert http_request.get_method() == "GET"
     assert http_request.get_header("Authorization") == f"Bearer {ACCESS_TOKEN}"
@@ -144,7 +146,7 @@ def test_fetch_program_trades_rejects_invalid_or_out_of_range_records(records):
         )
 
 
-@pytest.mark.parametrize("symbol", ["AAPL", "005930?x=1", "12345", "1234567"])
+@pytest.mark.parametrize("symbol", ["AAPL", "ABCDEF", "005930?x=1", "12345", "1234567", "０１２３４５"])
 def test_fetch_program_trades_rejects_non_korean_or_injected_symbols_before_transport(symbol):
     transport = ProgramTransport(program_result())
 
@@ -217,13 +219,13 @@ def test_program_trades_and_rankings_share_token_and_keep_rate_groups_separate()
     transport = SharedSessionTransport()
     lookup = build_lookup(transport)
 
-    program_records = lookup.program_trades("005930", DAY)
+    program_records = lookup.program_trades("0101N0", DAY)
     rankings = lookup()
 
     assert len(program_records) == 1 and rankings["foreigner"].ranked_at is None
     assert [request.get_method() for request in transport.requests] == ["POST", "GET", "GET"]
     assert sum(request.get_method() == "POST" for request in transport.requests) == 1
-    assert "/program-trades?count=10&until=2026-10-20" in transport.requests[1].full_url
+    assert "/0101N0/program-trades?count=10&until=2026-10-20" in transport.requests[1].full_url
     assert "/rankings/investor-trading?count=10" in transport.requests[2].full_url
 
 
@@ -299,3 +301,16 @@ def test_program_lookup_blocks_duplicate_and_cross_group_concurrent_requests():
         assert len(running.result(timeout=5)) == 1
 
     assert [request.get_method() for request in transport.requests] == ["POST", "GET"]
+
+
+def test_program_success_envelope_cannot_contain_provider_error():
+    oauth = SharedSessionTransport()
+
+    def transport(http_request, *, timeout):
+        if http_request.get_method() == "GET":
+            return FakeResponse(b'{"result":{"records":[]},"error":{"code":"internal-error"}}')
+        return oauth(http_request, timeout=timeout)
+
+    lookup = build_lookup(transport)
+    with pytest.raises(InvestorRankingsUnavailable, match="^toss_invalid_response$"):
+        lookup.program_trades("005930", DAY)

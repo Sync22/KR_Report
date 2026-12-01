@@ -13,6 +13,7 @@ from typing import Iterator, NoReturn
 from urllib.parse import parse_qs, urlencode, urlsplit, urlunsplit
 
 from stock_monitor.db.repository import StockMonitorRepository
+from stock_monitor.fetch.toss_openapi import is_toss_program_trade_symbol
 from stock_monitor.operator_investor_rankings import (
     INVESTOR_RANKING_CANDIDATE_LIMIT,
     InvestorRankingsUnavailable,
@@ -538,6 +539,7 @@ def render_operator_review_html(
           headers: {Accept: 'application/json'}
         });
         const payload = await response.json();
+        if (input.value !== selectedDate) return;
         if (!response.ok) throw new Error(payload.error || '저장 자료를 읽을 수 없습니다.');
         window.setProgramTradeCandidates(payload.program_trade_candidates);
         cardsNode.replaceChildren();
@@ -545,9 +547,12 @@ def render_operator_review_html(
         else payload.candidates.forEach(candidate => cardsNode.appendChild(renderCandidate(candidate)));
         statusNode.textContent = `${payload.business_date} · ${payload.source} · 읽기 전용`;
       } catch (error) {
+        if (input.value !== selectedDate) return;
         window.setProgramTradeCandidates([], 'unavailable');
         cardsNode.replaceChildren();
         statusNode.textContent = error.message || '저장 자료를 읽을 수 없습니다.';
+      } finally {
+        if (input.value !== selectedDate) statusNode.textContent = '변경한 기준일을 불러오세요.';
       }
     }
     const investorButton = document.getElementById('investor-lookup');
@@ -755,7 +760,7 @@ def _route_operator_review_request(
 
 
 def _domestic_report_candidates(candidates: list[dict[str, object]]) -> list[dict[str, object]]:
-    return [row for row in candidates if _STOCK_CODE_PATTERN.fullmatch(str(row["stock_code"]))]
+    return [row for row in candidates if is_toss_program_trade_symbol(row["stock_code"])]
 
 
 def _route_program_trades(
@@ -772,7 +777,7 @@ def _route_program_trades(
     if (
         set(query) != {"date", "symbol"}
         or len(date_values) != 1 or not _valid_iso_date(date_values[0])
-        or len(symbols) != 1 or not _STOCK_CODE_PATTERN.fullmatch(symbols[0])
+        or len(symbols) != 1 or not is_toss_program_trade_symbol(symbols[0])
     ):
         return _json_response(HTTPStatus.BAD_REQUEST, program_trade_state("INVALID_REQUEST"))
     business_date = date.fromisoformat(date_values[0])
