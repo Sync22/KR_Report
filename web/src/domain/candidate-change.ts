@@ -1,4 +1,4 @@
-import type { CandidateDecision, CandidateDecisionRow } from "./candidate-decision.ts";
+import type { CandidateAdverseNewsEvidence, CandidateDecision, CandidateDecisionRow } from "./candidate-decision.ts";
 
 export type CandidateChangeReason =
   | "RETAINED"
@@ -9,6 +9,14 @@ export type CandidateChangeReason =
   | "DATA_INCOMPLETE"
   | "OBSERVATION_ENDED"
   | "UNDETERMINED";
+
+export type CandidateSelectionStatus = "TOP2_RETAINED" | "TOP2_REMOVED" | "TOP2_UNKNOWN";
+export type CandidateEvidenceChange = "TARGET_RAISED" | "TARGET_LOWERED" | "TARGET_CONFLICT" |
+  "NEW_ADVERSE_EVIDENCE" | "NO_CONFIRMED_CHANGE" | "EVIDENCE_COMPARISON_UNAVAILABLE";
+export type CandidateObservationLifecycle = "TRACKING" | "EXPLICITLY_ENDED" | "LIFECYCLE_UNDETERMINED";
+export type CandidateDataGap = "CURRENT_POPULATION_ABSENT" | "SOURCE_DATA_MISSING" | "COLLECTION_STATUS_UNKNOWN" |
+  "COLLECTION_NOT_COMPLETED" | "COLLECTION_FAILED" | "DECISION_NOT_COMPARABLE" | "EXCLUSION_UNEXPLAINED" |
+  "CURRENT_DECISION_UNAVAILABLE";
 
 export type CandidateChangeExplanation = {
   label: "어제 관찰한 이유" | "오늘 달라진 사실" | "Top2 변화" | "확인되지 않은 자료" | "다음 확인";
@@ -26,14 +34,18 @@ export type CandidateChange = {
   previous_rank: number;
   current_rank: number | null;
   today_selected: boolean | null;
+  selection_status: CandidateSelectionStatus;
+  evidence_changes: CandidateEvidenceChange[];
+  lifecycle: CandidateObservationLifecycle;
+  data_gaps: CandidateDataGap[];
+  evidence_level: "CAPTURED" | "RECONSTRUCTED" | "UNAVAILABLE";
+  summary: string;
   explanations: CandidateChangeExplanation[];
 };
 
 const REASON_ORDER: CandidateChangeReason[] = [
   "RETAINED",
   "DISPLACED_BY_NEW_CANDIDATE",
-  "EVIDENCE_STRENGTHENED",
-  "EVIDENCE_WEAKENED",
   "NEW_ADVERSE_EVIDENCE",
   "DATA_INCOMPLETE",
   "OBSERVATION_ENDED",
@@ -47,6 +59,8 @@ type TargetDelta = {
   previous_reference: string;
   current_reference: string;
 };
+
+type TargetComparison = { deltas: TargetDelta[]; comparable_brokers: number };
 
 function offsetDate(value: string | null): number | null {
   if (typeof value !== "string" || !/(?:Z|[+-]\d{2}:\d{2})$/i.test(value)) return null;
@@ -75,6 +89,25 @@ function receiptAvailable(decision: CandidateDecision, receivedAt: string | null
   return receiptDate !== null && receiptDate <= decision.business_date;
 }
 
+function hasCompleteNews(row: CandidateDecisionRow | undefined): row is CandidateDecisionRow {
+  return row !== undefined && (row.news_collection_status ? row.news_collection_status === "COMPLETE" : row.news_complete);
+}
+
+function confirmedNewAdverse(previous: CandidateDecision, current: CandidateDecision, previousRow: CandidateDecisionRow,
+                             currentRow: CandidateDecisionRow): CandidateAdverseNewsEvidence[] {
+  const priorReferences = new Set(previousRow.adverse_news
+    .filter((item) => receiptAvailable(previous, item.received_at)).map((item) => item.reference));
+  const priorCutoff = offsetDate(previous.origin === "CAPTURED" ? previous.decision_as_of : `${previous.business_date}T23:59:59.999999+09:00`);
+  return currentRow.adverse_news.filter((item): item is CandidateAdverseNewsEvidence => {
+    if (typeof item.source !== "string" || !item.source.trim() || !item.reference.trim() || priorReferences.has(item.reference) ||
+        item.stock_code !== currentRow.stock_code || item.business_date !== current.business_date ||
+        item.relevance !== "direct" || item.lineage_type !== "independent" || !receiptAvailable(current, item.received_at)) return false;
+    const published = offsetDate(item.published_at);
+    const received = offsetDate(item.received_at);
+    return published !== null && received !== null && priorCutoff !== null && published > priorCutoff && published <= received;
+  });
+}
+
 function latestTargets(decision: CandidateDecision, row: CandidateDecisionRow): Map<string, NonNullable<CandidateDecisionRow["broker_targets"][number]>> {
   const latest = new Map<string, NonNullable<CandidateDecisionRow["broker_targets"][number]>>();
   for (const item of row.broker_targets) {
@@ -94,12 +127,14 @@ function latestTargets(decision: CandidateDecision, row: CandidateDecisionRow): 
   return latest;
 }
 
-function targetDeltas(previous: CandidateDecision, previousRow: CandidateDecisionRow,
-                     current: CandidateDecision, currentRow: CandidateDecisionRow): TargetDelta[] {
+function targetComparison(previous: CandidateDecision, previousRow: CandidateDecisionRow,
+                          current: CandidateDecision, currentRow: CandidateDecisionRow): TargetComparison {
   const earlier = latestTargets(previous, previousRow);
   const later = latestTargets(current, currentRow);
-  return [...earlier.entries()].flatMap(([broker, before]) => {
+  let comparableBrokers = 0;
+  const deltas = [...earlier.entries()].flatMap(([broker, before]) => {
     const after = later.get(broker);
+    if (after) comparableBrokers += 1;
     return after && before.target !== after.target ? [{
       broker,
       previous: before.target,
@@ -108,12 +143,13 @@ function targetDeltas(previous: CandidateDecision, previousRow: CandidateDecisio
       current_reference: after.reference,
     }] : [];
   });
+  return { deltas, comparable_brokers: comparableBrokers };
 }
 
 function explicitClosures(current: CandidateDecision | null, stockCode: string, laterClosures: CandidateDecision["closed_observations"]): string | null {
-  if (!current) return null;
-  const later = laterClosures.find((item) => item.stock_code === stockCode && kstDate(item.received_at) === current.business_date);
+  const later = laterClosures.find((item) => item.stock_code === stockCode);
   if (later?.reason.trim()) return later.reason.trim();
+  if (!current) return null;
   if (current.origin !== "CAPTURED") return null;
   const closure = current.closed_observations.find((item) =>
     item.stock_code === stockCode && !!item.reason.trim() && receiptAvailable(current, item.received_at));
@@ -167,11 +203,31 @@ function dateLine(label: CandidateChangeExplanation["label"], text: string, ...d
   return { label, text, dates: [...new Set(dates.filter(Boolean))] };
 }
 
+function candidateChangeSummary(changes: CandidateEvidenceChange[], gaps: CandidateDataGap[],
+                                comparableTargets: boolean, comparableNews: boolean): string {
+  if (gaps.includes("CURRENT_DECISION_UNAVAILABLE")) return "오늘 판단 기록이 없어 비교할 수 없습니다.";
+  if (gaps.includes("CURRENT_POPULATION_ABSENT")) return "오늘 저장 후보 모집단에서 종목을 찾지 못했습니다.";
+  let evidenceText: string;
+  if (changes.includes("TARGET_CONFLICT")) evidenceText = "동일 증권사 목표가 상향과 하향이 엇갈립니다.";
+  else if (changes.includes("TARGET_RAISED")) evidenceText = "동일 증권사 목표가가 상향됐습니다.";
+  else if (changes.includes("TARGET_LOWERED")) evidenceText = "동일 증권사 목표가가 하향됐습니다.";
+  else if (changes.includes("NEW_ADVERSE_EVIDENCE")) evidenceText = "직접·독립 기사에 새 부정 내용이 있습니다.";
+  else if (changes.includes("NO_CONFIRMED_CHANGE")) {
+    evidenceText = comparableTargets && !comparableNews
+      ? "비교한 동일 증권사 목표가는 달라지지 않았습니다."
+      : !comparableTargets && comparableNews
+        ? "직접·독립 기사에서 새 부정 내용을 찾지 못했습니다."
+        : "비교 가능한 목표가와 직접·독립 뉴스에서 확인된 변화가 없습니다.";
+  } else evidenceText = "비교 가능한 근거 자료가 부족해 변화 여부를 확인할 수 없습니다.";
+  return evidenceText;
+}
+
 function describe(previous: CandidateDecision, current: CandidateDecision | null,
                   previousRow: CandidateDecisionRow | undefined, currentRow: CandidateDecisionRow | undefined,
-                  previousRank: number, currentRank: number | null, todaySelected: boolean | null,
-                  reasons: CandidateChangeReason[], closure: string | null,
-                  deltas: TargetDelta[], newAdverse: CandidateDecisionRow["adverse_news"]) : CandidateChangeExplanation[] {
+                  currentRank: number | null, todaySelected: boolean | null,
+                  displacement: ReturnType<typeof selectionCounterfactual>, closure: string | null,
+                  deltas: TargetDelta[], newAdverse: CandidateAdverseNewsEvidence[],
+                  dataGaps: CandidateDataGap[], summary: string): CandidateChangeExplanation[] {
   const dates = current?.business_date ?? previous.business_date;
   const reconstructed = previous.origin === "RECONSTRUCTED" || current?.origin === "RECONSTRUCTED";
   const originLabel = reconstructed ? "재구성된 저장 자료" : "수신 시각이 보존된 판단";
@@ -180,33 +236,23 @@ function describe(previous: CandidateDecision, current: CandidateDecision | null
 
   const changes = [
     ...deltas.map((item) => `${item.broker} 목표가 ${item.previous}원 → ${item.current}원`),
-    ...newAdverse.map(() => "새 직접 부정 뉴스 근거 저장"),
+    ...newAdverse.map((item) => `직접·독립 기사 ${item.source} · 수신 ${item.received_at}`),
   ];
   const changedLine = changes.length
-    ? `${current?.business_date ?? dates} 저장 근거 변화: ${changes.join(" · ")}.`
-    : currentRow ? `${current?.business_date ?? dates} 두 날짜에서 비교할 수 있는 동일 증권사 목표가 변화와 신규 직접 부정 근거를 확인하지 못했습니다.`
-      : `${dates} 현재 후보 행을 찾지 못해 근거 변화는 판정할 수 없습니다.`;
+    ? `${dates} 저장 자료 · ${changes.join(" · ")}`
+    : summary;
 
   let selectionLine: string;
   if (todaySelected === null) selectionLine = "오늘 판단 집합이 없어 Top2 유지 여부를 확인할 수 없습니다.";
-  else if (todaySelected) selectionLine = `오늘 ${current?.business_date ?? dates} Top2에 포함, ${currentRank ?? previousRank}위.`;
-  else if (reasons.includes("DISPLACED_BY_NEW_CANDIDATE") && currentRow) {
-    const displacement = selectionCounterfactual(previous, current!, currentRow);
-    selectionLine = displacement
-      ? `오늘 Top2 제외. 새 수신 후보 ${displacement.entrant.stock_code}를 제외하면 기존 후보가 ${displacement.rank}위에 남습니다.`
-      : `오늘 Top2에서 제외됐으나 경쟁 후보와의 순위 원인을 확정하지 못했습니다.`;
-  } else {
-    selectionLine = currentRow && current?.selection_basis === "regular_session_news_cohort"
-      ? `오늘 정규장 수집 후보 집단이 달라 Top2에서 제외됐습니다. 근거 약화와는 구분합니다.`
-      : `오늘 Top2에 포함되지 않았습니다. 제외 이유는 확인되지 않았습니다.`;
-  }
+  else if (todaySelected) selectionLine = `오늘 판단 기록에서 ${currentRank}위입니다.`;
+  else if (displacement) selectionLine = `새 수신 후보 ${displacement.entrant.stock_code}를 제외하면 기존 후보가 ${displacement.rank}위에 남습니다.`;
+  else selectionLine = "저장된 판단 자료로는 제외 이유를 확인할 수 없습니다.";
 
   const gaps = missingEvidence(previousRow ?? null, currentRow ?? null);
-  const incomplete = previous.excluded_missing_code_count > 0 || (current?.excluded_missing_code_count ?? 0) > 0 ||
-    !previousRow || (current !== null && !currentRow) || !previousRow.news_complete || previousRow.missing_information.length > 0 ||
-    (currentRow && (!currentRow.news_complete || currentRow.missing_information.length > 0));
-  if (incomplete && currentRow && !currentRow.news_complete) gaps.push("뉴스 수집 미완료");
-  if (incomplete && current?.excluded_missing_code_count) gaps.push(`종목코드 제외 ${current.excluded_missing_code_count}행`);
+  if (dataGaps.includes("COLLECTION_FAILED")) gaps.push("실패로 기록된 해당 종목의 뉴스 수집이 있습니다");
+  if (dataGaps.includes("COLLECTION_NOT_COMPLETED")) gaps.push("해당 종목의 뉴스 수집에 미완료 기록이 있습니다");
+  if (dataGaps.includes("COLLECTION_STATUS_UNKNOWN")) gaps.push("뉴스 수집 상태를 확인할 수 없습니다");
+  if (current?.excluded_missing_code_count) gaps.push(`종목코드 제외 ${current.excluded_missing_code_count}행`);
   const gapsLine = gaps.length
     ? `${current?.business_date ?? dates} 확인되지 않은 자료: ${[...new Set(gaps)].join(" · ")}.`
     : currentRow ? `${current?.business_date ?? dates} 저장 후보의 명시된 결측이 없습니다.`
@@ -242,24 +288,59 @@ export function comparePreviousCandidates(
     const todaySelected = current ? selectedIndex >= 0 : null;
     const displacement = current && currentRow && !todaySelected
       ? selectionCounterfactual(previous, current, currentRow) : null;
-    const deltas = current && previousRow && currentRow && previous.phase === current.phase &&
-      previous.policy_version === current.policy_version
-      ? targetDeltas(previous, previousRow, current, currentRow) : [];
-    const previousNewsComplete = previousRow?.news_complete === true;
-    const currentNewsComplete = currentRow?.news_complete === true;
-    const previousAdverse = new Set(previousNewsComplete
-      ? previousRow.adverse_news.filter((item) => receiptAvailable(previous, item.received_at)).map((item) => item.reference)
-      : []);
-    const newAdverse = previousNewsComplete && currentNewsComplete
-      ? (currentRow?.adverse_news ?? []).filter((item) =>
-        item.reference && !previousAdverse.has(item.reference) && receiptAvailable(current!, item.received_at))
-      : [];
+    const comparableDecision = current !== null && previous.phase === current.phase && previous.policy_version === current.policy_version;
+    const comparableSelection = comparableDecision && previous.selection_basis === current?.selection_basis;
+    const targetResult = comparableDecision && previousRow && currentRow
+      ? targetComparison(previous, previousRow, current!, currentRow)
+      : { deltas: [], comparable_brokers: 0 };
+    const deltas = targetResult.deltas;
+    const newsComparable = comparableDecision && current !== null && hasCompleteNews(previousRow) && hasCompleteNews(currentRow);
+    const newAdverse = comparableDecision && current && hasCompleteNews(previousRow) && hasCompleteNews(currentRow)
+      ? confirmedNewAdverse(previous, current, previousRow, currentRow) : [];
     const currentIncomplete = !previousRow || (current !== null && !currentRow) ||
       previous.excluded_missing_code_count > 0 || (current?.excluded_missing_code_count ?? 0) > 0 ||
       !previousRow.news_complete || previousRow.missing_information.length > 0 ||
       (currentRow !== undefined && (!currentRow.news_complete || currentRow.missing_information.length > 0)) ||
       previousRow.broker_targets.some((item) => !item.reference || !receiptAvailable(previous, item.received_at)) ||
       (currentRow !== undefined && currentRow.broker_targets.some((item) => !item.reference || !receiptAvailable(current!, item.received_at)));
+    const dataGaps = new Set<CandidateDataGap>();
+    if (!current) dataGaps.add("CURRENT_DECISION_UNAVAILABLE");
+    else if (!currentRow) {
+      dataGaps.add("CURRENT_POPULATION_ABSENT");
+      dataGaps.add("EXCLUSION_UNEXPLAINED");
+    }
+    if (previous.excluded_missing_code_count || (current?.excluded_missing_code_count ?? 0) > 0) dataGaps.add("EXCLUSION_UNEXPLAINED");
+    if (previousRow?.missing_information.length || currentRow?.missing_information.length) dataGaps.add("SOURCE_DATA_MISSING");
+    if (previousRow?.news_collection_status === "NOT_RECORDED" || currentRow?.news_collection_status === "NOT_RECORDED" ||
+        (previousRow && !previousRow.news_collection_status && !previousRow.news_complete) ||
+        (currentRow && !currentRow.news_collection_status && !currentRow.news_complete)) dataGaps.add("COLLECTION_STATUS_UNKNOWN");
+    if (previousRow?.news_collection_status === "INCOMPLETE" || currentRow?.news_collection_status === "INCOMPLETE") dataGaps.add("COLLECTION_NOT_COMPLETED");
+    if (previousRow?.news_collection_status === "FAILED" || currentRow?.news_collection_status === "FAILED") dataGaps.add("COLLECTION_FAILED");
+    if (current && (!comparableDecision || (!todaySelected && !comparableSelection))) dataGaps.add("DECISION_NOT_COMPARABLE");
+    if (currentRow && !todaySelected && !displacement) dataGaps.add("EXCLUSION_UNEXPLAINED");
+    if ((previousRow && previousRow.broker_targets.some((item) => !item.reference || !receiptAvailable(previous, item.received_at))) ||
+      (currentRow && currentRow.broker_targets.some((item) => !item.reference || !receiptAvailable(current!, item.received_at)))) {
+      dataGaps.add("SOURCE_DATA_MISSING");
+    }
+    const evidenceComparisonAvailable = targetResult.comparable_brokers > 0 || newsComparable;
+    const evidenceChanges = new Set<CandidateEvidenceChange>();
+    const targetRaised = deltas.some((delta) => delta.current > delta.previous);
+    const targetLowered = deltas.some((delta) => delta.current < delta.previous);
+    if (targetRaised && targetLowered) evidenceChanges.add("TARGET_CONFLICT");
+    else if (targetRaised) evidenceChanges.add("TARGET_RAISED");
+    else if (targetLowered) evidenceChanges.add("TARGET_LOWERED");
+    if (newAdverse.length) evidenceChanges.add("NEW_ADVERSE_EVIDENCE");
+    if (!evidenceChanges.size) evidenceChanges.add(evidenceComparisonAvailable
+      ? "NO_CONFIRMED_CHANGE" : "EVIDENCE_COMPARISON_UNAVAILABLE");
+
+    const selectionStatus: CandidateSelectionStatus = !current ? "TOP2_UNKNOWN"
+      : todaySelected ? "TOP2_RETAINED" : "TOP2_REMOVED";
+    const lifecycle: CandidateObservationLifecycle = closure ? "EXPLICITLY_ENDED"
+      : previous.origin === "CAPTURED" && previous.phase === "INITIAL" && previous.decision_as_of
+        ? "TRACKING" : "LIFECYCLE_UNDETERMINED";
+    const evidenceLevel: CandidateChange["evidence_level"] = !current || !comparableDecision || !previousRow || !currentRow ? "UNAVAILABLE"
+      : previous.origin === "CAPTURED" && current?.origin === "CAPTURED" ? "CAPTURED" : "RECONSTRUCTED";
+
     const reasons = new Set<CandidateChangeReason>();
     let state: CandidateChange["state"];
 
@@ -278,8 +359,6 @@ export function comparePreviousCandidates(
       state = "CONTINUED";
       if (todaySelected) reasons.add("RETAINED");
       if (displacement) reasons.add("DISPLACED_BY_NEW_CANDIDATE");
-      if (deltas.some((delta) => delta.current > delta.previous)) reasons.add("EVIDENCE_STRENGTHENED");
-      if (deltas.some((delta) => delta.current < delta.previous)) reasons.add("EVIDENCE_WEAKENED");
       if (newAdverse.length) reasons.add("NEW_ADVERSE_EVIDENCE");
       if (currentIncomplete || currentRow.missing_information.length) reasons.add("DATA_INCOMPLETE");
       if (!todaySelected && !displacement) reasons.add("UNDETERMINED");
@@ -288,6 +367,11 @@ export function comparePreviousCandidates(
     const currentRank = selectedIndex >= 0 ? selectedIndex + 1
       : current?.selection_basis === "stored_candidate_evidence" ? currentRow?.fallback_rank ?? null : null;
     const orderedReasons = REASON_ORDER.filter((reason) => reasons.has(reason));
+    const orderedEvidenceChanges = (["TARGET_CONFLICT", "TARGET_RAISED", "TARGET_LOWERED", "NEW_ADVERSE_EVIDENCE",
+      "NO_CONFIRMED_CHANGE", "EVIDENCE_COMPARISON_UNAVAILABLE"] as CandidateEvidenceChange[])
+      .filter((change) => evidenceChanges.has(change));
+    const gaps = [...dataGaps].sort();
+    const summary = candidateChangeSummary(orderedEvidenceChanges, gaps, targetResult.comparable_brokers > 0, newsComparable);
     return {
       stock_code: stockCode,
       stock_name: currentRow?.stock_name ?? previousRow?.stock_name ?? stockCode,
@@ -298,8 +382,14 @@ export function comparePreviousCandidates(
       previous_rank: index + 1,
       current_rank: currentRank,
       today_selected: todaySelected,
-      explanations: describe(previous, current, previousRow, currentRow, index + 1, currentRank, todaySelected,
-        orderedReasons, closure, deltas, newAdverse),
+      selection_status: selectionStatus,
+      evidence_changes: orderedEvidenceChanges,
+      lifecycle,
+      data_gaps: gaps,
+      evidence_level: evidenceLevel,
+      summary,
+      explanations: describe(previous, current, previousRow, currentRow, currentRank, todaySelected,
+        displacement, closure, deltas, newAdverse, gaps, summary),
     };
   });
 }

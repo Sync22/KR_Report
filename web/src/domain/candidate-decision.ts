@@ -6,6 +6,28 @@ export type CandidateEvidenceReceipt = {
   received_at: string | null;
 };
 
+export type CandidateAdverseNewsEvidence = {
+  reference: string;
+  source: string;
+  stock_code: string;
+  business_date: string;
+  relevance: "direct";
+  lineage_type: "independent";
+  published_at: string;
+  received_at: string;
+};
+
+export type LegacyCandidateAdverseNewsReference = {
+  reference: string;
+  received_at: string | null;
+  source?: never;
+  stock_code?: never;
+  business_date?: never;
+  relevance?: never;
+  lineage_type?: never;
+  published_at?: never;
+};
+
 export type CandidateDecisionRow = {
   stock_code: string;
   stock_name: string;
@@ -25,8 +47,9 @@ export type CandidateDecisionRow = {
   report_count: number;
   broker_count: number;
   broker_targets: { broker: string; target: number; reference: string; received_at: string | null; business_date?: string }[];
-  adverse_news: { reference: string; received_at: string | null }[];
+  adverse_news: (CandidateAdverseNewsEvidence | LegacyCandidateAdverseNewsReference)[];
   news_complete: boolean;
+  news_collection_status?: "COMPLETE" | "INCOMPLETE" | "FAILED" | "NOT_RECORDED";
   receipts: CandidateEvidenceReceipt[];
 };
 

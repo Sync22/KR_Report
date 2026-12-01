@@ -5,26 +5,59 @@ import type { CandidateTrackingPreview } from "@/server/previous-candidate-track
 
 type Tracking = CandidateTrackingPreview;
 
-const stateLabels: Record<Tracking["changes"][number]["state"], string> = {
-  CONTINUED: "관찰 유지",
-  ENDED: "관찰 종료",
-  UNDETERMINED: "원인 확인 불가",
+const selectionLabels: Record<Tracking["changes"][number]["selection_status"], string> = {
+  TOP2_RETAINED: "오늘 Top2 유지",
+  TOP2_REMOVED: "오늘 Top2 제외",
+  TOP2_UNKNOWN: "오늘 Top2 미확인",
 };
 
-const reasonLabels: Record<string, string> = {
-  RETAINED: "기존 관찰 후보 확인",
-  DISPLACED_BY_NEW_CANDIDATE: "선정 후보 교체",
-  EVIDENCE_STRENGTHENED: "기존 근거 강화",
-  EVIDENCE_WEAKENED: "기존 근거 약화",
-  NEW_ADVERSE_EVIDENCE: "새로운 부정적 근거",
-  DATA_INCOMPLETE: "자료 부족",
-  OBSERVATION_ENDED: "관찰 종료",
-  SELECTION_BASIS_CHANGED: "선정 기준 변경",
-  UNDETERMINED: "원인 확인 불가",
+const changeLabels: Record<Tracking["changes"][number]["evidence_changes"][number], string> = {
+  TARGET_RAISED: "목표가 상향",
+  TARGET_LOWERED: "목표가 하향",
+  TARGET_CONFLICT: "목표가 상충",
+  NEW_ADVERSE_EVIDENCE: "새 직접 부정 근거",
+  NO_CONFIRMED_CHANGE: "확인된 근거 변화 없음",
+  EVIDENCE_COMPARISON_UNAVAILABLE: "근거 비교 불가",
+};
+
+const gapLabels: Record<Tracking["changes"][number]["data_gaps"][number], string> = {
+  CURRENT_POPULATION_ABSENT: "오늘 신규 후보 집합에서 종목 미확인",
+  SOURCE_DATA_MISSING: "원천 자료 누락",
+  COLLECTION_STATUS_UNKNOWN: "수집 상태 미확인",
+  COLLECTION_NOT_COMPLETED: "수집 미완료",
+  COLLECTION_FAILED: "수집 실패",
+  DECISION_NOT_COMPARABLE: "판정 기준 상이",
+  EXCLUSION_UNEXPLAINED: "선정 제외 원인 미확인",
+  CURRENT_DECISION_UNAVAILABLE: "오늘 판단 기록 없음",
+};
+
+const lifecycleLabels: Record<Tracking["changes"][number]["lifecycle"], string> = {
+  TRACKING: "추적 중",
+  EXPLICITLY_ENDED: "명시적 관찰 종료",
+  LIFECYCLE_UNDETERMINED: "관찰 생애주기 미확정",
 };
 
 function originLabel(origin: Tracking["current_origin"]): string {
   return origin === "CAPTURED" ? "기록 당시 자료" : origin === "RECONSTRUCTED" ? "저장 자료로 재구성" : "결정 자료 없음";
+}
+
+function evidenceLevelLabel(level: Tracking["changes"][number]["evidence_level"]): string {
+  return level === "CAPTURED" ? "수신 시각 검증" : level === "RECONSTRUCTED" ? "저장 자료 재구성" : "비교 불가";
+}
+
+function keyUncertainty(item: Tracking["changes"][number]): string | null {
+  const gaps = new Set(item.data_gaps);
+  if (item.selection_status === "TOP2_REMOVED" &&
+      (gaps.has("EXCLUSION_UNEXPLAINED") || gaps.has("CURRENT_POPULATION_ABSENT"))) return "선정 제외 원인 미확인";
+  if (gaps.has("CURRENT_DECISION_UNAVAILABLE")) return "오늘 판단 기록 없음";
+  if (gaps.has("COLLECTION_FAILED")) return "수집 실패";
+  if (gaps.has("COLLECTION_NOT_COMPLETED")) return "수집 미완료";
+  if (gaps.has("COLLECTION_STATUS_UNKNOWN")) return "수집 상태 미확인";
+  if (gaps.has("SOURCE_DATA_MISSING")) return "일부 원천 자료 미확인";
+  if (gaps.has("CURRENT_POPULATION_ABSENT")) return "오늘 신규 후보 집합에서 미확인";
+  if (gaps.has("EXCLUSION_UNEXPLAINED")) return "선정 제외 원인 미확인";
+  if (gaps.has("DECISION_NOT_COMPARABLE")) return "판정 기준 상이";
+  return null;
 }
 
 function unavailableLabel(reason: string | null): string {
@@ -46,21 +79,16 @@ function StockLink({ date, code, name }: Readonly<{ date: string; code: string; 
 export default function PreviousCandidatePanel({
   tracking,
   headingId = "previous-candidate-heading",
-}: Readonly<{ tracking: Tracking | null; headingId?: string }>) {
+  detail = true,
+}: Readonly<{ tracking: Tracking | null; headingId?: string; detail?: boolean }>) {
   if (!tracking) return null;
   return (
-    <section className="previous-candidate-panel" aria-labelledby={headingId}>
+    <section className="previous-candidate-panel" data-detail={detail ? "full" : "compact"} aria-labelledby={headingId}>
       <header className="previous-candidate-header">
         <h2 id={headingId}>이전 관찰 후보의 변화</h2>
         <span>{tracking.previous_date ? `${tracking.previous_date} → ${tracking.date}` : tracking.date}</span>
       </header>
       <p className="data-note">이전 자료 · {originLabel(tracking.previous_origin)} · 오늘 자료 · {originLabel(tracking.current_origin)}</p>
-      <div className="previous-candidate-current" aria-label="오늘 판단 기록의 우선 확인 후보">
-        <strong>오늘 판단 기록의 Top2</strong>
-        {tracking.current_origin === null ? <span>오늘 선정 자료 없음</span> : tracking.today_top2.length ? tracking.today_top2.map((item) => (
-          <StockLink key={item.stock_code} date={tracking.date} code={item.stock_code} name={item.stock_name} />
-        )) : <span>오늘 Top2 없음</span>}
-      </div>
       {tracking.unavailable_reason ? (
         <p className="previous-candidate-empty" role="status">{unavailableLabel(tracking.unavailable_reason)}</p>
       ) : null}
@@ -68,34 +96,47 @@ export default function PreviousCandidatePanel({
         null
       ) : tracking.changes.length ? (
         <ul className="previous-candidate-list">
-          {tracking.changes.slice(0, 2).map((item) => (
-            <li className="previous-candidate-item" key={item.stock_code}>
+          {tracking.changes.slice(0, 2).map((item) => {
+            const uncertainty = keyUncertainty(item);
+            const detailGaps = item.data_gaps.map((gap) => gapLabels[gap]).filter((label) => label !== uncertainty);
+            const facts = item.explanations.filter((fact) => fact.text !== item.summary &&
+              !(fact.label === "Top2 변화" && uncertainty === gapLabels.EXCLUSION_UNEXPLAINED));
+            const dates = [...new Set(item.explanations.flatMap((fact) => fact.dates))];
+            return <li className="previous-candidate-item" key={item.stock_code}>
               <div className="previous-candidate-stock">
-                    <StockLink date={item.previous_date ?? tracking.previous_date} code={item.stock_code} name={item.stock_name} />
-                <span>{stateLabels[item.state]}</span>
+                <StockLink date={item.previous_date ?? tracking.previous_date} code={item.stock_code} name={item.stock_name} />
+                <span className={"previous-candidate-selection status-" + item.selection_status.toLowerCase()}>
+                  {selectionLabels[item.selection_status]}
+                </span>
               </div>
-              <p className="previous-candidate-rank">
-                {item.previous_rank === null ? "전일 순위 미확인" : `전일 ${item.previous_rank}위`}
-                {item.today_selected === null ? " · 오늘 선정 여부 미확인"
-                  : item.today_selected ? ` · 오늘 Top2 ${item.current_rank}위`
-                    : " · 오늘 Top2 밖"}
-                {item.today_selected === false ? <span> · 선정 순위와 실제 근거 변화는 별도 상태입니다</span> : null}
+              <p className={`previous-candidate-summary previous-candidate-evidence-${item.evidence_level.toLowerCase()}`}>
+                <span>{item.summary}</span><span className="previous-candidate-evidence-level">
+                  {"근거 확인 · " + evidenceLevelLabel(item.evidence_level) + (uncertainty ? " · " + uncertainty : "")}
+                </span>
               </p>
-              {item.reasons.length ? <ul className="previous-candidate-reasons">
-                {item.reasons.map((reason, index) => <li key={`${reason}-${index}`}>{reasonLabels[reason] ?? "판정 근거 코드 확인 필요"}</li>)}
-              </ul> : null}
-              {item.explanations.length ? <ul className="previous-candidate-facts">
-                {item.explanations.map((fact, index) => <li key={`${fact.label}-${index}`}>
-                  <span className="previous-candidate-fact-label">{fact.label}</span><span>{fact.text}</span>
-                  {(fact.dates.length ? fact.dates : [item.current_date]).map((date) => <time dateTime={date} key={date}>
-                    {stockHref(date, item.stock_code)
-                      ? <Link href={stockHref(date, item.stock_code)!} prefetch={false}>{fact.dates.length ? `근거 ${date}` : `다음 확인 ${date}`}</Link>
-                      : `기준 ${date}`}
-                  </time>)}
-                </li>)}
-              </ul> : <p className="previous-candidate-empty">저장된 비교 근거가 없어 원인을 확정하지 않았습니다.</p>}
+              <details className="previous-candidate-details" open={detail || undefined}>
+                <summary>{detail ? "세부 변경과 확인 자료" : "세부 근거 확인"}</summary>
+                <p className="previous-candidate-gap-labels">{lifecycleLabels[item.lifecycle]}</p>
+                {item.evidence_changes.length ? <p className="previous-candidate-change-labels">
+                  {item.evidence_changes.map((change, index) => <span key={change + index}>{changeLabels[change]}</span>)}
+                </p> : null}
+                {detailGaps.length ? <p className="previous-candidate-gap-labels">
+                  {detailGaps.map((label, index) => <span key={label + index}>{label}</span>)}
+                </p> : null}
+                {facts.length ? <ul className="previous-candidate-facts">
+                  {facts.map((fact, index) => <li key={fact.label + index}>
+                    <span className="previous-candidate-fact-label">{fact.label}</span><span>{fact.text}</span>
+                  </li>)}
+                </ul> : <p className="previous-candidate-empty">저장된 비교 근거가 없습니다.</p>}
+                {dates.length ? <p className="previous-candidate-change-labels">{dates.map((date) => {
+                  const href = stockHref(date, item.stock_code);
+                  return <time dateTime={date} key={date}>{href
+                    ? <Link href={href} prefetch={false}>{"근거 " + date}</Link>
+                    : "기준 " + date}</time>;
+                })}</p> : null}
+              </details>
             </li>
-          ))}
+          })}
         </ul>
       ) : <p className="previous-candidate-empty">연결할 이전 관찰 후보가 없습니다.</p>}
     </section>

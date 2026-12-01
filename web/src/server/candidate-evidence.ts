@@ -125,6 +125,9 @@ type NewsRunRow = {
   full_day_complete: number;
 };
 
+type CandidateNewsAttempt = { event_time: string; status: string; target_codes: string[] };
+type CandidateNewsCollectionStatus = CandidateDecisionRow["news_collection_status"];
+
 type NewsEvidenceRow = {
   run_id: string;
   evidence_key: string;
@@ -133,6 +136,7 @@ type NewsEvidenceRow = {
   stock_name: string;
   krx_reference_date: string | null;
   source_lane: string;
+  source: string;
   title: string;
   summary: string;
   published_at: string;
@@ -161,6 +165,7 @@ type NewsInputs = {
   badges: Map<string, Record<string, unknown>>;
   runs_by_code: Map<string, NewsRunRow[]>;
   evidence_by_code: Map<string, NewsEvidenceRow[]>;
+  poll_attempts: CandidateNewsAttempt[];
 };
 
 function queryDate(value: string, days: number): string {
@@ -397,7 +402,7 @@ function readNews(database: DatabaseSync, businessDate: string, stockCodes: stri
         SELECT *, ROW_NUMBER() OVER (PARTITION BY run_id ORDER BY target_date DESC, created_at DESC, evidence_key) AS row_number
         FROM report_linked_news_evidence WHERE run_id IN (${placeholders(runIds.length)})
       )
-      SELECT run_id, evidence_key, target_date, stock_code, stock_name, krx_reference_date, source_lane,
+      SELECT run_id, evidence_key, target_date, stock_code, stock_name, krx_reference_date, source_lane, source,
              title, summary, published_at, url, match_reason, match_scope, relevance, relevance_reason,
              sentiment, event_types_json, stock_impact, created_at, canonical_url, lineage_type
       FROM ranked_evidence WHERE row_number <= 20
@@ -431,7 +436,43 @@ function readNews(database: DatabaseSync, businessDate: string, stockCodes: stri
     }
     badges.set(stockCode, badge);
   }
-  return { badges, runs_by_code: runsByCode, evidence_by_code: evidenceByCode };
+  const pollAttempts = database.prepare(`
+    SELECT event_time, status, detail FROM operation_events
+    WHERE component = 'poll-news' AND event_type = 'scheduled-collect' AND business_date = ?
+    ORDER BY event_time DESC, id DESC LIMIT 100
+  `).all(businessDate) as unknown as { event_time: string; status: string; detail: string | null }[];
+  return {
+    badges,
+    runs_by_code: runsByCode,
+    evidence_by_code: evidenceByCode,
+    poll_attempts: pollAttempts.flatMap((attempt) => {
+      const field = String(attempt.detail ?? "").split(";").map((part) => part.trim())
+        .find((part) => part.startsWith("target_stock_codes="));
+      if (!field) return [];
+      return [{
+        event_time: attempt.event_time,
+        status: attempt.status,
+        target_codes: [...new Set(field.slice("target_stock_codes=".length).split(",").map((code) => code.trim()).filter(Boolean))],
+      }];
+    }),
+  };
+}
+
+function decisionNewsCollectionStatus(
+  stockCode: string,
+  runs: NewsRunRow[],
+  attempts: CandidateNewsAttempt[],
+): NonNullable<CandidateNewsCollectionStatus> {
+  const targeted = attempts.filter((attempt) => attempt.target_codes.includes(stockCode));
+  const latestAttempt = targeted[0];
+  if (!runs.length) {
+    if (latestAttempt?.status === "failed") return "FAILED";
+    if (latestAttempt?.status === "success") return "INCOMPLETE";
+    return "NOT_RECORDED";
+  }
+  const latestRun = [...runs].sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at) || b.run_id.localeCompare(a.run_id))[0];
+  if (latestAttempt?.status === "failed" && Date.parse(latestAttempt.event_time) >= Date.parse(latestRun.created_at)) return "FAILED";
+  return latestRun.full_day_complete === 1 ? "COMPLETE" : "INCOMPLETE";
 }
 
 
@@ -1308,12 +1349,27 @@ function buildCandidateEvidenceSnapshot(
           report_count: Number((row.report_summary as Record<string, unknown>).report_count ?? 0),
           broker_count: Number(row._broker_count ?? 0),
           broker_targets: brokerTargets,
-          adverse_news: uniqueNewsRows(newsRows.filter((news) => news.lineage_type === "independent" && primaryCautionNews(news)))
+          adverse_news: uniqueNewsRows(newsRows.filter((news) => news.stock_code === stockCode && news.source.trim() &&
+            news.published_at.trim() && news.created_at.trim() && news.lineage_type === "independent" && primaryCautionNews(news)))
             .flatMap((news) => {
               const identity = news.canonical_url?.trim() || news.url?.trim();
-              return identity ? [{ reference: "news:" + identity, received_at: news.created_at ?? null }] : [];
+              return identity ? [{
+                reference: "news:" + identity,
+                source: news.source.trim(),
+                stock_code: news.stock_code as string,
+                business_date: news.target_date,
+                relevance: "direct" as const,
+                lineage_type: "independent" as const,
+                published_at: news.published_at,
+                received_at: news.created_at,
+              }] : [];
             }),
           news_complete: runs.length > 0 && runs.every((run) => run.full_day_complete === 1),
+          news_collection_status: decisionNewsCollectionStatus(
+            stockCode,
+            runs.filter((run) => run.stock_code === stockCode),
+            newsInputs.poll_attempts,
+          ),
           receipts,
         };
       });

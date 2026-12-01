@@ -8,6 +8,10 @@ The Main and Watch preview compare the selected market day with its immediate ve
 
 The comparison retains each broker's latest dated target, including a target from before the stock's most recent prior report date. A late receipt for an older report does not replace a newer dated target. New adverse evidence requires a direct, independent caution item and uses the article identity across collection runs.
 
+The preview separates three decisions. `selection_status` describes Top2 membership, `evidence_changes` records observed facts such as a comparable broker-target change, and `lifecycle` describes the tracked observation. A broker target increase or decrease describes that report's revision. Opposite revisions become `TARGET_CONFLICT`. Membership and lifecycle do not establish a change in the underlying evidence.
+
+The compact Main panel shows membership, the most important confirmed fact, and evidence coverage. The details disclosure holds broker values, dated source links, open questions, and lifecycle. Watch displays the same review evidence without repeating the Main Top2 list. A missing current population row, missing inputs, incomplete or failed collection, noncomparable decision policies, and an unexplained exclusion remain separate. Legacy records without collection metadata show the status as unknown. `RECONSTRUCTED` identifies a comparison of later-stored data.
+
 ### Development decision ledger v1
 
 The existing Decision Journal uses the selector's explicit `selected` membership. Its `rank` remains presentation order and its candidate limit remains a dry-run display limit. The private v1 capture reads the full coded population, counts excluded missing codes, preserves the actual initial Top2, and stores the independent eligible order and exact close reassessment. It retains the source receipt times, report references and comparable broker targets, reasons, unavailable evidence, and the exact private ordering tuple. Initial and close records have different phase keys. Stock issue codes can be present in the ledger without a stock detail link when the public detail route does not support that code.
@@ -24,7 +28,7 @@ $env:STOCK_MONITOR_CANDIDATE_TRACKING_LEDGER = 'C:\path\to\development-ledger'
 node web/scripts/preview-candidate-tracking.mjs 'C:\path\to\development-snapshot.db'
 ```
 
-Open `http://127.0.0.1:3010/` and select a date or open its existing Main or Watch page. The dedicated preview permits stored GET and HEAD routes only. It rejects provider lookups and chart monitor control. End the preview process to close the local listener.
+Open the loopback URL printed by the runner and select a date on its existing Main or Watch page. The dedicated preview permits stored GET and HEAD routes only. It rejects provider lookups and chart monitor control. End the preview process to close the local listener.
 
 The capture runner is `web/scripts/capture-candidate-decision.mjs`. It reads the SQLite snapshot in an immutable transaction and writes the separate ledger only when explicitly invoked. Run it with Node's `react-server` condition and `--experimental-strip-types`. Use its `--db`, `--ledger`, `--date`, and `--phase` arguments. Historical capture defaults to reconstruction. The `--record` option requires provenance and cutoff validation against the current selector revision. `--close-observation CODE --closure-reason TEXT` attaches a timestamped fact to a verified capture. The reader can apply a later closure without replacing the initial Top2.
 

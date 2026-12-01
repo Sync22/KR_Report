@@ -1,0 +1,1083 @@
+{
+  "provenance": "Reduced source projections of the DESK stored decisions, SHA-256 9138280c8a53ead924bbb54c6ab774d3723c8fe936c5a4e264ec357dcf108193. Private row IDs omitted; no original decision-time claim.",
+  "cases": [
+    {
+      "previous": {
+        "business_date": "2026-06-02",
+        "phase": "INITIAL",
+        "origin": "RECONSTRUCTED",
+        "captured_at": "2026-12-01T15:15:00.000Z",
+        "decision_as_of": null,
+        "policy_version": "stored-candidate-evidence-v1",
+        "selector_revision": null,
+        "closed_observations": [],
+        "selection_basis": "stored_candidate_evidence",
+        "selection_event_at": null,
+        "top2": [
+          "128940",
+          "226950"
+        ],
+        "close_top2": null,
+        "excluded_missing_code_count": 0,
+        "population": [
+          {
+            "stock_code": "128940",
+            "stock_name": "한미약품",
+            "fallback_rank": 1,
+            "why_notable": [
+              "리포트 집중",
+              "일자 집계 목표가 범위 하향"
+            ],
+            "missing_information": [
+              "선택일 Toss 저장값 없음",
+              "종목 수급 저장값 없음"
+            ],
+            "report_count": 4,
+            "broker_count": 4,
+            "news_complete": false,
+            "broker_targets": [
+              {
+                "broker": "DS투자증권",
+                "target": 680000,
+                "reference": "fixture-target-0",
+                "received_at": "2026-06-02T09:00:23.878321+09:00",
+                "business_date": "2026-06-02"
+              },
+              {
+                "broker": "신한투자증권",
+                "target": 560000,
+                "reference": "fixture-target-1",
+                "received_at": "2026-06-02T08:30:19.805765+09:00",
+                "business_date": "2026-06-02"
+              },
+              {
+                "broker": "키움증권",
+                "target": 660000,
+                "reference": "fixture-target-2",
+                "received_at": "2026-06-02T08:30:19.805765+09:00",
+                "business_date": "2026-06-02"
+              },
+              {
+                "broker": "DS투자증권",
+                "target": 680000,
+                "reference": "fixture-target-3",
+                "received_at": "2026-05-11T22:12:12.303910+09:00",
+                "business_date": "2026-04-13"
+              },
+              {
+                "broker": "IBK투자증권",
+                "target": 530000,
+                "reference": "fixture-target-4",
+                "received_at": "2026-05-12T22:59:00.855591+09:00",
+                "business_date": "2026-01-20"
+              },
+              {
+                "broker": "iM증권",
+                "target": 600000,
+                "reference": "fixture-target-5",
+                "received_at": "2026-05-11T22:12:12.303910+09:00",
+                "business_date": "2026-04-14"
+              },
+              {
+                "broker": "교보증권",
+                "target": 700000,
+                "reference": "fixture-target-6",
+                "received_at": "2026-05-07T10:00:05.488652+09:00",
+                "business_date": "2026-05-07"
+              },
+              {
+                "broker": "미래에셋증권",
+                "target": 660000,
+                "reference": "fixture-target-7",
+                "received_at": "2026-05-12T23:02:05.161753+09:00",
+                "business_date": "2026-02-06"
+              },
+              {
+                "broker": "삼성증권",
+                "target": 560000,
+                "reference": "fixture-target-8",
+                "received_at": "2026-05-12T22:59:00.855591+09:00",
+                "business_date": "2026-01-23"
+              },
+              {
+                "broker": "신한투자증권",
+                "target": 560000,
+                "reference": "fixture-target-9",
+                "received_at": "2026-05-06T09:00:05.402281+09:00",
+                "business_date": "2026-05-06"
+              },
+              {
+                "broker": "키움증권",
+                "target": 560000,
+                "reference": "fixture-target-10",
+                "received_at": "2026-05-11T22:12:12.303910+09:00",
+                "business_date": "2026-04-13"
+              },
+              {
+                "broker": "하나증권",
+                "target": 640000,
+                "reference": "fixture-target-11",
+                "received_at": "2026-05-04T15:30:06.400266+09:00",
+                "business_date": "2026-05-04"
+              }
+            ],
+            "adverse_news": [],
+            "receipts": []
+          },
+          {
+            "stock_code": "226950",
+            "stock_name": "올릭스",
+            "fallback_rank": 2,
+            "why_notable": [
+              "리포트 집중"
+            ],
+            "missing_information": [
+              "선택일 Toss 저장값 없음",
+              "종목 수급 저장값 없음",
+              "목표가 정보 없음",
+              "투자의견 정보 없음"
+            ],
+            "report_count": 2,
+            "broker_count": 2,
+            "news_complete": false,
+            "broker_targets": [],
+            "adverse_news": [],
+            "receipts": []
+          }
+        ]
+      },
+      "current": {
+        "business_date": "2026-06-04",
+        "phase": "INITIAL",
+        "origin": "RECONSTRUCTED",
+        "captured_at": "2026-12-01T15:15:00.000Z",
+        "decision_as_of": null,
+        "policy_version": "stored-candidate-evidence-v1",
+        "selector_revision": null,
+        "closed_observations": [],
+        "selection_basis": "stored_candidate_evidence",
+        "selection_event_at": null,
+        "top2": [
+          "128940",
+          "039200"
+        ],
+        "close_top2": null,
+        "excluded_missing_code_count": 0,
+        "population": [
+          {
+            "stock_code": "128940",
+            "stock_name": "한미약품",
+            "fallback_rank": 1,
+            "why_notable": [
+              "리포트 집중",
+              "일자 집계 목표가 범위 상향"
+            ],
+            "missing_information": [
+              "선택일 Toss 저장값 없음",
+              "종목 수급 저장값 없음"
+            ],
+            "report_count": 2,
+            "broker_count": 2,
+            "news_complete": false,
+            "broker_targets": [
+              {
+                "broker": "교보증권",
+                "target": 700000,
+                "reference": "fixture-target-0",
+                "received_at": "2026-06-04T08:30:46.305168+09:00",
+                "business_date": "2026-06-04"
+              },
+              {
+                "broker": "미래에셋증권",
+                "target": 700000,
+                "reference": "fixture-target-1",
+                "received_at": "2026-06-04T09:00:30.697329+09:00",
+                "business_date": "2026-06-04"
+              },
+              {
+                "broker": "DS투자증권",
+                "target": 680000,
+                "reference": "fixture-target-2",
+                "received_at": "2026-06-02T09:00:23.878321+09:00",
+                "business_date": "2026-06-02"
+              },
+              {
+                "broker": "IBK투자증권",
+                "target": 530000,
+                "reference": "fixture-target-3",
+                "received_at": "2026-05-12T22:59:00.855591+09:00",
+                "business_date": "2026-01-20"
+              },
+              {
+                "broker": "iM증권",
+                "target": 600000,
+                "reference": "fixture-target-4",
+                "received_at": "2026-05-11T22:12:12.303910+09:00",
+                "business_date": "2026-04-14"
+              },
+              {
+                "broker": "교보증권",
+                "target": 700000,
+                "reference": "fixture-target-5",
+                "received_at": "2026-05-07T10:00:05.488652+09:00",
+                "business_date": "2026-05-07"
+              },
+              {
+                "broker": "미래에셋증권",
+                "target": 660000,
+                "reference": "fixture-target-6",
+                "received_at": "2026-05-12T23:02:05.161753+09:00",
+                "business_date": "2026-02-06"
+              },
+              {
+                "broker": "삼성증권",
+                "target": 560000,
+                "reference": "fixture-target-7",
+                "received_at": "2026-05-12T22:59:00.855591+09:00",
+                "business_date": "2026-01-23"
+              },
+              {
+                "broker": "신한투자증권",
+                "target": 560000,
+                "reference": "fixture-target-8",
+                "received_at": "2026-06-02T08:30:19.805765+09:00",
+                "business_date": "2026-06-02"
+              },
+              {
+                "broker": "키움증권",
+                "target": 660000,
+                "reference": "fixture-target-9",
+                "received_at": "2026-06-02T08:30:19.805765+09:00",
+                "business_date": "2026-06-02"
+              },
+              {
+                "broker": "하나증권",
+                "target": 640000,
+                "reference": "fixture-target-10",
+                "received_at": "2026-05-04T15:30:06.400266+09:00",
+                "business_date": "2026-05-04"
+              }
+            ],
+            "adverse_news": [],
+            "receipts": []
+          },
+          {
+            "stock_code": "039200",
+            "stock_name": "오스코텍",
+            "fallback_rank": 2,
+            "why_notable": [
+              "리포트 집중"
+            ],
+            "missing_information": [
+              "선택일 Toss 저장값 없음",
+              "종목 수급 저장값 없음",
+              "목표가 정보 없음",
+              "투자의견 정보 없음"
+            ],
+            "report_count": 2,
+            "broker_count": 2,
+            "news_complete": false,
+            "broker_targets": [
+              {
+                "broker": "유진투자증권",
+                "target": 75000,
+                "reference": "fixture-target-0",
+                "received_at": "2026-05-11T22:12:12.303910+09:00",
+                "business_date": "2026-04-14"
+              }
+            ],
+            "adverse_news": [],
+            "receipts": []
+          },
+          {
+            "stock_code": "226950",
+            "stock_name": "올릭스",
+            "fallback_rank": null,
+            "why_notable": [],
+            "missing_information": [
+              "선택일 Toss 저장값 없음",
+              "종목 수급 저장값 없음",
+              "목표가 정보 없음",
+              "투자의견 정보 없음"
+            ],
+            "report_count": 1,
+            "broker_count": 1,
+            "news_complete": false,
+            "broker_targets": [],
+            "adverse_news": [],
+            "receipts": []
+          }
+        ]
+      }
+    },
+    {
+      "previous": {
+        "business_date": "2026-11-13",
+        "phase": "INITIAL",
+        "origin": "RECONSTRUCTED",
+        "captured_at": "2026-12-01T15:15:00.000Z",
+        "decision_as_of": null,
+        "policy_version": "stored-candidate-evidence-v1",
+        "selector_revision": null,
+        "closed_observations": [],
+        "selection_basis": "stored_candidate_evidence",
+        "selection_event_at": null,
+        "top2": [
+          "011200",
+          "192080"
+        ],
+        "close_top2": null,
+        "excluded_missing_code_count": 0,
+        "population": [
+          {
+            "stock_code": "011200",
+            "stock_name": "HMM",
+            "fallback_rank": 1,
+            "why_notable": [
+              "리포트 집중",
+              "일자 집계 목표가 범위 상향"
+            ],
+            "missing_information": [
+              "선택일 Toss 저장값 없음",
+              "종목 수급 저장값 없음"
+            ],
+            "report_count": 3,
+            "broker_count": 3,
+            "news_complete": false,
+            "broker_targets": [
+              {
+                "broker": "iM증권",
+                "target": 23000,
+                "reference": "fixture-target-0",
+                "received_at": "2026-11-16T08:30:19.230540+09:00",
+                "business_date": "2026-11-13"
+              },
+              {
+                "broker": "미래에셋증권",
+                "target": 28000,
+                "reference": "fixture-target-1",
+                "received_at": "2026-11-16T08:30:19.230540+09:00",
+                "business_date": "2026-11-13"
+              },
+              {
+                "broker": "하나증권",
+                "target": 24000,
+                "reference": "fixture-target-2",
+                "received_at": "2026-11-16T08:30:19.230540+09:00",
+                "business_date": "2026-11-13"
+              },
+              {
+                "broker": "iM증권",
+                "target": 23000,
+                "reference": "fixture-target-3",
+                "received_at": "2026-08-14T10:30:34.353867+09:00",
+                "business_date": "2026-08-14"
+              },
+              {
+                "broker": "대신증권",
+                "target": 29000,
+                "reference": "fixture-target-4",
+                "received_at": "2026-08-26T10:00:16.759009+09:00",
+                "business_date": "2026-08-26"
+              },
+              {
+                "broker": "미래에셋증권",
+                "target": 26000,
+                "reference": "fixture-target-5",
+                "received_at": "2026-08-14T08:30:20.650991+09:00",
+                "business_date": "2026-08-14"
+              },
+              {
+                "broker": "신한투자증권",
+                "target": 26000,
+                "reference": "fixture-target-6",
+                "received_at": "2026-10-14T09:30:11.976235+09:00",
+                "business_date": "2026-10-14"
+              },
+              {
+                "broker": "유안타증권",
+                "target": 22000,
+                "reference": "fixture-target-7",
+                "received_at": "2026-05-11T23:03:01.221505+09:00",
+                "business_date": "2026-02-13"
+              },
+              {
+                "broker": "하나증권",
+                "target": 24000,
+                "reference": "fixture-target-8",
+                "received_at": "2026-10-15T10:00:14.941187+09:00",
+                "business_date": "2026-10-15"
+              }
+            ],
+            "adverse_news": [],
+            "receipts": []
+          },
+          {
+            "stock_code": "192080",
+            "stock_name": "더블유게임즈",
+            "fallback_rank": 2,
+            "why_notable": [
+              "리포트 집중",
+              "일자 집계 목표가 범위 상향"
+            ],
+            "missing_information": [
+              "선택일 Toss 저장값 없음",
+              "종목 수급 저장값 없음"
+            ],
+            "report_count": 2,
+            "broker_count": 2,
+            "news_complete": false,
+            "broker_targets": [
+              {
+                "broker": "유안타증권",
+                "target": 84000,
+                "reference": "fixture-target-0",
+                "received_at": "2026-11-16T08:30:19.230540+09:00",
+                "business_date": "2026-11-13"
+              },
+              {
+                "broker": "유진투자증권",
+                "target": 78000,
+                "reference": "fixture-target-1",
+                "received_at": "2026-11-16T08:30:19.230540+09:00",
+                "business_date": "2026-11-13"
+              },
+              {
+                "broker": "SK증권",
+                "target": 62000,
+                "reference": "fixture-target-2",
+                "received_at": "2026-05-11T22:12:12.303910+09:00",
+                "business_date": "2026-04-17"
+              },
+              {
+                "broker": "교보증권",
+                "target": 81000,
+                "reference": "fixture-target-3",
+                "received_at": "2026-07-03T09:00:19.366469+09:00",
+                "business_date": "2026-07-03"
+              },
+              {
+                "broker": "대신증권",
+                "target": 70000,
+                "reference": "fixture-target-4",
+                "received_at": "2026-05-12T22:59:00.855591+09:00",
+                "business_date": "2026-01-23"
+              },
+              {
+                "broker": "삼성증권",
+                "target": 80000,
+                "reference": "fixture-target-5",
+                "received_at": "2026-07-30T08:30:22.519866+09:00",
+                "business_date": "2026-07-30"
+              },
+              {
+                "broker": "신한투자증권",
+                "target": 110000,
+                "reference": "fixture-target-6",
+                "received_at": "2026-08-13T08:30:23.225020+09:00",
+                "business_date": "2026-08-13"
+              },
+              {
+                "broker": "유안타증권",
+                "target": 84000,
+                "reference": "fixture-target-7",
+                "received_at": "2026-08-13T10:00:13.614112+09:00",
+                "business_date": "2026-08-13"
+              },
+              {
+                "broker": "유진투자증권",
+                "target": 78000,
+                "reference": "fixture-target-8",
+                "received_at": "2026-10-02T08:30:18.807400+09:00",
+                "business_date": "2026-10-02"
+              },
+              {
+                "broker": "키움증권",
+                "target": 87000,
+                "reference": "fixture-target-9",
+                "received_at": "2026-07-06T08:30:19.968652+09:00",
+                "business_date": "2026-07-06"
+              },
+              {
+                "broker": "하나증권",
+                "target": 80000,
+                "reference": "fixture-target-10",
+                "received_at": "2026-10-12T11:00:16.162397+09:00",
+                "business_date": "2026-10-12"
+              },
+              {
+                "broker": "한화투자증권",
+                "target": 80000,
+                "reference": "fixture-target-11",
+                "received_at": "2026-07-08T10:30:13.102648+09:00",
+                "business_date": "2026-07-08"
+              }
+            ],
+            "adverse_news": [],
+            "receipts": []
+          }
+        ]
+      },
+      "current": {
+        "business_date": "2026-11-16",
+        "phase": "INITIAL",
+        "origin": "RECONSTRUCTED",
+        "captured_at": "2026-12-01T15:15:00.000Z",
+        "decision_as_of": null,
+        "policy_version": "stored-candidate-evidence-v1",
+        "selector_revision": null,
+        "closed_observations": [],
+        "selection_basis": "regular_session_news_cohort",
+        "selection_event_at": "2026-11-16T16:32:23.118044+09:00",
+        "top2": [
+          "001450",
+          "004370"
+        ],
+        "close_top2": null,
+        "excluded_missing_code_count": 0,
+        "population": [
+          {
+            "stock_code": "004370",
+            "stock_name": "농심",
+            "fallback_rank": 3,
+            "why_notable": [
+              "리포트 집중",
+              "일자 집계 목표가 범위 하향"
+            ],
+            "missing_information": [],
+            "report_count": 4,
+            "broker_count": 4,
+            "news_complete": false,
+            "broker_targets": [
+              {
+                "broker": "유안타증권",
+                "target": 570000,
+                "reference": "fixture-target-0",
+                "received_at": "2026-11-16T10:30:17.015900+09:00",
+                "business_date": "2026-11-16"
+              },
+              {
+                "broker": "키움증권",
+                "target": 580000,
+                "reference": "fixture-target-1",
+                "received_at": "2026-11-16T08:30:19.230540+09:00",
+                "business_date": "2026-11-16"
+              },
+              {
+                "broker": "하나증권",
+                "target": 540000,
+                "reference": "fixture-target-2",
+                "received_at": "2026-11-16T11:00:12.599872+09:00",
+                "business_date": "2026-11-16"
+              },
+              {
+                "broker": "한화투자증권",
+                "target": 550000,
+                "reference": "fixture-target-3",
+                "received_at": "2026-11-16T11:30:17.024651+09:00",
+                "business_date": "2026-11-16"
+              },
+              {
+                "broker": "DS투자증권",
+                "target": 550000,
+                "reference": "fixture-target-4",
+                "received_at": "2026-05-11T22:35:16.886475+09:00",
+                "business_date": "2026-03-12"
+              },
+              {
+                "broker": "교보증권",
+                "target": 570000,
+                "reference": "fixture-target-5",
+                "received_at": "2026-07-13T12:30:20.237186+09:00",
+                "business_date": "2026-07-13"
+              },
+              {
+                "broker": "신한투자증권",
+                "target": 600000,
+                "reference": "fixture-target-6",
+                "received_at": "2026-08-18T10:00:15.683806+09:00",
+                "business_date": "2026-08-18"
+              },
+              {
+                "broker": "유안타증권",
+                "target": 570000,
+                "reference": "fixture-target-7",
+                "received_at": "2026-10-21T10:00:19.765791+09:00",
+                "business_date": "2026-10-21"
+              },
+              {
+                "broker": "키움증권",
+                "target": 580000,
+                "reference": "fixture-target-8",
+                "received_at": "2026-08-18T08:30:19.967644+09:00",
+                "business_date": "2026-08-18"
+              },
+              {
+                "broker": "하나증권",
+                "target": 540000,
+                "reference": "fixture-target-9",
+                "received_at": "2026-10-08T11:00:15.697554+09:00",
+                "business_date": "2026-10-08"
+              },
+              {
+                "broker": "한화투자증권",
+                "target": 550000,
+                "reference": "fixture-target-10",
+                "received_at": "2026-08-18T11:30:11.862681+09:00",
+                "business_date": "2026-08-18"
+              }
+            ],
+            "adverse_news": [],
+            "receipts": []
+          },
+          {
+            "stock_code": "001450",
+            "stock_name": "현대해상",
+            "fallback_rank": 6,
+            "why_notable": [
+              "리포트 집중",
+              "일자 집계 목표가 범위 하향"
+            ],
+            "missing_information": [
+              "일부 증권사 이전 목표가 없음"
+            ],
+            "report_count": 3,
+            "broker_count": 3,
+            "news_complete": false,
+            "broker_targets": [
+              {
+                "broker": "iM증권",
+                "target": 58000,
+                "reference": "fixture-target-0",
+                "received_at": "2026-11-16T08:30:19.230540+09:00",
+                "business_date": "2026-11-16"
+              },
+              {
+                "broker": "키움증권",
+                "target": 42000,
+                "reference": "fixture-target-1",
+                "received_at": "2026-11-16T08:30:19.230540+09:00",
+                "business_date": "2026-11-16"
+              },
+              {
+                "broker": "한화투자증권",
+                "target": 53000,
+                "reference": "fixture-target-2",
+                "received_at": "2026-11-16T11:30:17.024651+09:00",
+                "business_date": "2026-11-16"
+              },
+              {
+                "broker": "iM증권",
+                "target": 58000,
+                "reference": "fixture-target-3",
+                "received_at": "2026-08-25T09:00:14.888889+09:00",
+                "business_date": "2026-08-25"
+              },
+              {
+                "broker": "교보증권",
+                "target": 55000,
+                "reference": "fixture-target-4",
+                "received_at": "2026-08-18T11:30:11.862681+09:00",
+                "business_date": "2026-08-18"
+              },
+              {
+                "broker": "대신증권",
+                "target": 59000,
+                "reference": "fixture-target-5",
+                "received_at": "2026-08-19T11:31:41.916087+09:00",
+                "business_date": "2026-08-19"
+              },
+              {
+                "broker": "미래에셋증권",
+                "target": 41000,
+                "reference": "fixture-target-6",
+                "received_at": "2026-08-14T14:30:13.005978+09:00",
+                "business_date": "2026-08-14"
+              },
+              {
+                "broker": "신한투자증권",
+                "target": 63000,
+                "reference": "fixture-target-7",
+                "received_at": "2026-08-18T10:00:15.683806+09:00",
+                "business_date": "2026-08-18"
+              },
+              {
+                "broker": "하나증권",
+                "target": 57000,
+                "reference": "fixture-target-8",
+                "received_at": "2026-08-24T10:00:16.564410+09:00",
+                "business_date": "2026-08-24"
+              },
+              {
+                "broker": "한화투자증권",
+                "target": 43000,
+                "reference": "fixture-target-9",
+                "received_at": "2026-05-18T15:00:11.236308+09:00",
+                "business_date": "2026-05-18"
+              }
+            ],
+            "adverse_news": [],
+            "receipts": []
+          },
+          {
+            "stock_code": "192080",
+            "stock_name": "더블유게임즈",
+            "fallback_rank": 9,
+            "why_notable": [
+              "리포트 집중",
+              "일자 집계 목표가 범위 하향"
+            ],
+            "missing_information": [],
+            "report_count": 2,
+            "broker_count": 2,
+            "news_complete": false,
+            "broker_targets": [
+              {
+                "broker": "SK증권",
+                "target": 74000,
+                "reference": "fixture-target-0",
+                "received_at": "2026-11-16T09:00:13.831049+09:00",
+                "business_date": "2026-11-16"
+              },
+              {
+                "broker": "신한투자증권",
+                "target": 84000,
+                "reference": "fixture-target-1",
+                "received_at": "2026-11-16T09:00:13.831049+09:00",
+                "business_date": "2026-11-16"
+              },
+              {
+                "broker": "SK증권",
+                "target": 62000,
+                "reference": "fixture-target-2",
+                "received_at": "2026-05-11T22:12:12.303910+09:00",
+                "business_date": "2026-04-17"
+              },
+              {
+                "broker": "교보증권",
+                "target": 81000,
+                "reference": "fixture-target-3",
+                "received_at": "2026-07-03T09:00:19.366469+09:00",
+                "business_date": "2026-07-03"
+              },
+              {
+                "broker": "대신증권",
+                "target": 70000,
+                "reference": "fixture-target-4",
+                "received_at": "2026-05-12T22:59:00.855591+09:00",
+                "business_date": "2026-01-23"
+              },
+              {
+                "broker": "삼성증권",
+                "target": 80000,
+                "reference": "fixture-target-5",
+                "received_at": "2026-07-30T08:30:22.519866+09:00",
+                "business_date": "2026-07-30"
+              },
+              {
+                "broker": "신한투자증권",
+                "target": 110000,
+                "reference": "fixture-target-6",
+                "received_at": "2026-08-13T08:30:23.225020+09:00",
+                "business_date": "2026-08-13"
+              },
+              {
+                "broker": "유안타증권",
+                "target": 84000,
+                "reference": "fixture-target-7",
+                "received_at": "2026-11-16T08:30:19.230540+09:00",
+                "business_date": "2026-11-13"
+              },
+              {
+                "broker": "유진투자증권",
+                "target": 78000,
+                "reference": "fixture-target-8",
+                "received_at": "2026-11-16T08:30:19.230540+09:00",
+                "business_date": "2026-11-13"
+              },
+              {
+                "broker": "키움증권",
+                "target": 87000,
+                "reference": "fixture-target-9",
+                "received_at": "2026-07-06T08:30:19.968652+09:00",
+                "business_date": "2026-07-06"
+              },
+              {
+                "broker": "하나증권",
+                "target": 80000,
+                "reference": "fixture-target-10",
+                "received_at": "2026-10-12T11:00:16.162397+09:00",
+                "business_date": "2026-10-12"
+              },
+              {
+                "broker": "한화투자증권",
+                "target": 80000,
+                "reference": "fixture-target-11",
+                "received_at": "2026-07-08T10:30:13.102648+09:00",
+                "business_date": "2026-07-08"
+              }
+            ],
+            "adverse_news": [],
+            "receipts": []
+          }
+        ]
+      }
+    },
+    {
+      "previous": {
+        "business_date": "2026-11-23",
+        "phase": "INITIAL",
+        "origin": "RECONSTRUCTED",
+        "captured_at": "2026-12-01T15:15:00.000Z",
+        "decision_as_of": null,
+        "policy_version": "stored-candidate-evidence-v1",
+        "selector_revision": null,
+        "closed_observations": [],
+        "selection_basis": "regular_session_news_cohort",
+        "selection_event_at": "2026-11-23T16:31:40.149378+09:00",
+        "top2": [
+          "271560",
+          "095570"
+        ],
+        "close_top2": null,
+        "excluded_missing_code_count": 0,
+        "population": [
+          {
+            "stock_code": "271560",
+            "stock_name": "오리온",
+            "fallback_rank": 9,
+            "why_notable": [
+              "일자 집계 목표가 범위 하향"
+            ],
+            "missing_information": [],
+            "report_count": 1,
+            "broker_count": 1,
+            "news_complete": false,
+            "broker_targets": [
+              {
+                "broker": "신한투자증권",
+                "target": 160000,
+                "reference": "fixture-target-0",
+                "received_at": "2026-11-23T08:30:16.307410+09:00",
+                "business_date": "2026-11-23"
+              },
+              {
+                "broker": "DS투자증권",
+                "target": 180000,
+                "reference": "fixture-target-1",
+                "received_at": "2026-09-14T11:00:16.352312+09:00",
+                "business_date": "2026-09-14"
+              },
+              {
+                "broker": "IBK투자증권",
+                "target": 170000,
+                "reference": "fixture-target-2",
+                "received_at": "2026-05-11T22:50:21.278359+09:00",
+                "business_date": "2026-02-26"
+              },
+              {
+                "broker": "교보증권",
+                "target": 190000,
+                "reference": "fixture-target-3",
+                "received_at": "2026-09-14T11:00:16.352312+09:00",
+                "business_date": "2026-09-14"
+              },
+              {
+                "broker": "신한투자증권",
+                "target": 160000,
+                "reference": "fixture-target-4",
+                "received_at": "2026-09-14T09:30:11.711561+09:00",
+                "business_date": "2026-09-14"
+              },
+              {
+                "broker": "유안타증권",
+                "target": 172000,
+                "reference": "fixture-target-5",
+                "received_at": "2026-10-21T09:30:11.698716+09:00",
+                "business_date": "2026-10-21"
+              },
+              {
+                "broker": "키움증권",
+                "target": 155000,
+                "reference": "fixture-target-6",
+                "received_at": "2026-09-14T09:00:16.147282+09:00",
+                "business_date": "2026-09-14"
+              },
+              {
+                "broker": "하나증권",
+                "target": 220000,
+                "reference": "fixture-target-7",
+                "received_at": "2026-10-15T10:00:14.941187+09:00",
+                "business_date": "2026-10-15"
+              },
+              {
+                "broker": "한화투자증권",
+                "target": 180000,
+                "reference": "fixture-target-8",
+                "received_at": "2026-08-11T10:00:13.573666+09:00",
+                "business_date": "2026-08-11"
+              }
+            ],
+            "adverse_news": [],
+            "receipts": []
+          },
+          {
+            "stock_code": "095570",
+            "stock_name": "AJ네트웍스",
+            "fallback_rank": 11,
+            "why_notable": [
+              "일자 집계 목표가 범위 유지"
+            ],
+            "missing_information": [],
+            "report_count": 1,
+            "broker_count": 1,
+            "news_complete": false,
+            "broker_targets": [
+              {
+                "broker": "신한투자증권",
+                "target": 6000,
+                "reference": "fixture-target-0",
+                "received_at": "2026-11-23T08:30:16.307410+09:00",
+                "business_date": "2026-11-23"
+              },
+              {
+                "broker": "신한투자증권",
+                "target": 6500,
+                "reference": "fixture-target-1",
+                "received_at": "2026-08-18T10:00:15.683806+09:00",
+                "business_date": "2026-08-18"
+              },
+              {
+                "broker": "유진투자증권",
+                "target": 6000,
+                "reference": "fixture-target-2",
+                "received_at": "2026-11-17T09:00:13.447164+09:00",
+                "business_date": "2026-11-17"
+              }
+            ],
+            "adverse_news": [],
+            "receipts": []
+          }
+        ]
+      },
+      "current": {
+        "business_date": "2026-11-24",
+        "phase": "INITIAL",
+        "origin": "RECONSTRUCTED",
+        "captured_at": "2026-12-01T15:15:00.000Z",
+        "decision_as_of": null,
+        "policy_version": "stored-candidate-evidence-v1",
+        "selector_revision": null,
+        "closed_observations": [],
+        "selection_basis": "regular_session_news_cohort",
+        "selection_event_at": "2026-11-24T16:31:44.950783+09:00",
+        "top2": [
+          "039130",
+          "183300"
+        ],
+        "close_top2": null,
+        "excluded_missing_code_count": 0,
+        "population": [
+          {
+            "stock_code": "183300",
+            "stock_name": "코미코",
+            "fallback_rank": 1,
+            "why_notable": [
+              "리포트 집중",
+              "일자 집계 목표가 범위 하향"
+            ],
+            "missing_information": [
+              "일부 증권사 이전 목표가 없음"
+            ],
+            "report_count": 2,
+            "broker_count": 2,
+            "news_complete": false,
+            "broker_targets": [
+              {
+                "broker": "IBK투자증권",
+                "target": 22000,
+                "reference": "fixture-target-0",
+                "received_at": "2026-11-24T08:30:16.365098+09:00",
+                "business_date": "2026-11-24"
+              },
+              {
+                "broker": "유안타증권",
+                "target": 23000,
+                "reference": "fixture-target-1",
+                "received_at": "2026-11-24T09:00:12.649797+09:00",
+                "business_date": "2026-11-24"
+              },
+              {
+                "broker": "SK증권",
+                "target": 40000,
+                "reference": "fixture-target-2",
+                "received_at": "2026-09-21T09:00:15.279152+09:00",
+                "business_date": "2026-09-21"
+              },
+              {
+                "broker": "미래에셋증권",
+                "target": 240000,
+                "reference": "fixture-target-3",
+                "received_at": "2026-05-26T21:08:17.164552+09:00",
+                "business_date": "2026-05-26"
+              }
+            ],
+            "adverse_news": [],
+            "receipts": []
+          },
+          {
+            "stock_code": "039130",
+            "stock_name": "하나투어",
+            "fallback_rank": 5,
+            "why_notable": [
+              "일자 집계 목표가 범위 상향"
+            ],
+            "missing_information": [],
+            "report_count": 1,
+            "broker_count": 1,
+            "news_complete": false,
+            "broker_targets": [
+              {
+                "broker": "SK증권",
+                "target": 54000,
+                "reference": "fixture-target-0",
+                "received_at": "2026-11-24T08:30:16.365098+09:00",
+                "business_date": "2026-11-24"
+              },
+              {
+                "broker": "SK증권",
+                "target": 82000,
+                "reference": "fixture-target-1",
+                "received_at": "2026-05-11T22:08:22.157706+09:00",
+                "business_date": "2026-04-22"
+              },
+              {
+                "broker": "신한투자증권",
+                "target": 45000,
+                "reference": "fixture-target-2",
+                "received_at": "2026-10-22T08:30:19.041879+09:00",
+                "business_date": "2026-10-22"
+              },
+              {
+                "broker": "키움증권",
+                "target": 54000,
+                "reference": "fixture-target-3",
+                "received_at": "2026-05-14T09:00:06.813089+09:00",
+                "business_date": "2026-05-14"
+              },
+              {
+                "broker": "하나증권",
+                "target": 53000,
+                "reference": "fixture-target-4",
+                "received_at": "2026-08-06T11:30:33.623218+09:00",
+                "business_date": "2026-08-06"
+              }
+            ],
+            "adverse_news": [],
+            "receipts": []
+          }
+        ]
+      }
+    }
+  ]
+}
