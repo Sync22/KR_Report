@@ -1,0 +1,707 @@
+{
+  "cases": [
+    {
+      "name": "D0 preopen",
+      "input": {
+        "mode": "RETROSPECTIVE_OUTCOME",
+        "report_business_date": "2026-08-10",
+        "report_published_at": "2026-08-10T08:00:00+09:00",
+        "report_collected_at": "2026-08-10T08:15:00+09:00",
+        "publication_time_verified": true,
+        "decision_as_of": null,
+        "outcome_observed_until": "2026-08-12",
+        "target_price": 110,
+        "horizon_days": 20,
+        "prices": [
+          {"price_business_date": "2026-08-10", "price_fetched_at": "2026-08-10T18:00:00+09:00", "high_price": 112, "close_price": 101, "price_session": "REGULAR", "adjustment_basis": "COMPARABLE", "finality": "FINAL", "session_open_at": "2026-08-10T09:00:00+09:00", "session_close_at": "2026-08-10T15:30:00+09:00"},
+          {"price_business_date": "2026-08-11", "price_fetched_at": "2026-08-11T18:00:00+09:00", "high_price": 100, "close_price": 95, "price_session": "REGULAR", "adjustment_basis": "COMPARABLE", "finality": "FINAL", "session_open_at": "2026-08-11T09:00:00+09:00", "session_close_at": "2026-08-11T15:30:00+09:00"},
+          {"price_business_date": "2026-08-12", "price_fetched_at": "2026-08-12T18:00:00+09:00", "high_price": 100, "close_price": 95, "price_session": "REGULAR", "adjustment_basis": "COMPARABLE", "finality": "FINAL", "session_open_at": "2026-08-12T09:00:00+09:00", "session_close_at": "2026-08-12T15:30:00+09:00"}
+        ]
+      },
+      "expected": {"schema_version": 1, "status": "HIT", "evidence_level": "VERIFIED", "first_hit_date": "2026-08-10", "hit_trading_days": 0, "observed_crossing_date": "2026-08-10", "observed_crossing_trading_days": 0}
+    },
+    {
+      "name": "D1 equality",
+      "input": {
+        "mode": "RETROSPECTIVE_OUTCOME",
+        "report_business_date": "2026-08-10",
+        "report_published_at": "2026-08-10T08:00:00+09:00",
+        "report_collected_at": "2026-08-10T08:15:00+09:00",
+        "publication_time_verified": true,
+        "decision_as_of": null,
+        "outcome_observed_until": "2026-08-12",
+        "target_price": 110,
+        "horizon_days": 20,
+        "prices": [
+          {"price_business_date": "2026-08-10", "price_fetched_at": "2026-08-10T18:00:00+09:00", "high_price": 100, "close_price": 95, "price_session": "REGULAR", "adjustment_basis": "COMPARABLE", "finality": "FINAL", "session_open_at": "2026-08-10T09:00:00+09:00", "session_close_at": "2026-08-10T15:30:00+09:00"},
+          {"price_business_date": "2026-08-11", "price_fetched_at": "2026-08-11T18:00:00+09:00", "high_price": 110, "close_price": 95, "price_session": "REGULAR", "adjustment_basis": "COMPARABLE", "finality": "FINAL", "session_open_at": "2026-08-11T09:00:00+09:00", "session_close_at": "2026-08-11T15:30:00+09:00"},
+          {"price_business_date": "2026-08-12", "price_fetched_at": "2026-08-12T18:00:00+09:00", "high_price": 100, "close_price": 95, "price_session": "REGULAR", "adjustment_basis": "COMPARABLE", "finality": "FINAL", "session_open_at": "2026-08-12T09:00:00+09:00", "session_close_at": "2026-08-12T15:30:00+09:00"}
+        ]
+      },
+      "expected": {"schema_version": 1, "status": "HIT", "evidence_level": "VERIFIED", "first_hit_date": "2026-08-11", "hit_trading_days": 1, "observed_crossing_date": "2026-08-11", "observed_crossing_trading_days": 1}
+    },
+    {
+      "name": "D2",
+      "input": {
+        "mode": "RETROSPECTIVE_OUTCOME",
+        "report_business_date": "2026-08-10",
+        "report_published_at": "2026-08-10T08:00:00+09:00",
+        "report_collected_at": "2026-08-10T08:15:00+09:00",
+        "publication_time_verified": true,
+        "decision_as_of": null,
+        "outcome_observed_until": "2026-08-12",
+        "target_price": 110,
+        "horizon_days": 20,
+        "prices": [
+          {"price_business_date": "2026-08-10", "price_fetched_at": "2026-08-10T18:00:00+09:00", "high_price": 100, "close_price": 95, "price_session": "REGULAR", "adjustment_basis": "COMPARABLE", "finality": "FINAL", "session_open_at": "2026-08-10T09:00:00+09:00", "session_close_at": "2026-08-10T15:30:00+09:00"},
+          {"price_business_date": "2026-08-11", "price_fetched_at": "2026-08-11T18:00:00+09:00", "high_price": 100, "close_price": 95, "price_session": "REGULAR", "adjustment_basis": "COMPARABLE", "finality": "FINAL", "session_open_at": "2026-08-11T09:00:00+09:00", "session_close_at": "2026-08-11T15:30:00+09:00"},
+          {"price_business_date": "2026-08-12", "price_fetched_at": "2026-08-12T18:00:00+09:00", "high_price": 116, "close_price": 95, "price_session": "REGULAR", "adjustment_basis": "COMPARABLE", "finality": "FINAL", "session_open_at": "2026-08-12T09:00:00+09:00", "session_close_at": "2026-08-12T15:30:00+09:00"}
+        ]
+      },
+      "expected": {"schema_version": 1, "status": "HIT", "evidence_level": "VERIFIED", "first_hit_date": "2026-08-12", "hit_trading_days": 2, "observed_crossing_date": "2026-08-12", "observed_crossing_trading_days": 2}
+    },
+    {
+      "name": "missing session retains D2",
+      "input": {
+        "mode": "RETROSPECTIVE_OUTCOME",
+        "report_business_date": "2026-08-10",
+        "report_published_at": "2026-08-10T08:00:00+09:00",
+        "report_collected_at": "2026-08-10T08:15:00+09:00",
+        "publication_time_verified": true,
+        "decision_as_of": null,
+        "outcome_observed_until": "2026-08-12",
+        "target_price": 110,
+        "horizon_days": 20,
+        "prices": [
+          {"price_business_date": "2026-08-10", "price_fetched_at": "2026-08-10T18:00:00+09:00", "high_price": 100, "close_price": 95, "price_session": "REGULAR", "adjustment_basis": "COMPARABLE", "finality": "FINAL", "session_open_at": "2026-08-10T09:00:00+09:00", "session_close_at": "2026-08-10T15:30:00+09:00"},
+          {"price_business_date": "2026-08-12", "price_fetched_at": "2026-08-12T18:00:00+09:00", "high_price": 116, "close_price": 95, "price_session": "REGULAR", "adjustment_basis": "COMPARABLE", "finality": "FINAL", "session_open_at": "2026-08-12T09:00:00+09:00", "session_close_at": "2026-08-12T15:30:00+09:00"}
+        ]
+      },
+      "expected": {"schema_version": 1, "status": "HIT", "evidence_level": "VERIFIED", "first_hit_date": null, "hit_trading_days": null, "observed_crossing_date": "2026-08-12", "observed_crossing_trading_days": 2, "missing_sessions": ["2026-08-11"]}
+    },
+    {
+      "name": "August 17 holiday",
+      "input": {
+        "mode": "RETROSPECTIVE_OUTCOME",
+        "report_business_date": "2026-08-14",
+        "report_published_at": "2026-08-14T08:00:00+09:00",
+        "report_collected_at": "2026-08-14T08:15:00+09:00",
+        "publication_time_verified": true,
+        "decision_as_of": null,
+        "outcome_observed_until": "2026-08-18",
+        "target_price": 110,
+        "horizon_days": 20,
+        "prices": [
+          {"price_business_date": "2026-08-14", "price_fetched_at": "2026-08-14T18:00:00+09:00", "high_price": 100, "close_price": 95, "price_session": "REGULAR", "adjustment_basis": "COMPARABLE", "finality": "FINAL", "session_open_at": "2026-08-14T09:00:00+09:00", "session_close_at": "2026-08-14T15:30:00+09:00"},
+          {"price_business_date": "2026-08-17", "price_fetched_at": "2026-08-17T18:00:00+09:00", "high_price": 119, "close_price": 95, "price_session": "REGULAR", "adjustment_basis": "COMPARABLE", "finality": "FINAL", "session_open_at": "2026-08-17T09:00:00+09:00", "session_close_at": "2026-08-17T15:30:00+09:00"},
+          {"price_business_date": "2026-08-18", "price_fetched_at": "2026-08-18T18:00:00+09:00", "high_price": 120, "close_price": 95, "price_session": "REGULAR", "adjustment_basis": "COMPARABLE", "finality": "FINAL", "session_open_at": "2026-08-18T09:00:00+09:00", "session_close_at": "2026-08-18T15:30:00+09:00"}
+        ]
+      },
+      "expected": {"schema_version": 1, "status": "HIT", "evidence_level": "VERIFIED", "first_hit_date": "2026-08-18", "hit_trading_days": 1, "observed_crossing_date": "2026-08-18", "observed_crossing_trading_days": 1, "missing_sessions": []}
+    },
+    {
+      "name": "confirmed suspension",
+      "input": {
+        "mode": "RETROSPECTIVE_OUTCOME",
+        "report_business_date": "2026-08-10",
+        "report_published_at": "2026-08-10T08:00:00+09:00",
+        "report_collected_at": "2026-08-10T08:15:00+09:00",
+        "publication_time_verified": true,
+        "decision_as_of": null,
+        "outcome_observed_until": "2026-08-12",
+        "target_price": 110,
+        "horizon_days": 20,
+        "prices": [
+          {"price_business_date": "2026-08-10", "price_fetched_at": "2026-08-10T18:00:00+09:00", "high_price": 100, "close_price": 95, "price_session": "REGULAR", "adjustment_basis": "COMPARABLE", "finality": "FINAL", "session_open_at": "2026-08-10T09:00:00+09:00", "session_close_at": "2026-08-10T15:30:00+09:00"},
+          {"price_business_date": "2026-08-11", "price_fetched_at": "2026-08-11T18:00:00+09:00", "high_price": null, "close_price": null, "price_session": "REGULAR", "adjustment_basis": "COMPARABLE", "finality": "FINAL", "session_open_at": "2026-08-11T09:00:00+09:00", "session_close_at": "2026-08-11T15:30:00+09:00", "trading_status": "SUSPENDED"},
+          {"price_business_date": "2026-08-12", "price_fetched_at": "2026-08-12T18:00:00+09:00", "high_price": 116, "close_price": 95, "price_session": "REGULAR", "adjustment_basis": "COMPARABLE", "finality": "FINAL", "session_open_at": "2026-08-12T09:00:00+09:00", "session_close_at": "2026-08-12T15:30:00+09:00"}
+        ]
+      },
+      "expected": {"schema_version": 1, "status": "HIT", "evidence_level": "VERIFIED", "first_hit_date": "2026-08-12", "hit_trading_days": 2, "observed_crossing_date": "2026-08-12", "observed_crossing_trading_days": 2, "missing_sessions": [], "suspended_sessions": ["2026-08-11"]}
+    },
+    {
+      "name": "intraday D0 ambiguous high",
+      "input": {
+        "mode": "RETROSPECTIVE_OUTCOME",
+        "report_business_date": "2026-08-10",
+        "report_published_at": "2026-08-10T13:00:00+09:00",
+        "report_collected_at": "2026-08-10T13:15:00+09:00",
+        "publication_time_verified": true,
+        "decision_as_of": null,
+        "outcome_observed_until": "2026-08-12",
+        "target_price": 110,
+        "horizon_days": 20,
+        "prices": [
+          {"price_business_date": "2026-08-10", "price_fetched_at": "2026-08-10T18:00:00+09:00", "high_price": 116, "close_price": 100, "price_session": "REGULAR", "adjustment_basis": "COMPARABLE", "finality": "FINAL", "session_open_at": "2026-08-10T09:00:00+09:00", "session_close_at": "2026-08-10T15:30:00+09:00"},
+          {"price_business_date": "2026-08-11", "price_fetched_at": "2026-08-11T18:00:00+09:00", "high_price": 100, "close_price": 95, "price_session": "REGULAR", "adjustment_basis": "COMPARABLE", "finality": "FINAL", "session_open_at": "2026-08-11T09:00:00+09:00", "session_close_at": "2026-08-11T15:30:00+09:00"},
+          {"price_business_date": "2026-08-12", "price_fetched_at": "2026-08-12T18:00:00+09:00", "high_price": 100, "close_price": 95, "price_session": "REGULAR", "adjustment_basis": "COMPARABLE", "finality": "FINAL", "session_open_at": "2026-08-12T09:00:00+09:00", "session_close_at": "2026-08-12T15:30:00+09:00"}
+        ]
+      },
+      "expected": {"schema_version": 1, "status": "INSUFFICIENT_DATA", "first_hit_date": null, "hit_trading_days": null, "observed_crossing_date": null}
+    },
+    {
+      "name": "intraday D0 later close",
+      "input": {
+        "mode": "RETROSPECTIVE_OUTCOME",
+        "report_business_date": "2026-08-10",
+        "report_published_at": "2026-08-10T13:00:00+09:00",
+        "report_collected_at": "2026-08-10T13:15:00+09:00",
+        "publication_time_verified": true,
+        "decision_as_of": null,
+        "outcome_observed_until": "2026-08-12",
+        "target_price": 110,
+        "horizon_days": 20,
+        "prices": [
+          {"price_business_date": "2026-08-10", "price_fetched_at": "2026-08-10T18:00:00+09:00", "high_price": 116, "close_price": 111, "price_session": "REGULAR", "adjustment_basis": "COMPARABLE", "finality": "FINAL", "session_open_at": "2026-08-10T09:00:00+09:00", "session_close_at": "2026-08-10T15:30:00+09:00"},
+          {"price_business_date": "2026-08-11", "price_fetched_at": "2026-08-11T18:00:00+09:00", "high_price": 100, "close_price": 95, "price_session": "REGULAR", "adjustment_basis": "COMPARABLE", "finality": "FINAL", "session_open_at": "2026-08-11T09:00:00+09:00", "session_close_at": "2026-08-11T15:30:00+09:00"},
+          {"price_business_date": "2026-08-12", "price_fetched_at": "2026-08-12T18:00:00+09:00", "high_price": 100, "close_price": 95, "price_session": "REGULAR", "adjustment_basis": "COMPARABLE", "finality": "FINAL", "session_open_at": "2026-08-12T09:00:00+09:00", "session_close_at": "2026-08-12T15:30:00+09:00"}
+        ]
+      },
+      "expected": {"schema_version": 1, "status": "HIT", "evidence_level": "VERIFIED", "first_hit_date": "2026-08-10", "hit_trading_days": 0, "observed_crossing_date": "2026-08-10", "observed_crossing_trading_days": 0}
+    },
+    {
+      "name": "after-close publication",
+      "input": {
+        "mode": "RETROSPECTIVE_OUTCOME",
+        "report_business_date": "2026-08-10",
+        "report_published_at": "2026-08-10T16:00:00+09:00",
+        "report_collected_at": "2026-08-10T16:15:00+09:00",
+        "publication_time_verified": true,
+        "decision_as_of": null,
+        "outcome_observed_until": "2026-08-12",
+        "target_price": 110,
+        "horizon_days": 20,
+        "prices": [
+          {"price_business_date": "2026-08-10", "price_fetched_at": "2026-08-10T18:00:00+09:00", "high_price": 116, "close_price": 111, "price_session": "REGULAR", "adjustment_basis": "COMPARABLE", "finality": "FINAL", "session_open_at": "2026-08-10T09:00:00+09:00", "session_close_at": "2026-08-10T15:30:00+09:00"},
+          {"price_business_date": "2026-08-11", "price_fetched_at": "2026-08-11T18:00:00+09:00", "high_price": 115, "close_price": 95, "price_session": "REGULAR", "adjustment_basis": "COMPARABLE", "finality": "FINAL", "session_open_at": "2026-08-11T09:00:00+09:00", "session_close_at": "2026-08-11T15:30:00+09:00"},
+          {"price_business_date": "2026-08-12", "price_fetched_at": "2026-08-12T18:00:00+09:00", "high_price": 100, "close_price": 95, "price_session": "REGULAR", "adjustment_basis": "COMPARABLE", "finality": "FINAL", "session_open_at": "2026-08-12T09:00:00+09:00", "session_close_at": "2026-08-12T15:30:00+09:00"}
+        ]
+      },
+      "expected": {"schema_version": 1, "status": "HIT", "evidence_level": "VERIFIED", "first_hit_date": "2026-08-11", "hit_trading_days": 1, "observed_crossing_date": "2026-08-11", "observed_crossing_trading_days": 1}
+    },
+    {
+      "name": "missing high qualifying close",
+      "input": {
+        "mode": "RETROSPECTIVE_OUTCOME",
+        "report_business_date": "2026-08-10",
+        "report_published_at": "2026-08-10T08:00:00+09:00",
+        "report_collected_at": "2026-08-10T08:15:00+09:00",
+        "publication_time_verified": true,
+        "decision_as_of": null,
+        "outcome_observed_until": "2026-08-12",
+        "target_price": 110,
+        "horizon_days": 20,
+        "prices": [
+          {"price_business_date": "2026-08-10", "price_fetched_at": "2026-08-10T18:00:00+09:00", "high_price": 100, "close_price": 95, "price_session": "REGULAR", "adjustment_basis": "COMPARABLE", "finality": "FINAL", "session_open_at": "2026-08-10T09:00:00+09:00", "session_close_at": "2026-08-10T15:30:00+09:00"},
+          {"price_business_date": "2026-08-11", "price_fetched_at": "2026-08-11T18:00:00+09:00", "high_price": null, "close_price": 111, "price_session": "REGULAR", "adjustment_basis": "COMPARABLE", "finality": "FINAL", "session_open_at": "2026-08-11T09:00:00+09:00", "session_close_at": "2026-08-11T15:30:00+09:00"},
+          {"price_business_date": "2026-08-12", "price_fetched_at": "2026-08-12T18:00:00+09:00", "high_price": 100, "close_price": 95, "price_session": "REGULAR", "adjustment_basis": "COMPARABLE", "finality": "FINAL", "session_open_at": "2026-08-12T09:00:00+09:00", "session_close_at": "2026-08-12T15:30:00+09:00"}
+        ]
+      },
+      "expected": {"schema_version": 1, "status": "HIT", "evidence_level": "VERIFIED", "first_hit_date": "2026-08-11", "hit_trading_days": 1, "observed_crossing_date": "2026-08-11", "observed_crossing_trading_days": 1}
+    },
+    {
+      "name": "missing high low close leaves first unknowable",
+      "input": {
+        "mode": "RETROSPECTIVE_OUTCOME",
+        "report_business_date": "2026-08-10",
+        "report_published_at": "2026-08-10T08:00:00+09:00",
+        "report_collected_at": "2026-08-10T08:15:00+09:00",
+        "publication_time_verified": true,
+        "decision_as_of": null,
+        "outcome_observed_until": "2026-08-12",
+        "target_price": 110,
+        "horizon_days": 20,
+        "prices": [
+          {"price_business_date": "2026-08-10", "price_fetched_at": "2026-08-10T18:00:00+09:00", "high_price": 100, "close_price": 95, "price_session": "REGULAR", "adjustment_basis": "COMPARABLE", "finality": "FINAL", "session_open_at": "2026-08-10T09:00:00+09:00", "session_close_at": "2026-08-10T15:30:00+09:00"},
+          {"price_business_date": "2026-08-11", "price_fetched_at": "2026-08-11T18:00:00+09:00", "high_price": null, "close_price": 100, "price_session": "REGULAR", "adjustment_basis": "COMPARABLE", "finality": "FINAL", "session_open_at": "2026-08-11T09:00:00+09:00", "session_close_at": "2026-08-11T15:30:00+09:00"},
+          {"price_business_date": "2026-08-12", "price_fetched_at": "2026-08-12T18:00:00+09:00", "high_price": 119, "close_price": 95, "price_session": "REGULAR", "adjustment_basis": "COMPARABLE", "finality": "FINAL", "session_open_at": "2026-08-12T09:00:00+09:00", "session_close_at": "2026-08-12T15:30:00+09:00"}
+        ]
+      },
+      "expected": {"schema_version": 1, "status": "HIT", "observed_crossing_trading_days": 2, "first_hit_date": null, "hit_trading_days": null}
+    },
+    {
+      "name": "complete verified D20",
+      "input": {
+        "mode": "RETROSPECTIVE_OUTCOME",
+        "report_business_date": "2026-08-10",
+        "report_published_at": "2026-08-10T08:00:00+09:00",
+        "report_collected_at": "2026-08-10T08:15:00+09:00",
+        "publication_time_verified": true,
+        "decision_as_of": null,
+        "outcome_observed_until": "2026-09-08",
+        "target_price": 110,
+        "horizon_days": 20,
+        "prices": [
+          {"price_business_date": "2026-08-10", "price_fetched_at": "2026-08-10T18:00:00+09:00", "high_price": 100, "close_price": 95, "price_session": "REGULAR", "adjustment_basis": "COMPARABLE", "finality": "FINAL", "session_open_at": "2026-08-10T09:00:00+09:00", "session_close_at": "2026-08-10T15:30:00+09:00"},
+          {"price_business_date": "2026-08-11", "price_fetched_at": "2026-08-11T18:00:00+09:00", "high_price": 100, "close_price": 95, "price_session": "REGULAR", "adjustment_basis": "COMPARABLE", "finality": "FINAL", "session_open_at": "2026-08-11T09:00:00+09:00", "session_close_at": "2026-08-11T15:30:00+09:00"},
+          {"price_business_date": "2026-08-12", "price_fetched_at": "2026-08-12T18:00:00+09:00", "high_price": 100, "close_price": 95, "price_session": "REGULAR", "adjustment_basis": "COMPARABLE", "finality": "FINAL", "session_open_at": "2026-08-12T09:00:00+09:00", "session_close_at": "2026-08-12T15:30:00+09:00"},
+          {"price_business_date": "2026-08-13", "price_fetched_at": "2026-08-13T18:00:00+09:00", "high_price": 100, "close_price": 95, "price_session": "REGULAR", "adjustment_basis": "COMPARABLE", "finality": "FINAL", "session_open_at": "2026-08-13T09:00:00+09:00", "session_close_at": "2026-08-13T15:30:00+09:00"},
+          {"price_business_date": "2026-08-14", "price_fetched_at": "2026-08-14T18:00:00+09:00", "high_price": 100, "close_price": 95, "price_session": "REGULAR", "adjustment_basis": "COMPARABLE", "finality": "FINAL", "session_open_at": "2026-08-14T09:00:00+09:00", "session_close_at": "2026-08-14T15:30:00+09:00"},
+          {"price_business_date": "2026-08-18", "price_fetched_at": "2026-08-18T18:00:00+09:00", "high_price": 100, "close_price": 95, "price_session": "REGULAR", "adjustment_basis": "COMPARABLE", "finality": "FINAL", "session_open_at": "2026-08-18T09:00:00+09:00", "session_close_at": "2026-08-18T15:30:00+09:00"},
+          {"price_business_date": "2026-08-19", "price_fetched_at": "2026-08-19T18:00:00+09:00", "high_price": 100, "close_price": 95, "price_session": "REGULAR", "adjustment_basis": "COMPARABLE", "finality": "FINAL", "session_open_at": "2026-08-19T09:00:00+09:00", "session_close_at": "2026-08-19T15:30:00+09:00"},
+          {"price_business_date": "2026-08-20", "price_fetched_at": "2026-08-20T18:00:00+09:00", "high_price": 100, "close_price": 95, "price_session": "REGULAR", "adjustment_basis": "COMPARABLE", "finality": "FINAL", "session_open_at": "2026-08-20T09:00:00+09:00", "session_close_at": "2026-08-20T15:30:00+09:00"},
+          {"price_business_date": "2026-08-21", "price_fetched_at": "2026-08-21T18:00:00+09:00", "high_price": 100, "close_price": 95, "price_session": "REGULAR", "adjustment_basis": "COMPARABLE", "finality": "FINAL", "session_open_at": "2026-08-21T09:00:00+09:00", "session_close_at": "2026-08-21T15:30:00+09:00"},
+          {"price_business_date": "2026-08-24", "price_fetched_at": "2026-08-24T18:00:00+09:00", "high_price": 100, "close_price": 95, "price_session": "REGULAR", "adjustment_basis": "COMPARABLE", "finality": "FINAL", "session_open_at": "2026-08-24T09:00:00+09:00", "session_close_at": "2026-08-24T15:30:00+09:00"},
+          {"price_business_date": "2026-08-25", "price_fetched_at": "2026-08-25T18:00:00+09:00", "high_price": 100, "close_price": 95, "price_session": "REGULAR", "adjustment_basis": "COMPARABLE", "finality": "FINAL", "session_open_at": "2026-08-25T09:00:00+09:00", "session_close_at": "2026-08-25T15:30:00+09:00"},
+          {"price_business_date": "2026-08-26", "price_fetched_at": "2026-08-26T18:00:00+09:00", "high_price": 100, "close_price": 95, "price_session": "REGULAR", "adjustment_basis": "COMPARABLE", "finality": "FINAL", "session_open_at": "2026-08-26T09:00:00+09:00", "session_close_at": "2026-08-26T15:30:00+09:00"},
+          {"price_business_date": "2026-08-27", "price_fetched_at": "2026-08-27T18:00:00+09:00", "high_price": 100, "close_price": 95, "price_session": "REGULAR", "adjustment_basis": "COMPARABLE", "finality": "FINAL", "session_open_at": "2026-08-27T09:00:00+09:00", "session_close_at": "2026-08-27T15:30:00+09:00"},
+          {"price_business_date": "2026-08-28", "price_fetched_at": "2026-08-28T18:00:00+09:00", "high_price": 100, "close_price": 95, "price_session": "REGULAR", "adjustment_basis": "COMPARABLE", "finality": "FINAL", "session_open_at": "2026-08-28T09:00:00+09:00", "session_close_at": "2026-08-28T15:30:00+09:00"},
+          {"price_business_date": "2026-08-31", "price_fetched_at": "2026-08-31T18:00:00+09:00", "high_price": 100, "close_price": 95, "price_session": "REGULAR", "adjustment_basis": "COMPARABLE", "finality": "FINAL", "session_open_at": "2026-08-31T09:00:00+09:00", "session_close_at": "2026-08-31T15:30:00+09:00"},
+          {"price_business_date": "2026-09-01", "price_fetched_at": "2026-09-01T18:00:00+09:00", "high_price": 100, "close_price": 95, "price_session": "REGULAR", "adjustment_basis": "COMPARABLE", "finality": "FINAL", "session_open_at": "2026-09-01T09:00:00+09:00", "session_close_at": "2026-09-01T15:30:00+09:00"},
+          {"price_business_date": "2026-09-02", "price_fetched_at": "2026-09-02T18:00:00+09:00", "high_price": 100, "close_price": 95, "price_session": "REGULAR", "adjustment_basis": "COMPARABLE", "finality": "FINAL", "session_open_at": "2026-09-02T09:00:00+09:00", "session_close_at": "2026-09-02T15:30:00+09:00"},
+          {"price_business_date": "2026-09-03", "price_fetched_at": "2026-09-03T18:00:00+09:00", "high_price": 100, "close_price": 95, "price_session": "REGULAR", "adjustment_basis": "COMPARABLE", "finality": "FINAL", "session_open_at": "2026-09-03T09:00:00+09:00", "session_close_at": "2026-09-03T15:30:00+09:00"},
+          {"price_business_date": "2026-09-04", "price_fetched_at": "2026-09-04T18:00:00+09:00", "high_price": 100, "close_price": 95, "price_session": "REGULAR", "adjustment_basis": "COMPARABLE", "finality": "FINAL", "session_open_at": "2026-09-04T09:00:00+09:00", "session_close_at": "2026-09-04T15:30:00+09:00"},
+          {"price_business_date": "2026-09-07", "price_fetched_at": "2026-09-07T18:00:00+09:00", "high_price": 100, "close_price": 95, "price_session": "REGULAR", "adjustment_basis": "COMPARABLE", "finality": "FINAL", "session_open_at": "2026-09-07T09:00:00+09:00", "session_close_at": "2026-09-07T15:30:00+09:00"},
+          {"price_business_date": "2026-09-08", "price_fetched_at": "2026-09-08T18:00:00+09:00", "high_price": 100, "close_price": 95, "price_session": "REGULAR", "adjustment_basis": "COMPARABLE", "finality": "FINAL", "session_open_at": "2026-09-08T09:00:00+09:00", "session_close_at": "2026-09-08T15:30:00+09:00"}
+        ]
+      },
+      "expected": {"schema_version": 1, "status": "ENDED_WITHOUT_HIT", "evidence_level": "VERIFIED", "expected_end": "2026-09-08", "missing_sessions": []}
+    },
+    {
+      "name": "expired D20 with gap",
+      "input": {
+        "mode": "RETROSPECTIVE_OUTCOME",
+        "report_business_date": "2026-08-10",
+        "report_published_at": "2026-08-10T08:00:00+09:00",
+        "report_collected_at": "2026-08-10T08:15:00+09:00",
+        "publication_time_verified": true,
+        "decision_as_of": null,
+        "outcome_observed_until": "2026-09-08",
+        "target_price": 110,
+        "horizon_days": 20,
+        "prices": [
+          {"price_business_date": "2026-08-10", "price_fetched_at": "2026-08-10T18:00:00+09:00", "high_price": 100, "close_price": 95, "price_session": "REGULAR", "adjustment_basis": "COMPARABLE", "finality": "FINAL", "session_open_at": "2026-08-10T09:00:00+09:00", "session_close_at": "2026-08-10T15:30:00+09:00"},
+          {"price_business_date": "2026-08-12", "price_fetched_at": "2026-08-12T18:00:00+09:00", "high_price": 100, "close_price": 95, "price_session": "REGULAR", "adjustment_basis": "COMPARABLE", "finality": "FINAL", "session_open_at": "2026-08-12T09:00:00+09:00", "session_close_at": "2026-08-12T15:30:00+09:00"},
+          {"price_business_date": "2026-08-13", "price_fetched_at": "2026-08-13T18:00:00+09:00", "high_price": 100, "close_price": 95, "price_session": "REGULAR", "adjustment_basis": "COMPARABLE", "finality": "FINAL", "session_open_at": "2026-08-13T09:00:00+09:00", "session_close_at": "2026-08-13T15:30:00+09:00"},
+          {"price_business_date": "2026-08-14", "price_fetched_at": "2026-08-14T18:00:00+09:00", "high_price": 100, "close_price": 95, "price_session": "REGULAR", "adjustment_basis": "COMPARABLE", "finality": "FINAL", "session_open_at": "2026-08-14T09:00:00+09:00", "session_close_at": "2026-08-14T15:30:00+09:00"},
+          {"price_business_date": "2026-08-18", "price_fetched_at": "2026-08-18T18:00:00+09:00", "high_price": 100, "close_price": 95, "price_session": "REGULAR", "adjustment_basis": "COMPARABLE", "finality": "FINAL", "session_open_at": "2026-08-18T09:00:00+09:00", "session_close_at": "2026-08-18T15:30:00+09:00"},
+          {"price_business_date": "2026-08-19", "price_fetched_at": "2026-08-19T18:00:00+09:00", "high_price": 100, "close_price": 95, "price_session": "REGULAR", "adjustment_basis": "COMPARABLE", "finality": "FINAL", "session_open_at": "2026-08-19T09:00:00+09:00", "session_close_at": "2026-08-19T15:30:00+09:00"},
+          {"price_business_date": "2026-08-20", "price_fetched_at": "2026-08-20T18:00:00+09:00", "high_price": 100, "close_price": 95, "price_session": "REGULAR", "adjustment_basis": "COMPARABLE", "finality": "FINAL", "session_open_at": "2026-08-20T09:00:00+09:00", "session_close_at": "2026-08-20T15:30:00+09:00"},
+          {"price_business_date": "2026-08-21", "price_fetched_at": "2026-08-21T18:00:00+09:00", "high_price": 100, "close_price": 95, "price_session": "REGULAR", "adjustment_basis": "COMPARABLE", "finality": "FINAL", "session_open_at": "2026-08-21T09:00:00+09:00", "session_close_at": "2026-08-21T15:30:00+09:00"},
+          {"price_business_date": "2026-08-24", "price_fetched_at": "2026-08-24T18:00:00+09:00", "high_price": 100, "close_price": 95, "price_session": "REGULAR", "adjustment_basis": "COMPARABLE", "finality": "FINAL", "session_open_at": "2026-08-24T09:00:00+09:00", "session_close_at": "2026-08-24T15:30:00+09:00"},
+          {"price_business_date": "2026-08-25", "price_fetched_at": "2026-08-25T18:00:00+09:00", "high_price": 100, "close_price": 95, "price_session": "REGULAR", "adjustment_basis": "COMPARABLE", "finality": "FINAL", "session_open_at": "2026-08-25T09:00:00+09:00", "session_close_at": "2026-08-25T15:30:00+09:00"},
+          {"price_business_date": "2026-08-26", "price_fetched_at": "2026-08-26T18:00:00+09:00", "high_price": 100, "close_price": 95, "price_session": "REGULAR", "adjustment_basis": "COMPARABLE", "finality": "FINAL", "session_open_at": "2026-08-26T09:00:00+09:00", "session_close_at": "2026-08-26T15:30:00+09:00"},
+          {"price_business_date": "2026-08-27", "price_fetched_at": "2026-08-27T18:00:00+09:00", "high_price": 100, "close_price": 95, "price_session": "REGULAR", "adjustment_basis": "COMPARABLE", "finality": "FINAL", "session_open_at": "2026-08-27T09:00:00+09:00", "session_close_at": "2026-08-27T15:30:00+09:00"},
+          {"price_business_date": "2026-08-28", "price_fetched_at": "2026-08-28T18:00:00+09:00", "high_price": 100, "close_price": 95, "price_session": "REGULAR", "adjustment_basis": "COMPARABLE", "finality": "FINAL", "session_open_at": "2026-08-28T09:00:00+09:00", "session_close_at": "2026-08-28T15:30:00+09:00"},
+          {"price_business_date": "2026-08-31", "price_fetched_at": "2026-08-31T18:00:00+09:00", "high_price": 100, "close_price": 95, "price_session": "REGULAR", "adjustment_basis": "COMPARABLE", "finality": "FINAL", "session_open_at": "2026-08-31T09:00:00+09:00", "session_close_at": "2026-08-31T15:30:00+09:00"},
+          {"price_business_date": "2026-09-01", "price_fetched_at": "2026-09-01T18:00:00+09:00", "high_price": 100, "close_price": 95, "price_session": "REGULAR", "adjustment_basis": "COMPARABLE", "finality": "FINAL", "session_open_at": "2026-09-01T09:00:00+09:00", "session_close_at": "2026-09-01T15:30:00+09:00"},
+          {"price_business_date": "2026-09-02", "price_fetched_at": "2026-09-02T18:00:00+09:00", "high_price": 100, "close_price": 95, "price_session": "REGULAR", "adjustment_basis": "COMPARABLE", "finality": "FINAL", "session_open_at": "2026-09-02T09:00:00+09:00", "session_close_at": "2026-09-02T15:30:00+09:00"},
+          {"price_business_date": "2026-09-03", "price_fetched_at": "2026-09-03T18:00:00+09:00", "high_price": 100, "close_price": 95, "price_session": "REGULAR", "adjustment_basis": "COMPARABLE", "finality": "FINAL", "session_open_at": "2026-09-03T09:00:00+09:00", "session_close_at": "2026-09-03T15:30:00+09:00"},
+          {"price_business_date": "2026-09-04", "price_fetched_at": "2026-09-04T18:00:00+09:00", "high_price": 100, "close_price": 95, "price_session": "REGULAR", "adjustment_basis": "COMPARABLE", "finality": "FINAL", "session_open_at": "2026-09-04T09:00:00+09:00", "session_close_at": "2026-09-04T15:30:00+09:00"},
+          {"price_business_date": "2026-09-07", "price_fetched_at": "2026-09-07T18:00:00+09:00", "high_price": 100, "close_price": 95, "price_session": "REGULAR", "adjustment_basis": "COMPARABLE", "finality": "FINAL", "session_open_at": "2026-09-07T09:00:00+09:00", "session_close_at": "2026-09-07T15:30:00+09:00"},
+          {"price_business_date": "2026-09-08", "price_fetched_at": "2026-09-08T18:00:00+09:00", "high_price": 100, "close_price": 95, "price_session": "REGULAR", "adjustment_basis": "COMPARABLE", "finality": "FINAL", "session_open_at": "2026-09-08T09:00:00+09:00", "session_close_at": "2026-09-08T15:30:00+09:00"}
+        ]
+      },
+      "expected": {"schema_version": 1, "status": "INSUFFICIENT_DATA", "first_hit_date": null, "hit_trading_days": null, "expected_end": "2026-09-08", "missing_sessions": ["2026-08-11"]}
+    },
+    {
+      "name": "active verified coverage",
+      "input": {
+        "mode": "RETROSPECTIVE_OUTCOME",
+        "report_business_date": "2026-08-10",
+        "report_published_at": "2026-08-10T08:00:00+09:00",
+        "report_collected_at": "2026-08-10T08:15:00+09:00",
+        "publication_time_verified": true,
+        "decision_as_of": null,
+        "outcome_observed_until": "2026-08-12",
+        "target_price": 110,
+        "horizon_days": 20,
+        "prices": [
+          {"price_business_date": "2026-08-10", "price_fetched_at": "2026-08-10T18:00:00+09:00", "high_price": 100, "close_price": 95, "price_session": "REGULAR", "adjustment_basis": "COMPARABLE", "finality": "FINAL", "session_open_at": "2026-08-10T09:00:00+09:00", "session_close_at": "2026-08-10T15:30:00+09:00"},
+          {"price_business_date": "2026-08-11", "price_fetched_at": "2026-08-11T18:00:00+09:00", "high_price": 100, "close_price": 95, "price_session": "REGULAR", "adjustment_basis": "COMPARABLE", "finality": "FINAL", "session_open_at": "2026-08-11T09:00:00+09:00", "session_close_at": "2026-08-11T15:30:00+09:00"},
+          {"price_business_date": "2026-08-12", "price_fetched_at": "2026-08-12T18:00:00+09:00", "high_price": 100, "close_price": 95, "price_session": "REGULAR", "adjustment_basis": "COMPARABLE", "finality": "FINAL", "session_open_at": "2026-08-12T09:00:00+09:00", "session_close_at": "2026-08-12T15:30:00+09:00"}
+        ]
+      },
+      "expected": {"schema_version": 1, "status": "OBSERVING", "evidence_level": "VERIFIED", "expected_end": "2026-09-08", "missing_sessions": []}
+    },
+    {
+      "name": "open-ended horizon",
+      "input": {
+        "mode": "RETROSPECTIVE_OUTCOME",
+        "report_business_date": "2026-08-10",
+        "report_published_at": "2026-08-10T08:00:00+09:00",
+        "report_collected_at": "2026-08-10T08:15:00+09:00",
+        "publication_time_verified": true,
+        "decision_as_of": null,
+        "outcome_observed_until": "2026-08-12",
+        "target_price": 110,
+        "horizon_days": null,
+        "prices": [
+          {"price_business_date": "2026-08-10", "price_fetched_at": "2026-08-10T18:00:00+09:00", "high_price": 100, "close_price": 95, "price_session": "REGULAR", "adjustment_basis": "COMPARABLE", "finality": "FINAL", "session_open_at": "2026-08-10T09:00:00+09:00", "session_close_at": "2026-08-10T15:30:00+09:00"},
+          {"price_business_date": "2026-08-11", "price_fetched_at": "2026-08-11T18:00:00+09:00", "high_price": 100, "close_price": 95, "price_session": "REGULAR", "adjustment_basis": "COMPARABLE", "finality": "FINAL", "session_open_at": "2026-08-11T09:00:00+09:00", "session_close_at": "2026-08-11T15:30:00+09:00"},
+          {"price_business_date": "2026-08-12", "price_fetched_at": "2026-08-12T18:00:00+09:00", "high_price": 100, "close_price": 95, "price_session": "REGULAR", "adjustment_basis": "COMPARABLE", "finality": "FINAL", "session_open_at": "2026-08-12T09:00:00+09:00", "session_close_at": "2026-08-12T15:30:00+09:00"}
+        ]
+      },
+      "expected": {"schema_version": 1, "status": "OBSERVING", "expected_end": null}
+    },
+    {
+      "name": "D0 closes at target baseline",
+      "input": {
+        "mode": "RETROSPECTIVE_OUTCOME",
+        "report_business_date": "2026-08-10",
+        "report_published_at": "2026-08-10T08:00:00+09:00",
+        "report_collected_at": "2026-08-10T08:15:00+09:00",
+        "publication_time_verified": true,
+        "decision_as_of": null,
+        "outcome_observed_until": "2026-08-12",
+        "target_price": 95,
+        "horizon_days": 20,
+        "prices": [
+          {"price_business_date": "2026-08-10", "price_fetched_at": "2026-08-10T18:00:00+09:00", "high_price": 97, "close_price": 95, "price_session": "REGULAR", "adjustment_basis": "COMPARABLE", "finality": "FINAL", "session_open_at": "2026-08-10T09:00:00+09:00", "session_close_at": "2026-08-10T15:30:00+09:00"},
+          {"price_business_date": "2026-08-11", "price_fetched_at": "2026-08-11T18:00:00+09:00", "high_price": 100, "close_price": 95, "price_session": "REGULAR", "adjustment_basis": "COMPARABLE", "finality": "FINAL", "session_open_at": "2026-08-11T09:00:00+09:00", "session_close_at": "2026-08-11T15:30:00+09:00"},
+          {"price_business_date": "2026-08-12", "price_fetched_at": "2026-08-12T18:00:00+09:00", "high_price": 100, "close_price": 95, "price_session": "REGULAR", "adjustment_basis": "COMPARABLE", "finality": "FINAL", "session_open_at": "2026-08-12T09:00:00+09:00", "session_close_at": "2026-08-12T15:30:00+09:00"}
+        ]
+      },
+      "expected": {"schema_version": 1, "status": "HIT", "evidence_level": "VERIFIED", "first_hit_date": "2026-08-10", "hit_trading_days": 0, "observed_crossing_date": "2026-08-10", "observed_crossing_trading_days": 0}
+    },
+    {
+      "name": "unverified price crossing diagnostic",
+      "input": {
+        "mode": "RETROSPECTIVE_OUTCOME",
+        "report_business_date": "2026-08-10",
+        "report_published_at": "2026-08-10T08:00:00+09:00",
+        "report_collected_at": "2026-08-10T08:15:00+09:00",
+        "publication_time_verified": true,
+        "decision_as_of": null,
+        "outcome_observed_until": "2026-08-12",
+        "target_price": 110,
+        "horizon_days": 20,
+        "prices": [
+          {"price_business_date": "2026-08-10", "price_fetched_at": "2026-08-10T18:00:00+09:00", "high_price": 100, "close_price": 95, "price_session": "REGULAR", "adjustment_basis": "COMPARABLE", "finality": "FINAL", "session_open_at": "2026-08-10T09:00:00+09:00", "session_close_at": "2026-08-10T15:30:00+09:00"},
+          {"price_business_date": "2026-08-11", "price_fetched_at": "2026-08-11T18:00:00+09:00", "high_price": 100, "close_price": 95, "price_session": "REGULAR", "adjustment_basis": "COMPARABLE", "finality": "FINAL", "session_open_at": "2026-08-11T09:00:00+09:00", "session_close_at": "2026-08-11T15:30:00+09:00"},
+          {"price_business_date": "2026-08-12", "price_fetched_at": "2026-08-12T18:00:00+09:00", "high_price": 116, "close_price": 111, "price_session": "REGULAR", "adjustment_basis": "UNKNOWN", "finality": "FINAL", "session_open_at": "2026-08-12T09:00:00+09:00", "session_close_at": "2026-08-12T15:30:00+09:00"}
+        ]
+      },
+      "expected": {"schema_version": 1, "status": "INSUFFICIENT_DATA", "first_hit_date": null, "hit_trading_days": null, "evidence_level": "PROVISIONAL", "observed_crossing_date": "2026-08-12", "observed_crossing_trading_days": 2}
+    },
+    {
+      "name": "unknown publication on D0",
+      "input": {
+        "mode": "RETROSPECTIVE_OUTCOME",
+        "report_business_date": "2026-08-10",
+        "report_published_at": "2026-08-10T00:00:00+09:00",
+        "report_collected_at": "2026-08-10T08:15:00+09:00",
+        "publication_time_verified": false,
+        "decision_as_of": null,
+        "outcome_observed_until": "2026-08-12",
+        "target_price": 110,
+        "horizon_days": 20,
+        "prices": [
+          {"price_business_date": "2026-08-10", "price_fetched_at": "2026-08-10T18:00:00+09:00", "high_price": 116, "close_price": 111, "price_session": "REGULAR", "adjustment_basis": "COMPARABLE", "finality": "FINAL", "session_open_at": "2026-08-10T09:00:00+09:00", "session_close_at": "2026-08-10T15:30:00+09:00"},
+          {"price_business_date": "2026-08-11", "price_fetched_at": "2026-08-11T18:00:00+09:00", "high_price": 100, "close_price": 95, "price_session": "REGULAR", "adjustment_basis": "COMPARABLE", "finality": "FINAL", "session_open_at": "2026-08-11T09:00:00+09:00", "session_close_at": "2026-08-11T15:30:00+09:00"},
+          {"price_business_date": "2026-08-12", "price_fetched_at": "2026-08-12T18:00:00+09:00", "high_price": 100, "close_price": 95, "price_session": "REGULAR", "adjustment_basis": "COMPARABLE", "finality": "FINAL", "session_open_at": "2026-08-12T09:00:00+09:00", "session_close_at": "2026-08-12T15:30:00+09:00"}
+        ]
+      },
+      "expected": {"schema_version": 1, "status": "INSUFFICIENT_DATA", "first_hit_date": null, "hit_trading_days": null, "observed_crossing_date": null}
+    },
+    {
+      "name": "decision excludes later receipt",
+      "input": {
+        "mode": "AS_OF_DECISION",
+        "report_business_date": "2026-08-10",
+        "report_published_at": "2026-08-10T08:00:00+09:00",
+        "report_collected_at": "2026-08-10T08:15:00+09:00",
+        "publication_time_verified": true,
+        "decision_as_of": "2026-08-12T16:00:00+09:00",
+        "outcome_observed_until": null,
+        "target_price": 110,
+        "horizon_days": 20,
+        "prices": [
+          {"price_business_date": "2026-08-10", "price_fetched_at": "2026-08-10T18:00:00+09:00", "high_price": 100, "close_price": 95, "price_session": "REGULAR", "adjustment_basis": "COMPARABLE", "finality": "FINAL", "session_open_at": "2026-08-10T09:00:00+09:00", "session_close_at": "2026-08-10T15:30:00+09:00"},
+          {"price_business_date": "2026-08-11", "price_fetched_at": "2026-08-11T18:00:00+09:00", "high_price": 100, "close_price": 95, "price_session": "REGULAR", "adjustment_basis": "COMPARABLE", "finality": "FINAL", "session_open_at": "2026-08-11T09:00:00+09:00", "session_close_at": "2026-08-11T15:30:00+09:00"},
+          {"price_business_date": "2026-08-12", "price_fetched_at": "2026-08-12T18:00:00+09:00", "high_price": 116, "close_price": 95, "price_session": "REGULAR", "adjustment_basis": "COMPARABLE", "finality": "FINAL", "session_open_at": "2026-08-12T09:00:00+09:00", "session_close_at": "2026-08-12T15:30:00+09:00"}
+        ]
+      },
+      "expected": {"schema_version": 1, "status": "INSUFFICIENT_DATA", "first_hit_date": null, "hit_trading_days": null, "mode": "AS_OF_DECISION", "observed_crossing_date": null, "missing_sessions": ["2026-08-12"]}
+    },
+    {
+      "name": "same evidence as later outcome",
+      "input": {
+        "mode": "RETROSPECTIVE_OUTCOME",
+        "report_business_date": "2026-08-10",
+        "report_published_at": "2026-08-10T08:00:00+09:00",
+        "report_collected_at": "2026-08-10T08:15:00+09:00",
+        "publication_time_verified": true,
+        "decision_as_of": null,
+        "outcome_observed_until": "2026-08-12",
+        "target_price": 110,
+        "horizon_days": 20,
+        "prices": [
+          {"price_business_date": "2026-08-10", "price_fetched_at": "2026-08-10T18:00:00+09:00", "high_price": 100, "close_price": 95, "price_session": "REGULAR", "adjustment_basis": "COMPARABLE", "finality": "FINAL", "session_open_at": "2026-08-10T09:00:00+09:00", "session_close_at": "2026-08-10T15:30:00+09:00"},
+          {"price_business_date": "2026-08-11", "price_fetched_at": "2026-08-11T18:00:00+09:00", "high_price": 100, "close_price": 95, "price_session": "REGULAR", "adjustment_basis": "COMPARABLE", "finality": "FINAL", "session_open_at": "2026-08-11T09:00:00+09:00", "session_close_at": "2026-08-11T15:30:00+09:00"},
+          {"price_business_date": "2026-08-12", "price_fetched_at": "2026-08-12T18:00:00+09:00", "high_price": 116, "close_price": 95, "price_session": "REGULAR", "adjustment_basis": "COMPARABLE", "finality": "FINAL", "session_open_at": "2026-08-12T09:00:00+09:00", "session_close_at": "2026-08-12T15:30:00+09:00"}
+        ]
+      },
+      "expected": {"schema_version": 1, "status": "HIT", "evidence_level": "VERIFIED", "first_hit_date": "2026-08-12", "hit_trading_days": 2, "observed_crossing_date": "2026-08-12", "observed_crossing_trading_days": 2, "mode": "RETROSPECTIVE_OUTCOME"}
+    },
+    {
+      "name": "decision requires report receipt",
+      "input": {
+        "mode": "AS_OF_DECISION",
+        "report_business_date": "2026-08-10",
+        "report_published_at": "2026-08-10T08:00:00+09:00",
+        "report_collected_at": null,
+        "publication_time_verified": true,
+        "decision_as_of": "2026-08-12T18:30:00+09:00",
+        "outcome_observed_until": null,
+        "target_price": 110,
+        "horizon_days": 20,
+        "prices": [
+          {"price_business_date": "2026-08-10", "price_fetched_at": "2026-08-10T18:00:00+09:00", "high_price": 100, "close_price": 95, "price_session": "REGULAR", "adjustment_basis": "COMPARABLE", "finality": "FINAL", "session_open_at": "2026-08-10T09:00:00+09:00", "session_close_at": "2026-08-10T15:30:00+09:00"},
+          {"price_business_date": "2026-08-11", "price_fetched_at": "2026-08-11T18:00:00+09:00", "high_price": 100, "close_price": 95, "price_session": "REGULAR", "adjustment_basis": "COMPARABLE", "finality": "FINAL", "session_open_at": "2026-08-11T09:00:00+09:00", "session_close_at": "2026-08-11T15:30:00+09:00"},
+          {"price_business_date": "2026-08-12", "price_fetched_at": "2026-08-12T18:00:00+09:00", "high_price": 116, "close_price": 95, "price_session": "REGULAR", "adjustment_basis": "COMPARABLE", "finality": "FINAL", "session_open_at": "2026-08-12T09:00:00+09:00", "session_close_at": "2026-08-12T15:30:00+09:00"}
+        ]
+      },
+      "expected": {"schema_version": 1, "status": "INSUFFICIENT_DATA", "first_hit_date": null, "hit_trading_days": null, "observed_crossing_date": null}
+    },
+    {
+      "name": "decision excludes later report",
+      "input": {
+        "mode": "AS_OF_DECISION",
+        "report_business_date": "2026-08-10",
+        "report_published_at": "2026-08-10T08:00:00+09:00",
+        "report_collected_at": "2026-08-12T08:15:00+09:00",
+        "publication_time_verified": true,
+        "decision_as_of": "2026-08-11T18:30:00+09:00",
+        "outcome_observed_until": null,
+        "target_price": 110,
+        "horizon_days": 20,
+        "prices": [
+          {"price_business_date": "2026-08-10", "price_fetched_at": "2026-08-10T18:00:00+09:00", "high_price": 100, "close_price": 95, "price_session": "REGULAR", "adjustment_basis": "COMPARABLE", "finality": "FINAL", "session_open_at": "2026-08-10T09:00:00+09:00", "session_close_at": "2026-08-10T15:30:00+09:00"},
+          {"price_business_date": "2026-08-11", "price_fetched_at": "2026-08-11T18:00:00+09:00", "high_price": 120, "close_price": 95, "price_session": "REGULAR", "adjustment_basis": "COMPARABLE", "finality": "FINAL", "session_open_at": "2026-08-11T09:00:00+09:00", "session_close_at": "2026-08-11T15:30:00+09:00"},
+          {"price_business_date": "2026-08-12", "price_fetched_at": "2026-08-12T18:00:00+09:00", "high_price": 100, "close_price": 95, "price_session": "REGULAR", "adjustment_basis": "COMPARABLE", "finality": "FINAL", "session_open_at": "2026-08-12T09:00:00+09:00", "session_close_at": "2026-08-12T15:30:00+09:00"}
+        ]
+      },
+      "expected": {"schema_version": 1, "status": "INSUFFICIENT_DATA", "first_hit_date": null, "hit_trading_days": null, "observed_crossing_date": null}
+    },
+    {
+      "name": "decision excludes future price date despite earlier stamp",
+      "input": {
+        "mode": "AS_OF_DECISION",
+        "report_business_date": "2026-08-10",
+        "report_published_at": "2026-08-10T08:00:00+09:00",
+        "report_collected_at": "2026-08-10T08:15:00+09:00",
+        "publication_time_verified": true,
+        "decision_as_of": "2026-08-11T18:30:00+09:00",
+        "outcome_observed_until": null,
+        "target_price": 110,
+        "horizon_days": 20,
+        "prices": [
+          {"price_business_date": "2026-08-10", "price_fetched_at": "2026-08-10T18:00:00+09:00", "high_price": 100, "close_price": 95, "price_session": "REGULAR", "adjustment_basis": "COMPARABLE", "finality": "FINAL", "session_open_at": "2026-08-10T09:00:00+09:00", "session_close_at": "2026-08-10T15:30:00+09:00"},
+          {"price_business_date": "2026-08-11", "price_fetched_at": "2026-08-11T18:00:00+09:00", "high_price": 100, "close_price": 95, "price_session": "REGULAR", "adjustment_basis": "COMPARABLE", "finality": "FINAL", "session_open_at": "2026-08-11T09:00:00+09:00", "session_close_at": "2026-08-11T15:30:00+09:00"},
+          {"price_business_date": "2026-08-12", "price_fetched_at": "2026-08-11T17:00:00+09:00", "high_price": 116, "close_price": 111, "price_session": "REGULAR", "adjustment_basis": "COMPARABLE", "finality": "FINAL", "session_open_at": "2026-08-12T09:00:00+09:00", "session_close_at": "2026-08-12T15:30:00+09:00"}
+        ]
+      },
+      "expected": {"schema_version": 1, "status": "OBSERVING", "observed_crossing_date": null, "observed_through": "2026-08-11"}
+    },
+    {
+      "name": "retro caps price business date",
+      "input": {
+        "mode": "RETROSPECTIVE_OUTCOME",
+        "report_business_date": "2026-08-10",
+        "report_published_at": "2026-08-10T08:00:00+09:00",
+        "report_collected_at": "2026-08-10T08:15:00+09:00",
+        "publication_time_verified": true,
+        "decision_as_of": null,
+        "outcome_observed_until": "2026-08-11",
+        "target_price": 110,
+        "horizon_days": 20,
+        "prices": [
+          {"price_business_date": "2026-08-10", "price_fetched_at": "2026-08-10T18:00:00+09:00", "high_price": 100, "close_price": 95, "price_session": "REGULAR", "adjustment_basis": "COMPARABLE", "finality": "FINAL", "session_open_at": "2026-08-10T09:00:00+09:00", "session_close_at": "2026-08-10T15:30:00+09:00"},
+          {"price_business_date": "2026-08-11", "price_fetched_at": "2026-08-11T18:00:00+09:00", "high_price": 100, "close_price": 95, "price_session": "REGULAR", "adjustment_basis": "COMPARABLE", "finality": "FINAL", "session_open_at": "2026-08-11T09:00:00+09:00", "session_close_at": "2026-08-11T15:30:00+09:00"},
+          {"price_business_date": "2026-08-12", "price_fetched_at": "2026-08-12T18:00:00+09:00", "high_price": 116, "close_price": 95, "price_session": "REGULAR", "adjustment_basis": "COMPARABLE", "finality": "FINAL", "session_open_at": "2026-08-12T09:00:00+09:00", "session_close_at": "2026-08-12T15:30:00+09:00"}
+        ]
+      },
+      "expected": {"schema_version": 1, "status": "OBSERVING", "observed_crossing_date": null, "observed_through": "2026-08-11"}
+    },
+    {
+      "name": "no stored price",
+      "input": {
+        "mode": "RETROSPECTIVE_OUTCOME",
+        "report_business_date": "2026-08-10",
+        "report_published_at": "2026-08-10T08:00:00+09:00",
+        "report_collected_at": "2026-08-10T08:15:00+09:00",
+        "publication_time_verified": true,
+        "decision_as_of": null,
+        "outcome_observed_until": "2026-08-12",
+        "target_price": 110,
+        "horizon_days": 20,
+        "prices": []
+      },
+      "expected": {"schema_version": 1, "status": "INSUFFICIENT_DATA", "first_hit_date": null, "hit_trading_days": null, "evidence_level": "UNKNOWN"}
+    },
+    {
+      "name": "unsupported calendar",
+      "input": {
+        "mode": "RETROSPECTIVE_OUTCOME",
+        "report_business_date": "2027-01-04",
+        "report_published_at": "2026-08-10T08:00:00+09:00",
+        "report_collected_at": "2026-08-10T08:15:00+09:00",
+        "publication_time_verified": true,
+        "decision_as_of": null,
+        "outcome_observed_until": "2027-01-05",
+        "target_price": 110,
+        "horizon_days": 20,
+        "prices": []
+      },
+      "expected": {"schema_version": 1, "status": "INSUFFICIENT_DATA", "first_hit_date": null, "hit_trading_days": null}
+    },
+    {
+      "name": "microsecond-later price receipt is outside decision",
+      "input": {
+        "mode": "AS_OF_DECISION",
+        "report_business_date": "2026-08-10",
+        "report_published_at": "2026-08-10T08:00:00+09:00",
+        "report_collected_at": "2026-08-10T08:15:00+09:00",
+        "publication_time_verified": true,
+        "decision_as_of": "2026-08-12T18:00:00.000001+09:00",
+        "outcome_observed_until": null,
+        "target_price": 110,
+        "horizon_days": 20,
+        "prices": [
+          {"price_business_date": "2026-08-10", "price_fetched_at": "2026-08-10T18:00:00+09:00", "high_price": 100, "close_price": 95, "price_session": "REGULAR", "adjustment_basis": "COMPARABLE", "finality": "FINAL", "session_open_at": "2026-08-10T09:00:00+09:00", "session_close_at": "2026-08-10T15:30:00+09:00"},
+          {"price_business_date": "2026-08-11", "price_fetched_at": "2026-08-11T18:00:00+09:00", "high_price": 100, "close_price": 95, "price_session": "REGULAR", "adjustment_basis": "COMPARABLE", "finality": "FINAL", "session_open_at": "2026-08-11T09:00:00+09:00", "session_close_at": "2026-08-11T15:30:00+09:00"},
+          {"price_business_date": "2026-08-12", "price_fetched_at": "2026-08-12T18:00:00.000002+09:00", "high_price": 116, "close_price": 95, "price_session": "REGULAR", "adjustment_basis": "COMPARABLE", "finality": "FINAL", "session_open_at": "2026-08-12T09:00:00+09:00", "session_close_at": "2026-08-12T15:30:00+09:00"}
+        ]
+      },
+      "expected": {"schema_version": 1, "status": "INSUFFICIENT_DATA", "observed_crossing_date": null, "missing_sessions": ["2026-08-12"]}
+    },
+    {
+      "name": "trusted historic price receipt may occur on a later date",
+      "input": {
+        "mode": "RETROSPECTIVE_OUTCOME",
+        "report_business_date": "2026-08-10",
+        "report_published_at": "2026-08-10T08:00:00+09:00",
+        "report_collected_at": "2026-08-10T08:15:00+09:00",
+        "publication_time_verified": true,
+        "decision_as_of": null,
+        "outcome_observed_until": "2026-08-12",
+        "target_price": 110,
+        "horizon_days": 20,
+        "prices": [
+          {"price_business_date": "2026-08-10", "price_fetched_at": "2026-08-10T18:00:00+09:00", "high_price": 100, "close_price": 95, "price_session": "REGULAR", "adjustment_basis": "COMPARABLE", "finality": "FINAL", "session_open_at": "2026-08-10T09:00:00+09:00", "session_close_at": "2026-08-10T15:30:00+09:00"},
+          {"price_business_date": "2026-08-11", "price_fetched_at": "2026-08-11T18:00:00+09:00", "high_price": 100, "close_price": 95, "price_session": "REGULAR", "adjustment_basis": "COMPARABLE", "finality": "FINAL", "session_open_at": "2026-08-11T09:00:00+09:00", "session_close_at": "2026-08-11T15:30:00+09:00"},
+          {"price_business_date": "2026-08-12", "price_fetched_at": "2026-08-19T18:00:00+09:00", "high_price": 116, "close_price": 95, "price_session": "REGULAR", "adjustment_basis": "COMPARABLE", "finality": "FINAL", "session_open_at": "2026-08-12T09:00:00+09:00", "session_close_at": "2026-08-12T15:30:00+09:00"}
+        ]
+      },
+      "expected": {"schema_version": 1, "status": "HIT", "evidence_level": "VERIFIED", "first_hit_date": "2026-08-12", "hit_trading_days": 2}
+    },
+    {
+      "name": "unknown crossing before verified crossing makes first date uncertain",
+      "input": {
+        "mode": "RETROSPECTIVE_OUTCOME",
+        "report_business_date": "2026-08-10",
+        "report_published_at": "2026-08-10T08:00:00+09:00",
+        "report_collected_at": "2026-08-10T08:15:00+09:00",
+        "publication_time_verified": true,
+        "decision_as_of": null,
+        "outcome_observed_until": "2026-08-12",
+        "target_price": 110,
+        "horizon_days": 20,
+        "prices": [
+          {"price_business_date": "2026-08-10", "price_fetched_at": "2026-08-10T18:00:00+09:00", "high_price": 100, "close_price": 95, "price_session": "REGULAR", "adjustment_basis": "COMPARABLE", "finality": "FINAL", "session_open_at": "2026-08-10T09:00:00+09:00", "session_close_at": "2026-08-10T15:30:00+09:00"},
+          {"price_business_date": "2026-08-11", "price_fetched_at": "2026-08-11T18:00:00+09:00", "high_price": 120, "close_price": 95, "price_session": "REGULAR", "adjustment_basis": "UNKNOWN", "finality": "FINAL", "session_open_at": "2026-08-11T09:00:00+09:00", "session_close_at": "2026-08-11T15:30:00+09:00"},
+          {"price_business_date": "2026-08-12", "price_fetched_at": "2026-08-12T18:00:00+09:00", "high_price": 116, "close_price": 95, "price_session": "REGULAR", "adjustment_basis": "COMPARABLE", "finality": "FINAL", "session_open_at": "2026-08-12T09:00:00+09:00", "session_close_at": "2026-08-12T15:30:00+09:00"}
+        ]
+      },
+      "expected": {"schema_version": 1, "status": "HIT", "evidence_level": "VERIFIED", "observed_crossing_date": "2026-08-12", "observed_crossing_trading_days": 2, "first_hit_date": null, "hit_trading_days": null}
+    },
+    {
+      "name": "later missing session does not change verified first crossing",
+      "input": {
+        "mode": "RETROSPECTIVE_OUTCOME",
+        "report_business_date": "2026-08-10",
+        "report_published_at": "2026-08-10T08:00:00+09:00",
+        "report_collected_at": "2026-08-10T08:15:00+09:00",
+        "publication_time_verified": true,
+        "decision_as_of": null,
+        "outcome_observed_until": "2026-08-12",
+        "target_price": 110,
+        "horizon_days": 20,
+        "prices": [
+          {"price_business_date": "2026-08-10", "price_fetched_at": "2026-08-10T18:00:00+09:00", "high_price": 100, "close_price": 95, "price_session": "REGULAR", "adjustment_basis": "COMPARABLE", "finality": "FINAL", "session_open_at": "2026-08-10T09:00:00+09:00", "session_close_at": "2026-08-10T15:30:00+09:00"},
+          {"price_business_date": "2026-08-11", "price_fetched_at": "2026-08-11T18:00:00+09:00", "high_price": 120, "close_price": 95, "price_session": "REGULAR", "adjustment_basis": "COMPARABLE", "finality": "FINAL", "session_open_at": "2026-08-11T09:00:00+09:00", "session_close_at": "2026-08-11T15:30:00+09:00"}
+        ]
+      },
+      "expected": {"schema_version": 1, "status": "HIT", "evidence_level": "VERIFIED", "first_hit_date": "2026-08-11", "hit_trading_days": 1, "missing_sessions": ["2026-08-12"]}
+    },
+    {
+      "name": "premature finality claim remains provisional",
+      "input": {
+        "mode": "RETROSPECTIVE_OUTCOME",
+        "report_business_date": "2026-08-10",
+        "report_published_at": "2026-08-10T08:00:00+09:00",
+        "report_collected_at": "2026-08-10T08:15:00+09:00",
+        "publication_time_verified": true,
+        "decision_as_of": null,
+        "outcome_observed_until": "2026-08-12",
+        "target_price": 110,
+        "horizon_days": 20,
+        "prices": [
+          {"price_business_date": "2026-08-10", "price_fetched_at": "2026-08-10T18:00:00+09:00", "high_price": 100, "close_price": 95, "price_session": "REGULAR", "adjustment_basis": "COMPARABLE", "finality": "FINAL", "session_open_at": "2026-08-10T09:00:00+09:00", "session_close_at": "2026-08-10T15:30:00+09:00"},
+          {"price_business_date": "2026-08-11", "price_fetched_at": "2026-08-11T18:00:00+09:00", "high_price": 100, "close_price": 95, "price_session": "REGULAR", "adjustment_basis": "COMPARABLE", "finality": "FINAL", "session_open_at": "2026-08-11T09:00:00+09:00", "session_close_at": "2026-08-11T15:30:00+09:00"},
+          {"price_business_date": "2026-08-12", "price_fetched_at": "2026-08-12T12:00:00+09:00", "high_price": 116, "close_price": 95, "price_session": "REGULAR", "adjustment_basis": "COMPARABLE", "finality": "FINAL", "session_open_at": "2026-08-12T09:00:00+09:00", "session_close_at": "2026-08-12T15:30:00+09:00"}
+        ]
+      },
+      "expected": {"schema_version": 1, "status": "INSUFFICIENT_DATA", "evidence_level": "PROVISIONAL", "observed_crossing_date": "2026-08-12", "observed_crossing_trading_days": 2, "first_hit_date": null}
+    },
+{
+  "name": "decision never uses a final bar for an unelapsed session",
+  "input": {
+    "mode": "AS_OF_DECISION",
+    "report_business_date": "2026-08-10",
+    "report_published_at": "2026-08-10T08:00:00+09:00",
+    "report_collected_at": "2026-08-10T08:15:00+09:00",
+    "publication_time_verified": true,
+    "decision_as_of": "2026-08-12T13:00:00+09:00",
+    "outcome_observed_until": null,
+    "target_price": 110,
+    "horizon_days": 20,
+    "prices": [
+      {
+        "price_business_date": "2026-08-10",
+        "price_fetched_at": "2026-08-10T18:00:00+09:00",
+        "high_price": 100,
+        "close_price": 95,
+        "price_session": "REGULAR",
+        "adjustment_basis": "COMPARABLE",
+        "finality": "FINAL",
+        "session_open_at": "2026-08-10T09:00:00+09:00",
+        "session_close_at": "2026-08-10T15:30:00+09:00"
+      },
+      {
+        "price_business_date": "2026-08-11",
+        "price_fetched_at": "2026-08-11T18:00:00+09:00",
+        "high_price": 100,
+        "close_price": 95,
+        "price_session": "REGULAR",
+        "adjustment_basis": "COMPARABLE",
+        "finality": "FINAL",
+        "session_open_at": "2026-08-11T09:00:00+09:00",
+        "session_close_at": "2026-08-11T15:30:00+09:00"
+      },
+      {
+        "price_business_date": "2026-08-12",
+        "price_fetched_at": "2026-08-12T12:00:00+09:00",
+        "high_price": 116,
+        "close_price": 95,
+        "price_session": "REGULAR",
+        "adjustment_basis": "COMPARABLE",
+        "finality": "FINAL",
+        "session_open_at": "2026-08-12T09:00:00+09:00",
+        "session_close_at": "2026-08-12T15:30:00+09:00"
+      }
+    ]
+  },
+  "expected": {
+    "schema_version": 1,
+    "status": "INSUFFICIENT_DATA",
+    "observed_crossing_date": null,
+    "observed_through": "2026-08-11",
+    "missing_sessions": [
+      "2026-08-12"
+    ]
+  }
+}
+  ]
+}

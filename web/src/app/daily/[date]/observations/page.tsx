@@ -2,6 +2,7 @@ import { notFound } from "next/navigation";
 
 import { isBusinessDate } from "@/domain/daily";
 import { isBacktestObservationSnapshot, isObservationSummarySnapshot } from "@/domain/observation";
+import { targetOutcomeLabel } from "@/domain/target-observation";
 import { getBacktestObservationSnapshot } from "@/server/backtest-observation";
 import { getObservationSummarySnapshot } from "@/server/observation-summary";
 
@@ -111,7 +112,11 @@ export default async function ObservationsPage({ params }: Readonly<{ params: Pr
                   <li>기준 시세: {row.base_market ? `${String(row.base_market.business_date)} · 종가 ${display(row.base_market.close_price, "원")}` : "저장 기준 시세 없음"}</li>
                   <li>목표가 기준일: {String(target.baseline_date ?? "자료 없음")} · 확인 기준일: {String(target.current_date ?? "자료 없음")}</li>
                   <li>목표가 구간 차이: {percent(target.target_gap_min_percent)} – {percent(target.target_gap_max_percent)} · 진행 참고: {percent(target.progress_to_min_percent)} / {percent(target.progress_to_max_percent)}</li>
-                  <li>목표가 검증 상태: {typeof target.validation_notice === "string" ? target.validation_notice : "자료 없음"}{target.progress_caution && typeof target.progress_notice === "string" ? ` · ${target.progress_notice}` : ""}</li>
+                  {target.target_outcomes?.minimum ? <>
+                    <li>목표가 하단 사후 관측 · {targetOutcomeLabel(target.target_outcomes.minimum)}</li>
+                    {target.target_outcomes.maximum && target.target_outcomes.maximum.target_price !== target.target_outcomes.minimum.target_price ?
+                      <li>목표가 상단 사후 관측 · {targetOutcomeLabel(target.target_outcomes.maximum)}</li> : null}
+                  </> : <li>목표가 검증 상태: {typeof target.validation_notice === "string" ? target.validation_notice : "자료 없음"}{target.progress_caution && typeof target.progress_notice === "string" ? ` · ${target.progress_notice}` : ""}</li>}
                   <li>저장 수급: {flow.available ? (Array.isArray(flow.investor_types) ? flow.investor_types.join(", ") : "저장 행 있음") : "자료 없음"} · 외국인 순매수 상위: {netBuy.available ? `포함${netBuy.foreign_top_rank ? ` (${String(netBuy.foreign_top_rank)}위)` : ""}` : "미포함"}</li>
                 </ul>
                 {row.evidence_notes.length ? <p className="data-note">저장 근거 메모: {row.evidence_notes.join(" · ")}</p> : null}

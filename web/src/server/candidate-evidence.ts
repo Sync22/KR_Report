@@ -1125,7 +1125,6 @@ function buildCandidateEvidenceSnapshot(
     );
     const intensity = recentIntensity(summary, reportContext.intensity.get(stockCode), recentDates);
     const history = marketHistory.get(stockCode) ?? [];
-    const marketSeries = [...history].filter((item) => item.business_date >= businessDate).sort((a, b) => a.business_date.localeCompare(b.business_date)).slice(0, 21);
     const priceHistory = [...history].filter((item) => item.business_date <= businessDate).sort((a, b) => b.business_date.localeCompare(a.business_date)).slice(0, 252);
     const firstTargetDate = reportContext.firstTargetDates.get(stockCode) ?? null;
     const baselineMarket = firstTargetDate ? history.find((item) => item.business_date === firstTargetDate) : undefined;
@@ -1137,7 +1136,7 @@ function buildCandidateEvidenceSnapshot(
     const event = eventReaction(businessDate, history, indexBySeries.get(
       (history.find((item) => item.business_date === businessDate)?.market ?? "").toUpperCase().includes("KOSDAQ") ? "KOSDAQ" : "KOSPI",
     ) ?? []);
-    const targetProgress = targetPriceProgress(summary, market, firstTargetDate, baselineMarket, marketSeries);
+    const targetProgress = targetPriceProgress(summary, market, firstTargetDate, baselineMarket);
     const row = publicCandidateRow(
       summary, brokerCount, target, revision, intensity, targetProgress, market, sameDayFlow,
       news, baseline, event, flowWindow, priceVolume, profile, value,
@@ -1399,13 +1398,6 @@ function priceVolumeReference(summary: SummaryRow, rows: StockMarketRow[]): Reco
   };
 }
 
-function targetProgressPercent(currentPrice: number, baselinePrice: number, targetPrice: number): number | null {
-  const denominator = targetPrice - baselinePrice;
-  const numerator = currentPrice - baselinePrice;
-  if (denominator === 0) return numerator === 0 ? 0 : null;
-  return percent(numerator, denominator);
-}
-
 function targetProgressNotice(baselinePrice: number | null, targetMin: number, targetMax: number): string | null {
   if (baselinePrice === null) return null;
   if (baselinePrice < targetMin) return "baseline_below_target_range";
@@ -1425,38 +1417,11 @@ function emptyTargetValidation(reason: string): Record<string, unknown> {
   };
 }
 
-function targetValidation(
-  marketSeries: StockMarketRow[],
-  baselinePrice: number | null,
-  targetMin: number,
-  targetMax: number,
-  progressNotice: string | null,
-): Record<string, unknown> {
-  if (baselinePrice === null) return emptyTargetValidation("missing_baseline_price");
-  if (progressNotice !== "baseline_below_target_range") return emptyTargetValidation(progressNotice || "unsupported_target_direction");
-  const observed = marketSeries.map((item, index) => ({ index, close: item.close_price })).filter((row) => row.close !== null);
-  if (!observed.length) return emptyTargetValidation("missing_market_series");
-  const progressMin = observed.map((row) => targetProgressPercent(row.close as number, baselinePrice, targetMin)).filter((value): value is number => value !== null);
-  const progressMax = observed.map((row) => targetProgressPercent(row.close as number, baselinePrice, targetMax)).filter((value): value is number => value !== null);
-  const hitMin = observed.find((row) => (row.close as number) >= targetMin)?.index ?? null;
-  const hitMax = observed.find((row) => (row.close as number) >= targetMax)?.index ?? null;
-  return {
-    validation_available: !!(progressMin.length || progressMax.length || hitMin !== null || hitMax !== null),
-    validation_window_days: Math.max(...observed.map((row) => row.index)),
-    max_progress_to_min_percent: progressMin.length ? Math.max(...progressMin) : null,
-    max_progress_to_max_percent: progressMax.length ? Math.max(...progressMax) : null,
-    hit_min_horizon_days: hitMin,
-    hit_max_horizon_days: hitMax,
-    validation_notice: "stored_window_only",
-  };
-}
-
 function targetPriceProgress(
   summary: SummaryRow,
   market: StockMarketRow | undefined,
   firstTargetDate: string | null | undefined,
   baselineMarket: StockMarketRow | undefined,
-  marketSeries: StockMarketRow[],
 ): Record<string, unknown> {
   const targets = [summary.target_price_min, summary.target_price_max].filter((value): value is number => value !== null);
   if (!summary.stock_code || !targets.length || !market || market.close_price === null) {
@@ -1474,15 +1439,12 @@ function targetPriceProgress(
   const currentPrice = market.close_price;
   const baselinePrice = baselineMarket?.close_price ?? null;
   const gapValues = [percent(targetMin - currentPrice, currentPrice), percent(targetMax - currentPrice, currentPrice)].filter((value): value is number => value !== null);
-  const progressMin = baselinePrice === null ? null : targetProgressPercent(currentPrice, baselinePrice, targetMin);
-  const progressMax = baselinePrice === null ? null : targetProgressPercent(currentPrice, baselinePrice, targetMax);
-  const validProgress = [progressMin, progressMax].filter((value): value is number => value !== null);
   const notice = targetProgressNotice(baselinePrice, targetMin, targetMax);
   return {
-    available: !!(gapValues.length || validProgress.length),
+    available: !!gapValues.length,
     gap_available: !!gapValues.length,
-    progress_available: !!validProgress.length,
-    ...targetValidation(marketSeries, baselinePrice, targetMin, targetMax, notice),
+    progress_available: false,
+    ...emptyTargetValidation(baselinePrice === null ? "missing_baseline_price" : "mixed_price_basis_unverified"),
     policy: "range_only",
     baseline_date: firstTargetDate ?? null,
     baseline_price: baselinePrice,
@@ -1492,8 +1454,8 @@ function targetPriceProgress(
     target_price_max: targetMax,
     target_gap_min_percent: gapValues.length ? Math.min(...gapValues) : null,
     target_gap_max_percent: gapValues.length ? Math.max(...gapValues) : null,
-    progress_to_min_percent: progressMin,
-    progress_to_max_percent: progressMax,
+    progress_to_min_percent: null,
+    progress_to_max_percent: null,
     progress_caution: notice !== "baseline_below_target_range",
     progress_notice: notice,
     notice: "목표가 범위 기준 괴리율/진행률입니다. 저장 데이터 기반 확인용입니다.",

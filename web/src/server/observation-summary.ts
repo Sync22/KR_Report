@@ -93,9 +93,17 @@ function configuredHolidays(): Set<string> {
 }
 
 export function isTradingBusinessDay(value: string): boolean {
+  return isSessionDate(value, configuredHolidays());
+}
+
+export function isVerifiedTradingBusinessDay(value: string): boolean {
+  return isSessionDate(value, DEFAULT_HOLIDAYS);
+}
+
+function isSessionDate(value: string, holidays: Set<string>): boolean {
   if (!isBusinessDate(value)) return false;
   const day = new Date(`${value}T00:00:00.000Z`).getUTCDay();
-  return day !== 0 && day !== 6 && !configuredHolidays().has(value);
+  return day !== 0 && day !== 6 && !holidays.has(value);
 }
 
 function recentBusinessDates(reference: string, count: number, holidays: Set<string>): string[] {

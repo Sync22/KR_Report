@@ -11964,8 +11964,8 @@ def test_candidate_evidence_readiness_reports_visible_review_coverage(tmp_path, 
     assert payload["dates"][0]["eligible_summary_count"] == 1
     assert payload["dates"][0]["visible_row_count"] == 1
     assert payload["dates"][0]["target_progress_available_count"] == 1
-    assert payload["dates"][0]["target_validation_available_count"] == 1
-    assert payload["dates"][0]["target_hit_count"] == 1
+    assert payload["dates"][0]["target_validation_available_count"] == 0
+    assert payload["dates"][0]["target_hit_count"] == 0
     assert payload["dates"][0]["market_reference_available_count"] == 1
     assert payload["dates"][0]["stock_flow_available_count"] == 1
     assert payload["dates"][0]["foreign_rank_available_count"] == 1

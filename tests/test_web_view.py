@@ -5659,7 +5659,7 @@ def test_stock_flow_reference_keeps_each_priority_candidate_reference_date_visib
     assert freshness["reference_dates"] == ["2026-06-02", "2026-06-01"]
 
 
-def test_web_view_stock_detail_includes_stored_target_hit_window(tmp_path, monkeypatch) -> None:
+def test_web_view_stock_detail_suppresses_mixed_source_target_hit_window(tmp_path, monkeypatch) -> None:
     monkeypatch.delenv("STOCK_MONITOR_DB_PATH", raising=False)
     config = RuntimeConfig.from_env(root_dir=tmp_path)
     config.ensure_runtime_dirs()
@@ -5721,13 +5721,17 @@ def test_web_view_stock_detail_includes_stored_target_hit_window(tmp_path, monke
     )
 
     progress = snapshot["target_price_progress"]
-    assert progress["validation_available"] is True
-    assert progress["hit_min_horizon_days"] == 2
-    assert progress["hit_max_horizon_days"] == 2
+    assert progress["gap_available"] is True
+    assert progress["progress_available"] is True
+    assert progress["validation_available"] is False
+    assert progress["validation_window_days"] is None
+    assert progress["hit_min_horizon_days"] is None
+    assert progress["hit_max_horizon_days"] is None
+    assert progress["validation_notice"] == "mixed_price_basis_unverified"
     _assert_public_safe_payload(snapshot)
 
 
-def test_web_view_target_hit_window_uses_selected_report_date(tmp_path, monkeypatch) -> None:
+def test_web_view_target_journey_uses_selected_date_as_the_outcome_cutoff(tmp_path, monkeypatch) -> None:
     monkeypatch.delenv("STOCK_MONITOR_DB_PATH", raising=False)
     config = RuntimeConfig.from_env(root_dir=tmp_path)
     config.ensure_runtime_dirs()
@@ -5802,9 +5806,15 @@ def test_web_view_target_hit_window_uses_selected_report_date(tmp_path, monkeypa
         now=datetime(2026, 6, 5, 18, 0, 0),
     )
 
-    progress = snapshot["target_price_progress"]
-    assert progress["baseline_date"] == "2026-06-04"
-    assert progress["hit_min_horizon_days"] == 1
+    item = snapshot["target_journey"]["items"][0]
+    assert item["observation"]["report_business_date"] == "2026-06-04"
+    assert item["observation"]["mode"] == "RETROSPECTIVE_OUTCOME"
+    assert item["observation"]["outcome_observed_until"] == "2026-06-04"
+    assert item["observation"]["observed_through"] == "2026-06-04"
+    assert item["observation"]["status"] == "INSUFFICIENT_DATA"
+    assert item["observation"]["observed_crossing_date"] is None
+    assert item["hit_date"] is None
+    assert item["hit_trading_days"] is None
 
 
 def test_web_view_stock_detail_target_revision_trail_exposes_report_timeline(tmp_path, monkeypatch) -> None:
@@ -5946,7 +5956,7 @@ def test_web_view_stock_detail_target_journey_tracks_report_target_events(tmp_pa
     config.ensure_runtime_dirs()
     repository = StockMonitorRepository(config.db_path, timezone=config.timezone)
     repository.initialize()
-    selected_date = date(2026, 6, 3)
+    selected_date = date(2026, 6, 4)
     repository.insert_reports(
         [
             Report(
@@ -5978,9 +5988,9 @@ def test_web_view_stock_detail_target_journey_tracks_report_target_events(tmp_pa
                 stock_code="000001",
                 title="Alpha pending target",
                 broker_name="CC Securities",
-                published_at=datetime(2026, 6, 3, 9, 0, 0),
+                published_at=datetime(2026, 6, 4, 9, 0, 0),
                 business_date=selected_date,
-                collected_at=datetime(2026, 6, 3, 9, 5, 0),
+                collected_at=datetime(2026, 6, 4, 9, 5, 0),
                 target_price_value=200_000,
                 source_id="target-journey-progress",
                 identity_key="target-journey-progress",
@@ -5990,9 +6000,9 @@ def test_web_view_stock_detail_target_journey_tracks_report_target_events(tmp_pa
                 stock_code="000002",
                 title="Beta missing market target",
                 broker_name="DD Securities",
-                published_at=datetime(2026, 6, 3, 9, 0, 0),
+                published_at=datetime(2026, 6, 4, 9, 0, 0),
                 business_date=selected_date,
-                collected_at=datetime(2026, 6, 3, 9, 5, 0),
+                collected_at=datetime(2026, 6, 4, 9, 5, 0),
                 target_price_value=50_000,
                 source_id="target-journey-no-market",
                 identity_key="target-journey-no-market",
@@ -6080,25 +6090,27 @@ def test_web_view_stock_detail_target_journey_tracks_report_target_events(tmp_pa
     assert journey["available"] is True
     assert journey["source"] == "stored_reports_and_stock_market_daily"
     assert journey["price_basis"] == "high_price_then_close_price"
-    assert [item["status"] for item in journey["items"]] == ["in_progress", "hit", "hit"]
-
-    in_progress = journey["items"][0]
-    assert in_progress["report_date"] == "2026-06-03"
-    assert in_progress["broker_name"] == "CC Securities"
+    assert [item["status"] for item in journey["items"]] == ["no_market_data"] * 3
+    pending, close_crossing, high_crossing = journey["items"]
+    assert pending["report_date"] == "2026-06-04"
+    assert pending["broker_name"] == "CC Securities"
     assert all(item["revision_direction_label"] is None for item in journey["items"])
-    assert in_progress["current_attainment_percent"] == pytest.approx(65.0)
-    assert in_progress["max_attainment_percent"] == pytest.approx(80.0)
-    assert in_progress["observed_through"] == "2026-06-05"
-
-    close_fallback_hit = journey["items"][1]
-    assert close_fallback_hit["hit_date"] == "2026-06-04"
-    assert close_fallback_hit["hit_trading_days"] == 2
-    assert close_fallback_hit["current_attainment_percent"] == pytest.approx(100.0)
-    assert close_fallback_hit["max_attainment_percent"] == pytest.approx(123.1)
-
-    high_hit = journey["items"][2]
-    assert high_hit["hit_date"] == "2026-06-02"
-    assert high_hit["hit_trading_days"] == 1
+    for item in journey["items"]:
+        outcome = item["observation"]
+        assert outcome["mode"] == "RETROSPECTIVE_OUTCOME"
+        assert outcome["outcome_observed_until"] == "2026-06-04"
+        assert outcome["status"] == "INSUFFICIENT_DATA"
+        assert outcome["evidence_level"] == "PROVISIONAL"
+        assert item["observed_through"] == "2026-06-04"
+        assert item["current_attainment_percent"] is None
+        assert item["max_attainment_percent"] is None
+        assert item["hit_date"] is None
+        assert item["hit_trading_days"] is None
+    assert pending["observation"]["observed_crossing_date"] is None
+    assert close_crossing["observation"]["observed_crossing_date"] == "2026-06-04"
+    assert close_crossing["observation"]["observed_crossing_trading_days"] == 1
+    assert high_crossing["observation"]["observed_crossing_date"] == "2026-06-02"
+    assert high_crossing["observation"]["observed_crossing_trading_days"] == 1
 
     missing_journey = beta_snapshot["target_journey"]
     assert missing_journey["available"] is True
@@ -6107,6 +6119,7 @@ def test_web_view_stock_detail_target_journey_tracks_report_target_events(tmp_pa
     assert missing_journey["items"][0]["hit_trading_days"] is None
     assert missing_journey["items"][0]["current_attainment_percent"] is None
     assert missing_journey["items"][0]["max_attainment_percent"] is None
+    assert missing_journey["items"][0]["observation"]["evidence_level"] == "UNKNOWN"
     _assert_public_safe_payload(alpha_snapshot)
     _assert_public_safe_payload(beta_snapshot)
 
@@ -6140,8 +6153,9 @@ def test_web_view_html_renders_target_journey_in_stock_detail_only() -> None:
 
     assert "data.target_journey" in stock_context_body
     assert "renderTargetJourney" in stock_context_body
-    assert "리포트 변화·도달 기록" in stock_context_body
-    assert "선택일 이후 저장 가격 이력 · 고가 우선/종가 보조" in stock_context_body
+    assert "리포트 변화·사후 가격 관측" in stock_context_body
+    assert "까지 저장 KRX" in stock_context_body
+    assert "observed_crossing_date" in stock_context_body
     assert "item.observed_through" in stock_context_body
     assert "목표가 Journey" not in stock_context_body
     assert "가격 검증 대기" in stock_context_body

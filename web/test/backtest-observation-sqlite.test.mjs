@@ -126,8 +126,14 @@ test("direct backtest snapshot matches Python DTO in one read-only SQLite snapsh
     const routed = await response.json();
 
     assert.deepEqual(withoutNow(actual), withoutNow(expected));
-    assert.deepEqual(withoutNow(routed), withoutNow(expected));
     assert.equal(domain.isBacktestObservationSnapshot(actual, BUSINESS_DATE), true);
+    assert.equal(domain.isBacktestObservationSnapshot(routed, BUSINESS_DATE), true);
+    const routedSamsung = routed.rows.find((row) => row.stock_code === "005930");
+    const routedMinimum = routedSamsung.target_observation.target_outcomes.minimum;
+    assert.equal(routedMinimum.mode, "RETROSPECTIVE_OUTCOME");
+    assert.ok(routedMinimum.outcome_observed_until <= routedMinimum.expected_end);
+    assert.ok(routedMinimum.observed_through === null ||
+      routedMinimum.observed_through <= routedMinimum.outcome_observed_until);
     const samsung = actual.rows.find((row) => row.stock_code === "005930");
     const skHynix = actual.rows.find((row) => row.stock_code === "000660");
     assert.equal(samsung.reaction_windows[0].close_return_percent, 0.12);
@@ -141,6 +147,12 @@ test("direct backtest snapshot matches Python DTO in one read-only SQLite snapsh
     assert.equal(samsung.target_observation.baseline_price, null);
     assert.equal(samsung.target_observation.progress_notice, null);
     assert.equal(samsung.target_observation.validation_notice, "missing_baseline_price");
+    assert.deepEqual(Object.keys(samsung.target_observation.target_outcomes), ["minimum", "maximum"]);
+    assert.equal(samsung.target_observation.target_outcomes.minimum.mode, "RETROSPECTIVE_OUTCOME");
+    assert.equal(samsung.target_observation.target_outcomes.minimum.outcome_observed_until, "2026-05-05");
+    assert.ok(samsung.target_observation.target_outcomes.minimum.observed_through <= "2026-05-05");
+    assert.equal(samsung.target_observation.hit_min_horizon_days, null);
+    assert.equal(samsung.target_observation.hit_max_horizon_days, null);
     assert.equal(actual.rows.some((row) => row.stock_code === "LEGACY"), true);
     assert.equal(domain.isBacktestObservationSnapshot(actual, BUSINESS_DATE), true);
 

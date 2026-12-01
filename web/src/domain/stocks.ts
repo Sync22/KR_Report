@@ -1,4 +1,5 @@
 import { isBusinessDate } from "./daily.ts";
+import { isTargetOutcome, type TargetObservationResult } from "./target-observation.ts";
 
 export type StockSearchItem = {
   stock_code: string;
@@ -67,6 +68,7 @@ type StockTargetJourneyItem = {
   current_attainment_percent: NullableNumber;
   max_attainment_percent: NullableNumber;
   observed_through: string | null;
+  observation?: TargetObservationResult;
 };
 
 type StockRelatedCategory = {
@@ -313,7 +315,8 @@ function isTargetJourneyItem(value: unknown): value is StockTargetJourneyItem {
     (value.hit_trading_days === null || (typeof value.hit_trading_days === "number" && Number.isInteger(value.hit_trading_days))) &&
     isNumberOrNull(value.current_attainment_percent) &&
     isNumberOrNull(value.max_attainment_percent) &&
-    isDateOrNull(value.observed_through)
+    isDateOrNull(value.observed_through) &&
+    (value.observation === undefined || isTargetOutcome(value.observation))
   );
 }
 

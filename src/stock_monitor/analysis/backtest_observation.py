@@ -1,8 +1,12 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
+from zoneinfo import ZoneInfo
 
+from stock_monitor.analysis.target_observation import evaluate_target_observation, target_window_end
+from stock_monitor.business_day import is_business_day
+from stock_monitor.config import DEFAULT_MARKET_HOLIDAYS, DEFAULT_MARKET_HOLIDAY_COVERAGE_YEARS
 from stock_monitor.db.repository import StockMonitorRepository
 from stock_monitor.models import (
     DailyStockSummary,
@@ -59,6 +63,7 @@ class TargetObservation:
     hit_max_horizon_days: int | None = None
     validation_notice: str | None = None
     unavailable_reason: str | None = None
+    target_outcomes: dict[str, dict[str, object] | None] | None = None
 
 
 @dataclass(frozen=True)
@@ -272,7 +277,9 @@ def build_backtest_observation_rows(
     business_date: date,
     mention_threshold: int = 2,
     horizons: tuple[int, ...] = (1, 5, 10, 20),
+    as_of_date: date | None = None,
 ) -> list[BacktestObservationRow]:
+    outcome_as_of = as_of_date or datetime.now(ZoneInfo("Asia/Seoul")).date()
     summaries = repository.list_daily_summaries_for_backtest_observation(
         business_date,
         min_mention_count=mention_threshold,
@@ -286,12 +293,32 @@ def build_backtest_observation_rows(
     rows: list[BacktestObservationRow] = []
     for summary in summaries:
         stock_code = summary.stock_code or ""
+        target_horizon = max(horizons, default=0)
         base_market = base_markets.get(stock_code)
         market_series = repository.list_stock_market_daily_for_code_on_or_after(
             business_date,
             stock_code,
             limit=(max(horizons) + 1 if horizons else 1),
         )
+        target_market_series = []
+        target_values = [value for value in (summary.target_price_min, summary.target_price_max) if value is not None]
+        if summary.stock_code and target_values:
+            target_window = target_window_end(business_date.isoformat(), target_horizon)
+            outcome_until = min(date.fromisoformat(target_window), outcome_as_of) if target_window else outcome_as_of
+            target_market_series = _list_target_market_series(
+                repository,
+                business_date,
+                outcome_until,
+                stock_code,
+            )
+            target_outcomes = _build_backtest_target_outcomes(
+                summary,
+                target_market_series,
+                outcome_until,
+                horizon_days=target_horizon,
+            )
+        else:
+            target_outcomes = None
         flow_rows = repository.list_stock_investor_flow_daily(business_date, stock_code)
         foreign_top = repository.find_investor_net_buy_top_for_stock(
             business_date,
@@ -310,12 +337,43 @@ def build_backtest_observation_rows(
                     )
                     for horizon in horizons
                 ),
-                target_observation=_build_target_observation(repository, summary, base_market, market_series),
+                target_observation=_build_target_observation(
+                    repository,
+                    summary,
+                    base_market,
+                    target_market_series,
+                    target_outcomes=target_outcomes,
+                ),
                 stock_flow_observation=_build_stock_flow_observation(flow_rows),
                 net_buy_top_observation=_build_net_buy_top_observation(foreign_top),
             )
         )
     return rows
+
+
+def _list_target_market_series(
+    repository: StockMonitorRepository,
+    start: date,
+    end: date,
+    stock_code: str,
+) -> list[StockMarketDailySnapshot]:
+    with repository.connect() as connection:
+        rows = connection.execute(
+            """
+            SELECT
+                business_date, stock_code, stock_name, market, section_name,
+                close_price, change_amount, change_percent, open_price, high_price,
+                low_price, volume, turnover, market_cap, listed_shares,
+                fetched_at, source
+            FROM stock_market_daily
+            WHERE business_date BETWEEN ? AND ?
+              AND stock_code = ?
+              AND source = 'krx'
+            ORDER BY business_date ASC
+            """,
+            (start.isoformat(), end.isoformat(), stock_code),
+        ).fetchall()
+    return [repository._row_to_stock_market_daily_snapshot(row) for row in rows]
 
 
 def build_feature_availability_audit(
@@ -1028,6 +1086,8 @@ def _build_target_observation(
     summary: DailyStockSummary,
     base_market: StockMarketDailySnapshot | None,
     market_series: list[StockMarketDailySnapshot],
+    *,
+    target_outcomes: dict[str, dict[str, object] | None] | None = None,
 ) -> TargetObservation:
     target_values = [value for value in (summary.target_price_min, summary.target_price_max) if value is not None]
     if not summary.stock_code or not target_values:
@@ -1036,6 +1096,7 @@ def _build_target_observation(
             gap_available=False,
             progress_available=False,
             unavailable_reason="missing_target_price",
+            target_outcomes=target_outcomes,
         )
     if base_market is None or base_market.close_price is None:
         return TargetObservation(
@@ -1043,6 +1104,7 @@ def _build_target_observation(
             gap_available=False,
             progress_available=False,
             unavailable_reason="missing_base_close_price",
+            target_outcomes=target_outcomes,
         )
 
     target_min = min(target_values)
@@ -1078,6 +1140,8 @@ def _build_target_observation(
         target_min=target_min,
         target_max=target_max,
         progress_notice=progress_notice,
+        business_date=summary.business_date,
+        target_outcomes=target_outcomes,
     )
     return TargetObservation(
         available=bool(valid_gaps or valid_progress),
@@ -1096,6 +1160,7 @@ def _build_target_observation(
         progress_to_max_percent=progress_to_max,
         progress_caution=progress_notice != "baseline_below_target_range",
         progress_notice=progress_notice,
+        target_outcomes=target_outcomes,
         validation_window_days=validation["validation_window_days"],
         max_progress_to_min_percent=validation["max_progress_to_min_percent"],
         max_progress_to_max_percent=validation["max_progress_to_max_percent"],
@@ -1137,6 +1202,8 @@ def _build_target_validation(
     target_min: int,
     target_max: int,
     progress_notice: str | None,
+    business_date: date,
+    target_outcomes: dict[str, dict[str, object] | None] | None,
 ) -> dict[str, object]:
     if baseline_price is None:
         return _empty_target_validation("missing_baseline_price")
@@ -1159,17 +1226,92 @@ def _build_target_validation(
     ]
     valid_min_progress = [value for value in progress_to_min if value is not None]
     valid_max_progress = [value for value in progress_to_max if value is not None]
-    hit_min = next((index for index, item in observed if item.close_price >= target_min), None)
-    hit_max = next((index for index, item in observed if item.close_price >= target_max), None)
+    minimum_outcome = (target_outcomes or {}).get("minimum")
+    maximum_outcome = (target_outcomes or {}).get("maximum")
     return {
-        "validation_available": bool(valid_min_progress or valid_max_progress or hit_min is not None or hit_max is not None),
-        "validation_window_days": max(index for index, _item in observed),
+        "validation_available": bool(valid_min_progress or valid_max_progress),
+        "validation_window_days": _target_trading_day_offset(
+            business_date,
+            max(item.business_date for _index, item in observed),
+        ),
         "max_progress_to_min_percent": max(valid_min_progress) if valid_min_progress else None,
         "max_progress_to_max_percent": max(valid_max_progress) if valid_max_progress else None,
-        "hit_min_horizon_days": hit_min,
-        "hit_max_horizon_days": hit_max,
+        "hit_min_horizon_days": _verified_target_hit_days(minimum_outcome),
+        "hit_max_horizon_days": _verified_target_hit_days(maximum_outcome),
         "validation_notice": "stored_window_only",
     }
+
+
+def _build_backtest_target_outcomes(
+    summary: DailyStockSummary,
+    market_series: list[StockMarketDailySnapshot],
+    outcome_until: date,
+    *,
+    horizon_days: int,
+) -> dict[str, dict[str, object] | None] | None:
+    target_values = [value for value in (summary.target_price_min, summary.target_price_max) if value is not None]
+    if not summary.stock_code or not target_values:
+        return None
+    target_min = min(target_values)
+    target_max = max(target_values)
+
+    prices = [
+        {
+            "price_business_date": market.business_date.isoformat(),
+            "price_fetched_at": market.fetched_at.isoformat(),
+            "high_price": market.high_price,
+            "close_price": market.close_price,
+        }
+        for market in market_series
+    ]
+    outcomes: dict[str, dict[str, object] | None] = {}
+    for key, target in (
+        ("minimum", target_min),
+        ("maximum", target_max),
+    ):
+        outcomes[key] = evaluate_target_observation(
+            {
+                "mode": "RETROSPECTIVE_OUTCOME",
+                "report_business_date": summary.business_date.isoformat(),
+                "report_published_at": None,
+                "report_collected_at": None,
+                "publication_time_verified": False,
+                "decision_as_of": None,
+                "outcome_observed_until": outcome_until.isoformat(),
+                "target_price": target,
+                "horizon_days": horizon_days,
+                "prices": prices,
+            }
+        )
+    return outcomes
+
+
+def _verified_target_hit_days(outcome: dict[str, object] | None) -> int | None:
+    if (
+        outcome is None
+        or outcome.get("status") != "HIT"
+        or outcome.get("evidence_level") != "VERIFIED"
+        or outcome.get("first_hit_date") is None
+    ):
+        return None
+    value = outcome.get("hit_trading_days")
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def _target_trading_day_offset(start: date, end: date) -> int | None:
+    if start.year not in DEFAULT_MARKET_HOLIDAY_COVERAGE_YEARS or end.year not in DEFAULT_MARKET_HOLIDAY_COVERAGE_YEARS:
+        return None
+    if end < start or not is_business_day(end, DEFAULT_MARKET_HOLIDAYS):
+        return None
+    current = start
+    offset = 0
+    while current < end:
+        current += timedelta(days=1)
+        if current.year not in DEFAULT_MARKET_HOLIDAY_COVERAGE_YEARS:
+            return None
+        if is_business_day(current, DEFAULT_MARKET_HOLIDAYS):
+            offset += 1
+    return offset
 
 
 def _empty_target_validation(reason: str) -> dict[str, object]:

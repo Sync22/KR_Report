@@ -506,6 +506,16 @@ Status: complete. This is a concise implementation record, not an active task li
 
 Status: the first stored target-gap/progress DTO path is implemented. Counts and coverage values below are dated backfill records; use current runbooks and live evidence for present coverage.
 
+### Phase 3A · Target outcome contract v1
+
+`AS_OF_DECISION` evaluates only reports and price rows with receipt timestamps at or before the supplied offset-aware decision time. The report and price business dates must also be on or before that KST date. Missing receipt evidence stays unavailable in this mode. This evaluator does not read news or investor flow, and it does not feed the Top2 selector.
+
+`RETROSPECTIVE_OUTCOME` evaluates a bounded historical KRX price window. Stock detail uses the selected date as its observation cutoff. Backtest uses the chosen research horizon and elapsed observation date for the daily-summary target range. The pilot D+20 is a research window. Stock detail keeps per-broker report targets; the daily aggregate and saved Toss gap remain reference values. Progress and hit aliases based on unverified KRX/Toss combinations are unavailable.
+
+Existing response shapes retain compatibility fields. New stock-detail items expose `observation` and backtest rows expose `target_observation.target_outcomes`. Each v1 outcome carries its calculation mode and cutoff, calendar dates, separate `status` and `evidence_level`, missing and suspended sessions, and reason codes. `first_hit_date` and `hit_trading_days` require a verified crossing and resolved earlier sessions. A provisional crossing stays in `observed_crossing_date` and `observed_crossing_trading_days` even when its first date cannot be confirmed. `ENDED_WITHOUT_HIT` requires a completed window and sufficient verified evidence. The historical storage schema does not certify session scope, price adjustment, corporate actions, or candle finality. Existing KRX rows therefore remain historical diagnostic evidence until those attributes are proven.
+
+The DESK replay matched the independent diagnostic results for 30/30 frozen reports and produced matching Python and Next results across both modes. On 24 sampled dates, all 43 stored Top2 selections matched the pre-change order. Two D+12 crossings remain provisional. Verified price eligibility is 0/30, so Phase 3 remains HOLD for confirmed product results.
+
 This document fixes the P1-prep boundary for target-price based observation.
 
 It can support observation-candidate recommendation, but it does not approve public numeric scoring, investment grades, buy/sell judgment, or automatic historical report backfill.

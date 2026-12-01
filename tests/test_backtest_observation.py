@@ -194,7 +194,12 @@ def test_backtest_observation_target_validation_tracks_max_progress_and_hit_days
     assert target.validation_window_days == 3
     assert target.max_progress_to_min_percent == 120.0
     assert target.max_progress_to_max_percent == 60.0
-    assert target.hit_min_horizon_days == 2
+    assert target.target_outcomes["minimum"]["status"] == "INSUFFICIENT_DATA"
+    assert target.target_outcomes["minimum"]["evidence_level"] == "PROVISIONAL"
+    assert target.target_outcomes["minimum"]["observed_crossing_date"] == "2026-05-12"
+    assert target.target_outcomes["minimum"]["observed_crossing_trading_days"] == 2
+    assert target.target_outcomes["minimum"]["first_hit_date"] is None
+    assert target.hit_min_horizon_days is None
     assert target.hit_max_horizon_days is None
     assert target.validation_notice == "stored_window_only"
 

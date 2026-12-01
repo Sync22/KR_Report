@@ -184,6 +184,7 @@ async function loadSelectedStockPanel() {
     .replace('import "server-only";', "")
     .replaceAll('from "@/domain/daily"', 'from "' + new URL("../src/domain/daily.ts", import.meta.url).href + '"')
     .replaceAll('from "@/domain/stocks"', 'from "' + new URL("../src/domain/stocks.ts", import.meta.url).href + '"')
+    .replaceAll('from "@/domain/target-observation"', 'from "' + new URL("../src/domain/target-observation.ts", import.meta.url).href + '"')
     .replace(
       'import { getStockDetailSnapshot } from "@/server/stock-detail";',
       'const getStockDetailSnapshot = () => { globalThis.__selectedStockDetailReads += 1; throw new Error("unexpected detail read"); };',
