@@ -99,6 +99,10 @@ test("one five-session observation survives reselection, Top2 removal, no-report
 
   const [observation] = buildCandidateObservationTimeline(points);
   assert.equal(observation.started_on, dates[0]);
+  assert.equal(observation.start_origin, "CAPTURED");
+  assert.equal(observation.latest_selected_on, dates[1]);
+  assert.equal(observation.last_evidence_date, dates[4]);
+  assert.equal(observation.selected_date_status, "TOP2_REMOVED");
   assert.equal(observation.lifecycle, "TRACKING");
   assert.equal(observation.checkpoints.length, 5);
   assert.ok(observation.checkpoints[0].receipt_times.every((item) => item.received_at !== `${dates[0]}T17:00:00+09:00`));
@@ -114,6 +118,24 @@ test("one five-session observation survives reselection, Top2 removal, no-report
   assert.ok(observation.baseline_comparison.evidence_changes.includes("TARGET_LOWERED"));
 });
 
+test("a complete no-row report capture does not advance stock-specific last evidence date", () => {
+  const dates = ["2026-11-23", "2026-11-24"];
+  const population = [row("000002", 1), row("000003", 2)];
+  const observation = buildCandidateObservationTimeline([
+    point(dates[0], ["000001", "000002"], stockRow(dates[0], 100), [row("000002", 2)]),
+    point(dates[1], ["000002", "000003"], null, population, {
+      initial: decision(dates[1], ["000002", "000003"], population, "INITIAL", {
+        capture_outcome: "COMPLETE",
+        data_completeness: { reports: "COMPLETE", news: "NOT_RECORDED", toss_price: "NOT_RECORDED", toss_flow: "NOT_RECORDED", close_snapshot: "NOT_RECORDED" },
+      }),
+    }),
+  ])[0];
+
+  assert.equal(observation.last_evidence_date, dates[0]);
+  assert.equal(observation.selected_date_status, "TOP2_REMOVED");
+  assert.match(observation.checkpoints[1].summary, /신규 리포트 없음/);
+});
+
 test("a session with no decision remains unknown across the August 17 market holiday", () => {
   const dates = ["2026-08-14", "2026-08-18", "2026-08-19"];
   const observation = buildCandidateObservationTimeline([
@@ -127,6 +149,8 @@ test("a session with no decision remains unknown across the August 17 market hol
   assert.equal(observation.checkpoints[1].selection_status, "TOP2_UNKNOWN");
   assert.ok(observation.checkpoints[1].data_gaps.includes("CURRENT_DECISION_UNAVAILABLE"));
   assert.equal(observation.lifecycle, "TRACKING");
+  assert.equal(observation.selected_date_status, "TOP2_RETAINED");
+  assert.equal(observation.last_evidence_date, dates[2]);
 });
 
 test("stored observation IDs are preserved and reconstructed IDs stay stable across replays", () => {
@@ -146,6 +170,7 @@ test("stored observation IDs are preserved and reconstructed IDs stay stable acr
   assert.equal(ephemeral.observation_id, "000001:2026-11-23");
   assert.equal(persisted.observation_id, stable.observation_id);
   assert.equal(ephemeral.baseline_comparison, null);
+  assert.equal(ephemeral.start_origin, "RECONSTRUCTED");
 });
 
 test("missing and failed collection stays uncertain, and closure starts a new episode on reselection", () => {
@@ -162,6 +187,7 @@ test("missing and failed collection stays uncertain, and closure starts a new ep
   assert.equal(observations.length, 2);
   assert.equal(observations[0].lifecycle, "EXPLICITLY_ENDED");
   assert.equal(observations[0].ended_on, dates[1]);
+  assert.equal(observations[0].selected_date_status, "TOP2_RETAINED");
   assert.ok(observations[0].checkpoints[1].data_gaps.includes("COLLECTION_FAILED"));
   assert.match(observations[0].closure_reason, /관찰 종료 확인/);
   assert.equal(observations[1].started_on, dates[2]);
@@ -179,7 +205,7 @@ test("closure before today's selection ends the old episode before creating the 
 
   assert.equal(observations.length, 2);
   assert.equal(observations[0].ended_on, dates[1]);
-  assert.equal(observations[0].selection_status, "TOP2_UNKNOWN");
+  assert.equal(observations[0].selected_date_status, "TOP2_RETAINED");
   assert.equal(observations[1].started_on, dates[1]);
-  assert.equal(observations[1].selection_status, "TOP2_RETAINED");
+  assert.equal(observations[1].selected_date_status, "TOP2_RETAINED");
 });

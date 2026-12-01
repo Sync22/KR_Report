@@ -188,6 +188,14 @@ export function captureTriggerReference(db, options, capturedAt) {
         instantMicros(pollEvent.event_time, "poll event") > instantMicros(trigger.event_time, "capture trigger")) {
       throw new Error("INITIAL readiness event does not reference a completed scheduled poll");
     }
+    if ((detail.api_response_unverified !== undefined && detail.api_response_unverified !== false) ||
+        /(?:^|;\s*)api_response_unverified=1(?=;|$)/.test(String(pollEvent.detail ?? ""))) {
+      throw new Error("INITIAL readiness event references an unverified report response");
+    }
+    if (detail.empty_population_confirmed === true &&
+        !/(?:^|;\s*)empty_population_confirmed=1(?=;|$)/.test(String(pollEvent.detail ?? ""))) {
+      throw new Error("An empty candidate population requires confirmation from the correlated Poll result");
+    }
     return { trigger: { ...trigger }, source: { ...trigger }, detail, pollEvent: { ...pollEvent } };
   }
   if (trigger.component !== "candidate-decision" || trigger.event_type !== "capture-ready") {
@@ -213,32 +221,69 @@ export function captureTriggerReference(db, options, capturedAt) {
   return { trigger: { ...trigger }, source: { ...source }, detail };
 }
 
-function assertSummariesPrecedeTrigger(db, date, trigger) {
-  if (!trigger) return;
+function assertSummariesMatchTrigger(db, date, { trigger, detail }) {
+  const cutoff = instantMicros(trigger.event_time, "capture trigger.event_time");
   const summaries = db.prepare(`
     SELECT generated_at FROM daily_stock_summaries WHERE business_date = ?
   `).all(date);
-  if (!summaries.length || summaries.some((row) => instantMicros(row.generated_at, "summary.generated_at") >
-    instantMicros(trigger.event_time, "capture trigger.event_time"))) {
+  if (summaries.length !== detail.summary_count ||
+      summaries.some((row) => instantMicros(row.generated_at, "summary.generated_at") > cutoff) ||
+      (summaries.length === 0 && db.prepare("SELECT collected_at FROM reports WHERE business_date = ?").all(date)
+        .some((row) => instantMicros(row.collected_at, "report.collected_at") <= cutoff))) {
     throw new Error("Capture readiness event no longer matches the saved candidate summaries");
   }
 }
 
-function dataCompleteness(source, phase, sourceEvent, triggerDetail) {
+export function validateCapturedCandidateSource(source, phase, { detail, source: sourceEvent }, initial = null) {
+  const { summary_count: summaryCount } = detail;
+  const codedCount = source.population.length;
+  if (codedCount + source.excluded_missing_code_count !== summaryCount) {
+    throw new Error("Candidate population at the cutoff does not match the committed summaries");
+  }
+  if (phase === "INITIAL") {
+    if (summaryCount === 0 && detail.empty_population_confirmed !== true) {
+      throw new Error("An empty candidate population requires confirmed source coverage");
+    }
+    if (source.top2.length === 0 && (detail.api_item_parse_errors !== 0 || detail.api_response_unverified !== false)) {
+      throw new Error("An empty INITIAL result cannot be confirmed with incomplete report collection");
+    }
+    return source;
+  }
+  if (source.close_top2?.length) return source;
+  if (summaryCount === 0 && !(initial?.origin === "CAPTURED" &&
+      initial.data_completeness?.reports === "COMPLETE" &&
+      initial.population.length === 0 && initial.excluded_missing_code_count === 0)) {
+    throw new Error("An empty CLOSE population requires a verified same-day INITIAL record");
+  }
+  const coverage = String(sourceEvent.detail ?? "");
+  const targets = coverage.match(/(?:^|;\s*)candidate_targets=(\d+)(?=;|$)/);
+  const missing = coverage.match(/(?:^|;\s*)candidate_missing=(\d+)(?=;|$)/);
+  const closeEvidenceMissing = source.population.some(({ receipts }) =>
+    !receipts.some(({ reference }) => reference.startsWith("toss-baseline:")) ||
+    !["외국인", "기관"].every((group) => receipts.some(({ reference }) =>
+      reference.startsWith("toss-flow:") && reference.endsWith(":" + group))));
+  if (!targets || Number(targets[1]) !== codedCount || !missing || Number(missing[1]) !== 0 ||
+      (codedCount > 0 && source.close_top2 === null) || closeEvidenceMissing) {
+    throw new Error("CLOSE reassessment evidence is missing for an empty result");
+  }
+  return { ...source, close_top2: [] };
+}
+
+function dataCompleteness(source, phase, sourceEvent, triggerDetail, emptyInitial) {
   const population = source.population;
   const parseErrors = triggerDetail?.api_item_parse_errors;
   const reports = Number.isInteger(parseErrors) && parseErrors > 0 ? "PARTIAL"
     : Number.isInteger(parseErrors) ? population.every((row) => row.receipts.some((receipt) => receipt.kind === "REPORT")) ? "COMPLETE" : "PARTIAL"
-      : "PARTIAL";
+      : emptyInitial?.data_completeness?.reports ?? "PARTIAL";
   const newsStatuses = population.map((row) => row.news_collection_status ?? (row.news_complete ? "COMPLETE" : "NOT_RECORDED"));
-  let news = newsStatuses.every((status) => status === "COMPLETE") ? "COMPLETE"
-    : newsStatuses.every((status) => status === "NOT_RECORDED") ? "NOT_RECORDED" : "PARTIAL";
+  let news = newsStatuses.every((status) => status === "NOT_RECORDED") ? "NOT_RECORDED"
+    : newsStatuses.every((status) => status === "COMPLETE") ? "COMPLETE" : "PARTIAL";
   if (triggerDetail && ["partial", "failed"].includes(triggerDetail.after_close_news_status)) news = "PARTIAL";
   const priceRows = population.map((row) => row.receipts.some((receipt) =>
     receipt.kind === "PRICE" && /^(?:toss-price|toss-baseline):/.test(receipt.reference)));
   const flowRows = population.map((row) => row.receipts.some((receipt) =>
     receipt.kind === "FLOW" && receipt.reference.startsWith("toss-flow:")));
-  const coverage = (values) => values.every(Boolean) ? "COMPLETE" : values.some(Boolean) ? "PARTIAL" : "NOT_RECORDED";
+  const coverage = (values) => values.some(Boolean) ? values.every(Boolean) ? "COMPLETE" : "PARTIAL" : "NOT_RECORDED";
   return {
     reports,
     news,
@@ -248,9 +293,8 @@ function dataCompleteness(source, phase, sourceEvent, triggerDetail) {
   };
 }
 
-function initialComparison(ledgerPath, date, closeTop2) {
-  const initial = readCandidateDecision(ledgerPath, date, "INITIAL");
-  if (!initial || initial.origin !== "CAPTURED") {
+function initialComparison(initial, closeTop2) {
+  if (!initial) {
     return {
       initial_decision_id: null,
       status: "INITIAL_MISSING",
@@ -391,13 +435,14 @@ export async function captureCandidateDecision(argv) {
       let decisionAsOf = null;
       let sourceEvent = null;
       let triggerDetail = null;
+      let initial = null;
       let skippedDecision = null;
       let skipStatus = "";
       try {
         if (options.record && kstDate(capturedAt) !== options.date) {
           throw new Error("A CAPTURED decision must use today's KST business date");
         }
-        if (!db.prepare("SELECT 1 AS present FROM daily_stock_summaries WHERE business_date = ? LIMIT 1").get(options.date)) {
+        if (!options.record && !db.prepare("SELECT 1 AS present FROM daily_stock_summaries WHERE business_date = ? LIMIT 1").get(options.date)) {
           throw new Error(`No stored candidate evidence exists for ${options.date}`);
         } else {
           const events = captureTriggerReference(db, options, capturedAt);
@@ -408,7 +453,6 @@ export async function captureCandidateDecision(argv) {
             triggerDetail = events.detail ?? null;
             decisionAsOf = events.trigger.event_time;
             eventReference = events.source;
-            assertSummariesPrecedeTrigger(db, options.date, events.trigger);
             const sameTrigger = readCandidateDecisionForTrigger(ledgerPath, options.date, options.phase, options.eventId);
             if (sameTrigger) {
               skippedDecision = sameTrigger;
@@ -422,10 +466,19 @@ export async function captureCandidateDecision(argv) {
             }
           }
           if (!skippedDecision) {
+            if (events) assertSummariesMatchTrigger(db, options.date, events);
             const sourceNow = decisionAsOf ? new Date(decisionAsOf) : new Date(capturedAt);
             source = decisionAsOf
               ? buildCandidateDecisionSourceFromDatabase(db, options.date, sourceNow, decisionAsOf)
               : buildCandidateDecisionSourceFromDatabase(db, options.date, sourceNow);
+            if (events) {
+              if (options.phase === "CLOSE") {
+                const prior = readCandidateDecision(ledgerPath, options.date, "INITIAL");
+                if (prior?.origin === "CAPTURED" && instantMicros(prior.decision_as_of, "INITIAL decision_as_of") <=
+                    instantMicros(decisionAsOf, "CLOSE decision_as_of")) initial = prior;
+              }
+              source = validateCapturedCandidateSource(source, options.phase, events, initial);
+            }
           }
         }
       } finally {
@@ -451,19 +504,16 @@ export async function captureCandidateDecision(argv) {
           capture_outcome: skippedDecision.capture_outcome ?? null,
         };
       }
-      if (options.record && (!source?.population.length || !source.top2.length ||
-          (options.phase === "CLOSE" && !source.close_top2?.length))) {
-        throw new Error("Stored evidence does not contain a valid selected candidate population");
-      }
       const head = execFileSync("git", ["rev-parse", "HEAD"], { cwd: projectRoot, encoding: "utf8" }).trim();
       const selectorPath = resolve(projectRoot, "web/src/server/candidate-evidence.ts");
       const selectorSourceHash = await fileHash(selectorPath);
       const selectorRevision = `git:${head}:candidate-evidence:${selectorSourceHash}`;
-      const completeness = options.record ? dataCompleteness(source, options.phase, sourceEvent, triggerDetail) : null;
+      const emptyInitial = triggerDetail?.summary_count === 0 ? initial : null;
+      const completeness = options.record ? dataCompleteness(source, options.phase, sourceEvent, triggerDetail, emptyInitial) : null;
       const captureOutcome = options.record && (sourceEvent?.status === "partial" ||
         Object.values(completeness).some((status) => status === "PARTIAL")) ? "PARTIAL" : "COMPLETE";
       const comparison = options.record && options.phase === "CLOSE"
-        ? { initial_comparison: initialComparison(ledgerPath, options.date, source.close_top2) }
+        ? { initial_comparison: initialComparison(initial, source.close_top2) }
         : {};
       const sealed = sealCandidateDecision({
         ...source,

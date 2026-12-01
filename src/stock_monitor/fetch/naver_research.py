@@ -31,6 +31,8 @@ class PageInspection:
     api_items: tuple[dict[str, Any], ...]
     candidate_rows: tuple[CandidateRow, ...]
     api_item_parse_error_count: int = 0
+    api_empty_response_confirmed: bool = False
+    api_response_unverified: bool = False
 
 
 def inspect_company_page(
@@ -107,6 +109,8 @@ def inspection_to_fixture_payload(
         "tab_clicked": inspection.tab_clicked,
         "network_urls": list(inspection.network_urls),
         "api_pages_fetched": inspection.api_pages_fetched,
+        "api_empty_response_confirmed": bool(getattr(inspection, "api_empty_response_confirmed", False)),
+        "api_response_unverified": bool(getattr(inspection, "api_response_unverified", False)),
         "api_items": list(inspection.api_items),
         "candidate_rows": [
             {
@@ -203,6 +207,8 @@ async def _inspect_company_page_async(
                 async ({ pageSize, maxPages, desiredItems, pageDelayMs }) => {
                   const items = [];
                   let pagesFetched = 0;
+                  let apiEmptyResponseConfirmed = false;
+                  let apiResponseUnverified = false;
                   const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
                   for (let index = 0; index < maxPages; index += 1) {
@@ -210,14 +216,22 @@ async def _inspect_company_page_async(
                       `/api/stockSecurity/researches/v2/company?index=${index}&size=${pageSize}`
                     );
                     const payload = await response.json();
+                    if (!response.ok || !Array.isArray(payload?.items) || typeof payload?.hasNext !== "boolean") {
+                      apiResponseUnverified = true;
+                    }
                     const pageItems = Array.isArray(payload?.items) ? payload.items : [];
                     pagesFetched += 1;
                     if (!pageItems.length) {
+                      apiEmptyResponseConfirmed = index === 0 && response.ok &&
+                        Array.isArray(payload?.items) && payload?.hasNext === false;
                       break;
                     }
                     items.push(...pageItems);
                     if (desiredItems && items.length >= desiredItems) {
-                      return { items: items.slice(0, desiredItems), pagesFetched };
+                      return {
+                        items: items.slice(0, desiredItems), pagesFetched,
+                        apiEmptyResponseConfirmed: false, apiResponseUnverified,
+                      };
                     }
                     if (!payload?.hasNext || pageItems.length < pageSize) {
                       break;
@@ -227,7 +241,7 @@ async def _inspect_company_page_async(
                     }
                   }
 
-                  return { items, pagesFetched };
+                  return { items, pagesFetched, apiEmptyResponseConfirmed, apiResponseUnverified };
                 }
                 """,
                 {
@@ -305,6 +319,8 @@ async def _inspect_company_page_async(
         api_pages_fetched=int(api_result.get("pagesFetched", 0)),
         api_items=tuple(_extract_api_items(api_result.get("items", []))),
         candidate_rows=candidate_rows,
+        api_empty_response_confirmed=bool(api_result.get("apiEmptyResponseConfirmed")),
+        api_response_unverified=bool(api_result.get("apiResponseUnverified")),
     )
 
 

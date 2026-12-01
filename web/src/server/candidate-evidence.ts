@@ -1440,7 +1440,8 @@ function buildCandidateEvidenceSnapshot(
       selection_basis: selectionBasis,
       selection_event_at: regularRows.length ? regularDecision?.event_time ?? null : null,
       top2: selectedRows.map((row) => String(row.stock_code ?? "").trim()).filter(Boolean),
-      close_top2: closeReassessment.available ? closeRanked.map((row) => String(row.stock_code ?? "").trim()).filter(Boolean) : null,
+      close_top2: closeReassessment.available || (receiptCutoff && hasCloseSnapshot)
+        ? closeCodes.map((code) => code.trim()).filter(Boolean) : null,
       population,
       excluded_missing_code_count: missingCodeCount,
     });

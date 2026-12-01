@@ -27,6 +27,8 @@ The ledger is a directory of content-addressed JSON records separate from SQLite
 
 The clock defines a collection window. The capture uses committed receipts and a SQLite read transaction that includes the WAL. Receipts after the decision cutoff are outside its inputs. A failed or blocked attempt stays an outcome without a decision. Automatic capture only accepts dates in the verified trading calendar through 2026. A 2027 event records a blocked outcome until that calendar is approved.
 
+A verified selection can contain zero, one, or two stocks. An empty set of saved summaries requires positive confirmation from the report source. CLOSE requires committed candidate coverage to record an empty reassessment. If there are no summaries, it also needs an earlier verified INITIAL for the same session. If a candidate decision cannot be calculated, the attempt records a failure and leaves the phase without a decision.
+
 For the DESK collector, opt in with `STOCK_MONITOR_CANDIDATE_LIFECYCLE_CAPTURE=1` and set `STOCK_MONITOR_CANDIDATE_TRACKING_LEDGER` to its private ledger root. The scheduled entry points launch the Node runner without waiting for its decision. Read the attempt outcome at `.attempts/<date>/<phase>/<event-id>.json` and the worker log beside it. An interrupted worker releases its phase lock and its retry identifies the unfinished attempt. The reader uses the validated decision record for captured facts.
 
 ### Read-only replay

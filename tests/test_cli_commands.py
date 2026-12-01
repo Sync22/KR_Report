@@ -1151,6 +1151,7 @@ def test_scheduled_poll_records_capture_receipt_after_summaries_and_isolates_cap
             component="poll",
             event_type="manual-poll",
             status="success",
+            business_date=fixed_now.date(),
             detail=f"api_item_parse_errors=0; candidate_capture_token={kwargs['candidate_capture_token']}",
         ))
         repository.insert_reports(
@@ -1180,11 +1181,27 @@ def test_scheduled_poll_records_capture_receipt_after_summaries_and_isolates_cap
     events = repository.list_operation_events(
         component="poll", event_type="candidate-decision-ready", business_date=fixed_now.date(),
     )
+    poll_events = repository.list_operation_events(
+        component="poll", event_type="manual-poll", business_date=fixed_now.date(),
+    )
     assert result == 0
     assert len(events) == 1
     assert events[0].status == "success"
     assert events[0].business_date == fixed_now.date()
     assert events[0].event_time >= fixed_now
+    assert len(poll_events) == 1
+    ready_detail = json.loads(events[0].detail)
+    assert ready_detail["source_capture_token"]
+    with repository.connect() as connection:
+        source_event_id = connection.execute(
+            "SELECT id FROM operation_events WHERE component = 'poll' AND event_type = 'manual-poll' AND detail LIKE ?",
+            (f"%{ready_detail['source_capture_token']}%",),
+        ).fetchone()["id"]
+    assert ready_detail["source_event_id"] == source_event_id
+    assert ready_detail["api_item_parse_errors"] == 0
+    assert ready_detail["summary_count"] == 1
+    assert ready_detail["coded_summary_count"] == 1
+    assert ready_detail["empty_population_confirmed"] is False
     assert len(capture_calls) == 1
     assert "--phase" in capture_calls[0]
     assert "INITIAL" in capture_calls[0]
@@ -1262,6 +1279,7 @@ def test_scheduled_poll_does_not_capture_stale_same_day_summaries(tmp_path, monk
             component="poll",
             event_type="manual-poll",
             status="success",
+            business_date=fixed_now.date(),
             detail=f"api_item_parse_errors=0; candidate_capture_token={kwargs['candidate_capture_token']}",
         ))
         return 0
@@ -1309,7 +1327,8 @@ def test_close_candidate_capture_receipt_binds_the_current_toss_attempt(tmp_path
     ))
     repository.record_operation_event(OperationEvent(
         event_time=start + timedelta(seconds=1), component="toss-market-context", event_type="capture",
-        status="partial", business_date=business_date, detail=f"candidate_capture_token={token}; missing_domains=top20",
+        status="partial", business_date=business_date,
+        detail=f"candidate_capture_token={token}; candidate_targets=1; candidate_missing=1; missing_domains=top20",
     ))
     repository.record_operation_event(OperationEvent(
         event_time=start + timedelta(seconds=2), component="toss-market-context", event_type="capture",
@@ -1333,9 +1352,283 @@ def test_close_candidate_capture_receipt_binds_the_current_toss_attempt(tmp_path
     assert detail["source_event_id"] == int(expected["id"])
     assert detail["source_event_time"] == (start + timedelta(seconds=1)).isoformat()
     assert detail["source_status"] == "partial"
+    assert detail["candidate_targets"] == 1
+    assert detail["candidate_missing"] == 1
+    assert detail["empty_candidate_targets_confirmed"] is False
     assert detail["after_close_news_status"] == "failed"
     assert detail["summary_count"] == 1
     assert detail["capture_token"]
+
+
+def test_manual_poll_records_only_a_valid_empty_api_page_as_an_empty_source_receipt(tmp_path, monkeypatch) -> None:
+    business_date = date(2026, 12, 2)
+    scheduled_at = datetime(2026, 12, 2, 8, 30, tzinfo=ZoneInfo("Asia/Seoul"))
+    config = RuntimeConfig.from_env(root_dir=tmp_path)
+    repository = StockMonitorRepository(config.db_path, timezone=config.timezone)
+    repository.initialize()
+    inspection = SimpleNamespace(
+        api_pages_fetched=1,
+        api_items=(),
+        candidate_rows=(),
+        api_item_parse_error_count=0,
+        api_empty_response_confirmed=True,
+    )
+    monkeypatch.setattr(cli_module, "fetch_reports", lambda *_args, **_kwargs: ([], inspection))
+
+    exit_code = cli_module._run_manual_poll(
+        config,
+        repository,
+        limit=50,
+        dry_run=False,
+        inspect_only=False,
+        headless=True,
+        send_intraday_alert=False,
+        scheduled_run_at=scheduled_at,
+        candidate_capture_token="a" * 32,
+    )
+
+    event = repository.list_operation_events(
+        component="poll", event_type="manual-poll", business_date=business_date, status="success", limit=1,
+    )[0]
+    assert exit_code == 0
+    assert repository.list_reports_for_business_date(business_date) == []
+    assert repository.list_daily_summaries(business_date) == []
+    assert "api_empty_response_confirmed=1" in event.detail
+    assert "empty_population_confirmed=1" in event.detail
+    assert "api_raw_item_count=0" in event.detail
+
+
+def test_initial_ready_preserves_empty_source_proof_and_rejects_older_only_data(tmp_path, monkeypatch) -> None:
+    business_date = date(2026, 12, 2)
+    started_at = datetime(2026, 12, 2, 8, 30, tzinfo=ZoneInfo("Asia/Seoul"))
+    token = "b" * 32
+    monkeypatch.setenv("STOCK_MONITOR_CANDIDATE_LIFECYCLE_CAPTURE", "1")
+    config = RuntimeConfig.from_env(root_dir=tmp_path)
+    repository = StockMonitorRepository(config.db_path, timezone=config.timezone)
+    repository.initialize()
+    repository.record_operation_event(OperationEvent(
+        event_time=started_at + timedelta(seconds=1),
+        component="poll",
+        event_type="manual-poll",
+        status="success",
+        business_date=business_date,
+        detail=(
+            f"candidate_capture_token={token}; api_item_parse_errors=0; api_raw_item_count=0; "
+            "api_empty_response_confirmed=1; empty_population_confirmed=1; candidate_rows_count=0"
+        ),
+    ))
+
+    ready = cli_module._record_candidate_decision_ready(
+        config, repository, business_date=business_date, phase="INITIAL", not_before=started_at,
+        source_event_token=token,
+    )
+
+    assert ready is not None
+    detail = json.loads(ready["detail"])
+    assert detail["source_event_id"]
+    assert detail["api_empty_response_confirmed"] is True
+    assert detail["empty_population_confirmed"] is True
+    assert detail["api_raw_item_count"] == 0
+    assert detail["summary_count"] == 0
+
+    older_only_token = "c" * 32
+    repository.record_operation_event(OperationEvent(
+        event_time=started_at + timedelta(seconds=2),
+        component="poll",
+        event_type="manual-poll",
+        status="success",
+        business_date=business_date,
+        detail=(
+            f"candidate_capture_token={older_only_token}; api_item_parse_errors=0; api_raw_item_count=1; "
+            "api_empty_response_confirmed=0; empty_population_confirmed=0; candidate_rows_count=0"
+        ),
+    ))
+    assert cli_module._record_candidate_decision_ready(
+        config, repository, business_date=business_date, phase="INITIAL", not_before=started_at,
+        source_event_token=older_only_token,
+    ) is None
+
+
+def test_manual_poll_accepts_empty_source_only_with_opt_in_valid_empty_attestation(tmp_path, monkeypatch) -> None:
+    business_date = date(2026, 12, 2)
+    scheduled_at = datetime(2026, 12, 2, 8, 30, tzinfo=ZoneInfo("Asia/Seoul"))
+    config = RuntimeConfig.from_env(root_dir=tmp_path)
+    repository = StockMonitorRepository(config.db_path, timezone=config.timezone)
+    repository.initialize()
+    inspection = SimpleNamespace(
+        api_pages_fetched=1,
+        api_items=(),
+        candidate_rows=(),
+        api_item_parse_error_count=0,
+        api_empty_response_confirmed=True,
+        api_response_unverified=False,
+    )
+    monkeypatch.setattr(cli_module, "fetch_reports", lambda *_args, **_kwargs: ([], inspection))
+
+    exit_code = cli_module._run_manual_poll(
+        config, repository, limit=50, dry_run=False, inspect_only=False, headless=True,
+        send_intraday_alert=False, scheduled_run_at=scheduled_at, candidate_capture_token="h" * 32,
+    )
+
+    events = repository.list_operation_events(
+        component="poll", event_type="manual-poll", business_date=business_date, status="success", limit=1,
+    )
+    assert exit_code == 0
+    assert len(events) == 1
+    assert "api_empty_response_confirmed=1" in events[0].detail
+    assert "api_response_unverified=0" in events[0].detail
+    assert "empty_population_confirmed=1" in events[0].detail
+
+    inspection.api_response_unverified = True
+    with pytest.raises(RuntimeError, match="No reports were parsed"):
+        cli_module._run_manual_poll(
+            config, repository, limit=50, dry_run=False, inspect_only=False, headless=True,
+            send_intraday_alert=False, scheduled_run_at=scheduled_at, candidate_capture_token="i" * 32,
+        )
+
+
+def test_initial_ready_confirms_uncoded_raw_summaries_without_claiming_empty_source(tmp_path, monkeypatch) -> None:
+    business_date = date(2026, 12, 2)
+    started_at = datetime.now(ZoneInfo("Asia/Seoul")) - timedelta(seconds=5)
+    token = "d" * 32
+    monkeypatch.setenv("STOCK_MONITOR_CANDIDATE_LIFECYCLE_CAPTURE", "1")
+    config = RuntimeConfig.from_env(root_dir=tmp_path)
+    repository = StockMonitorRepository(config.db_path, timezone=config.timezone)
+    repository.initialize()
+    repository.insert_reports(
+        [
+            Report(
+                business_date=business_date,
+                stock_name="종목코드 미확인",
+                stock_code=None,
+                title="발행된 리포트",
+                broker_name="테스트증권",
+                published_at=started_at,
+                collected_at=started_at,
+                source_id="uncoded-current-report",
+                identity_key="uncoded-current-report",
+            )
+        ]
+    )
+    repository.rebuild_daily_summaries(business_date)
+    repository.record_operation_event(OperationEvent(
+        event_time=datetime.now(ZoneInfo("Asia/Seoul")),
+        component="poll",
+        event_type="manual-poll",
+        status="success",
+        business_date=business_date,
+        detail=(
+            f"candidate_capture_token={token}; api_item_parse_errors=0; api_raw_item_count=1; "
+            "api_empty_response_confirmed=0; empty_population_confirmed=0; candidate_rows_count=0"
+        ),
+    ))
+
+    ready = cli_module._record_candidate_decision_ready(
+        config, repository, business_date=business_date, phase="INITIAL", not_before=started_at,
+        source_event_token=token,
+    )
+
+    assert ready is not None
+    detail = json.loads(ready["detail"])
+    assert detail["same_day_report_count"] == 1
+    assert detail["summary_count"] == 1
+    assert detail["coded_summary_count"] == 0
+    assert detail["empty_population_confirmed"] is False
+
+
+def test_initial_ready_rejects_an_unverified_api_envelope_even_with_saved_candidates(tmp_path, monkeypatch) -> None:
+    business_date = date(2026, 12, 2)
+    now = datetime.now(ZoneInfo("Asia/Seoul"))
+    started_at = now - timedelta(seconds=3)
+    token = "g" * 32
+    monkeypatch.setenv("STOCK_MONITOR_CANDIDATE_LIFECYCLE_CAPTURE", "1")
+    config = RuntimeConfig.from_env(root_dir=tmp_path)
+    repository = StockMonitorRepository(config.db_path, timezone=config.timezone)
+    repository.initialize()
+    repository.insert_reports(
+        [
+            Report(
+                business_date=business_date,
+                stock_name="삼성전자",
+                stock_code="005930",
+                title="API 상태 미확인 리포트",
+                broker_name="테스트증권",
+                published_at=started_at,
+                collected_at=started_at,
+                source_id="unverified-api-report",
+                identity_key="unverified-api-report",
+            )
+        ]
+    )
+    repository.rebuild_daily_summaries(business_date)
+    repository.record_operation_event(OperationEvent(
+        event_time=now,
+        component="poll",
+        event_type="manual-poll",
+        status="success",
+        business_date=business_date,
+        detail=(
+            f"candidate_capture_token={token}; api_item_parse_errors=0; api_raw_item_count=1; "
+            "api_empty_response_confirmed=0; api_response_unverified=1; empty_population_confirmed=0; "
+            "candidate_rows_count=0"
+        ),
+    ))
+
+    assert cli_module._record_candidate_decision_ready(
+        config, repository, business_date=business_date, phase="INITIAL", not_before=started_at,
+        source_event_token=token,
+    ) is None
+
+
+def test_close_empty_candidate_readiness_requires_raw_capture_counts(tmp_path, monkeypatch) -> None:
+    business_date = date(2026, 12, 2)
+    started_at = datetime(2026, 12, 2, 20, 4, tzinfo=ZoneInfo("Asia/Seoul"))
+    token = "e" * 32
+    monkeypatch.setenv("STOCK_MONITOR_CANDIDATE_LIFECYCLE_CAPTURE", "1")
+    config = RuntimeConfig.from_env(root_dir=tmp_path)
+    repository = StockMonitorRepository(config.db_path, timezone=config.timezone)
+    repository.initialize()
+    repository.record_operation_event(OperationEvent(
+        event_time=started_at + timedelta(seconds=1),
+        component="toss-market-context",
+        event_type="capture",
+        status="partial",
+        business_date=business_date,
+        detail=f"candidate_capture_token={token}; candidate_targets=0; candidate_missing=0; missing_domains=top20",
+    ))
+    repository.record_operation_event(OperationEvent(
+        event_time=started_at + timedelta(seconds=2),
+        component="after-close-news",
+        event_type="collect",
+        status="skipped",
+        business_date=business_date,
+        detail="no candidates",
+    ))
+
+    ready = cli_module._record_candidate_decision_ready(
+        config, repository, business_date=business_date, phase="CLOSE", not_before=started_at,
+        source_event_token=token,
+    )
+
+    assert ready is not None
+    detail = json.loads(ready["detail"])
+    assert detail["candidate_targets"] == 0
+    assert detail["candidate_missing"] == 0
+    assert detail["empty_candidate_targets_confirmed"] is True
+    assert detail["summary_count"] == 0
+
+    repository.record_operation_event(OperationEvent(
+        event_time=started_at + timedelta(seconds=3),
+        component="toss-market-context",
+        event_type="capture",
+        status="empty",
+        business_date=business_date,
+        detail=f"candidate_capture_token={'f' * 32}; candidate_targets=0; candidate_missing=0",
+    ))
+    assert cli_module._record_candidate_decision_ready(
+        config, repository, business_date=business_date, phase="CLOSE", not_before=started_at,
+        source_event_token="f" * 32,
+    ) is None
 
 
 def test_decision_journal_dry_run_recent_business_days_wraps_read_only_runs(tmp_path, monkeypatch, capsys) -> None:

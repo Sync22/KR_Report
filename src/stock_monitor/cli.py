@@ -10897,6 +10897,8 @@ def _run_manual_poll(
     candidate_capture_token: str | None = None,
 ) -> int:
     reports, inspection = fetch_reports(config, limit=limit, headless=headless)
+    api_empty_response_confirmed = bool(getattr(inspection, "api_empty_response_confirmed", False))
+    api_response_unverified = bool(getattr(inspection, "api_response_unverified", False))
     print(f"API pages fetched: {inspection.api_pages_fetched}")
     print(f"API items discovered: {len(inspection.api_items)}")
     print(f"Fetched candidate rows: {len(inspection.candidate_rows)}")
@@ -10904,6 +10906,34 @@ def _run_manual_poll(
     if inspect_only:
         for row in inspection.candidate_rows[: min(10, len(inspection.candidate_rows))]:
             print(json.dumps({"selector": row.selector, "text": row.text}, ensure_ascii=False))
+        return 0
+
+    if not reports and candidate_capture_token and scheduled_run_at is not None and not dry_run and (
+        api_empty_response_confirmed
+        and not api_response_unverified
+        and not inspection.api_items
+        and not inspection.candidate_rows
+        and inspection.api_item_parse_error_count == 0
+    ):
+        business_date = scheduled_run_at.date()
+        existing_reports = repository.list_reports_for_business_date(business_date)
+        existing_summaries = repository.list_daily_summaries(business_date)
+        empty_population_confirmed = not existing_reports and not existing_summaries
+        repository.record_operation_event(_operation_event(
+            config,
+            component="poll",
+            event_type="manual-poll",
+            status="success",
+            business_date=business_date,
+            detail=(
+                "attempted=0; inserted=0; api_item_parse_errors=0; intraday_batches=0; "
+                f"scheduled_run_at={scheduled_run_at.isoformat()}; candidate_capture_token={candidate_capture_token}; "
+                "api_raw_item_count=0; api_empty_response_confirmed=1; api_response_unverified=0; candidate_rows_count=0; "
+                f"empty_population_confirmed={int(empty_population_confirmed)}; "
+                f"same_day_report_count={len(existing_reports)}; same_day_summary_count={len(existing_summaries)}"
+            ),
+        ))
+        print("Complete empty Naver research response; no reports found.")
         return 0
 
     if not reports:
@@ -10922,12 +10952,18 @@ def _run_manual_poll(
         return 0
 
     insert_result = repository.insert_reports(reports, queue_intraday_alerts=send_intraday_alert)
+    current_day_reports = [
+        report for report in reports
+        if scheduled_run_at is not None and report.business_date == scheduled_run_at.date()
+    ]
+    current_day_coded_reports = sum(1 for report in current_day_reports if re.fullmatch(r"\d{6}", report.stock_code or ""))
     repository.record_operation_event(
         _operation_event(
             config,
             component="poll",
             event_type="manual-poll",
             status="success",
+            business_date=scheduled_run_at.date() if candidate_capture_token and scheduled_run_at else None,
             detail=(
                 f"attempted={insert_result.attempted}; inserted={insert_result.inserted}; "
                 f"api_item_parse_errors={inspection.api_item_parse_error_count}; "
@@ -10938,6 +10974,17 @@ def _run_manual_poll(
                     else ""
                 )
                 + (f"; candidate_capture_token={candidate_capture_token}" if candidate_capture_token else "")
+                + (
+                    f"; api_raw_item_count={len(inspection.api_items)}"
+                    f"; api_empty_response_confirmed={int(api_empty_response_confirmed)}"
+                    f"; api_response_unverified={int(api_response_unverified)}"
+                    f"; candidate_rows_count={len(inspection.candidate_rows)}"
+                    f"; same_day_report_count={len(current_day_reports)}"
+                    f"; same_day_coded_report_count={current_day_coded_reports}"
+                    f"; same_day_uncoded_report_count={len(current_day_reports) - current_day_coded_reports}"
+                    if candidate_capture_token
+                    else ""
+                )
             ),
         )
     )
@@ -18487,12 +18534,9 @@ def _record_candidate_decision_ready(
     if os.getenv("STOCK_MONITOR_CANDIDATE_LIFECYCLE_CAPTURE") != "1":
         return None
     summaries = repository.list_daily_summaries(business_date)
-    if not summaries:
-        return None
+    coded_summary_count = sum(1 for row in summaries if re.fullmatch(r"\d{6}", str(row.stock_code or "")))
     if phase == "INITIAL":
-        if not not_before or not any(summary.generated_at >= not_before for summary in summaries):
-            return None
-        if not source_event_token:
+        if not not_before or not source_event_token:
             return None
         with repository.connect() as connection:
             poll_event = connection.execute(
@@ -18500,23 +18544,44 @@ def _record_candidate_decision_ready(
                 SELECT id, event_time, status, detail
                 FROM operation_events
                 WHERE component = 'poll' AND event_type = 'manual-poll' AND status = 'success'
-                  AND event_time >= ? AND INSTR(COALESCE(detail, ''), ?) > 0
+                  AND business_date = ? AND event_time >= ? AND INSTR(COALESCE(detail, ''), ?) > 0
                 ORDER BY event_time DESC, id DESC
                 LIMIT 1
                 """,
-                (not_before.isoformat(), source_event_token),
+                (business_date.isoformat(), not_before.isoformat(), source_event_token),
             ).fetchone()
         if not poll_event:
             return None
-        poll_fields = {}
-        for part in str(poll_event["detail"] or "").split(";"):
-            key, separator, value = part.strip().partition("=")
-            if separator:
-                poll_fields[key] = value
+        reports = repository.list_reports_for_business_date(business_date)
         try:
-            parse_errors = int(poll_fields.get("api_item_parse_errors", "0"))
+            parse_error_value = _extract_detail_field(poll_event["detail"], "api_item_parse_errors")
+            parse_errors = int(parse_error_value) if parse_error_value is not None else None
         except ValueError:
             parse_errors = None
+        api_empty_response_confirmed = _extract_detail_field(poll_event["detail"], "api_empty_response_confirmed") == "1"
+        api_response_unverified = _extract_detail_field(poll_event["detail"], "api_response_unverified") == "1"
+        source_empty_confirmed = _extract_detail_field(poll_event["detail"], "empty_population_confirmed") == "1"
+        raw_api_item_count = _extract_detail_field(poll_event["detail"], "api_raw_item_count")
+        candidate_rows_count = _extract_detail_field(poll_event["detail"], "candidate_rows_count")
+        summary_refreshed = any(summary.generated_at >= not_before for summary in summaries)
+        if api_response_unverified:
+            return None
+        confirmed_raw_empty = (
+            not summaries
+            and not reports
+            and api_empty_response_confirmed
+            and source_empty_confirmed
+            and raw_api_item_count == "0"
+            and candidate_rows_count == "0"
+            and parse_errors == 0
+        )
+        if summaries:
+            if not summary_refreshed or not reports:
+                return None
+            if coded_summary_count == 0 and parse_errors != 0:
+                return None
+        elif not confirmed_raw_empty:
+            return None
         component = "poll"
         event_type = "candidate-decision-ready"
         detail = json.dumps({
@@ -18526,24 +18591,26 @@ def _record_candidate_decision_ready(
             "source_status": str(poll_event["status"]),
             "source_capture_token": source_event_token,
             "api_item_parse_errors": parse_errors,
+            "api_raw_item_count": int(raw_api_item_count) if raw_api_item_count and raw_api_item_count.isdigit() else None,
+            "api_empty_response_confirmed": api_empty_response_confirmed,
+            "api_response_unverified": api_response_unverified,
+            "empty_population_confirmed": confirmed_raw_empty,
+            "candidate_rows_count": int(candidate_rows_count) if candidate_rows_count and candidate_rows_count.isdigit() else None,
+            "same_day_report_count": len(reports),
             "summary_count": len(summaries),
+            "coded_summary_count": coded_summary_count,
         }, separators=(",", ":"))
         status = "success"
-        source_event = None
     elif phase == "CLOSE":
+        if not source_event_token:
+            return None
         component = "candidate-decision"
         event_type = "capture-ready"
         status = "success"
-        source_event = None
-        detail = ""
-    else:
-        raise ValueError("Candidate decision capture phase must be INITIAL or CLOSE")
-
-    if phase == "CLOSE":
         with repository.connect() as connection:
             toss_event = connection.execute(
                 """
-                SELECT id, event_time, status
+                SELECT id, event_time, status, detail
                 FROM operation_events
                 WHERE component = 'toss-market-context' AND event_type = 'capture'
                   AND business_date = ? AND status IN ('completed', 'partial')
@@ -18577,28 +18644,30 @@ def _record_candidate_decision_ready(
             ).fetchone()
         if not toss_event:
             return None
-        source_event = {
-            "id": int(toss_event["id"]),
-            "event_time": str(toss_event["event_time"]),
-            "status": str(toss_event["status"]),
-        }
+        try:
+            candidate_targets = int(_extract_detail_field(toss_event["detail"], "candidate_targets") or "")
+            candidate_missing = int(_extract_detail_field(toss_event["detail"], "candidate_missing") or "")
+        except ValueError:
+            return None
+        empty_candidate_targets = candidate_targets == 0 and candidate_missing == 0
+        if not summaries and not empty_candidate_targets:
+            return None
         detail = json.dumps({
-            "source_event_id": source_event["id"],
-            "source_event_time": source_event["event_time"],
-            "source_status": source_event["status"],
+            "source_event_id": int(toss_event["id"]),
+            "source_event_time": str(toss_event["event_time"]),
+            "source_status": str(toss_event["status"]),
+            "candidate_targets": candidate_targets,
+            "candidate_missing": candidate_missing,
+            "empty_candidate_targets_confirmed": empty_candidate_targets,
             "after_close_news_status": str(after_close_news["status"]) if after_close_news else "NOT_RECORDED",
             "summary_count": len(summaries),
-        }, separators=(",", ":"))
-
-    capture_token = secrets.token_hex(16)
-    if phase == "INITIAL":
-        detail = json.dumps({
-            "producer": "scheduled-poll",
-            "capture_token": capture_token,
-            "summary_count": len(summaries),
+            "coded_summary_count": coded_summary_count,
         }, separators=(",", ":"))
     else:
-        detail = json.dumps({**json.loads(detail), "capture_token": capture_token}, separators=(",", ":"))
+        raise ValueError("Candidate decision capture phase must be INITIAL or CLOSE")
+
+    capture_token = secrets.token_hex(16)
+    detail = json.dumps({**json.loads(detail), "capture_token": capture_token}, separators=(",", ":"))
     repository.record_operation_event(_operation_event(
         config,
         component=component,

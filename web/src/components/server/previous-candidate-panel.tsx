@@ -32,9 +32,21 @@ const gapLabels: Record<Tracking["changes"][number]["data_gaps"][number], string
 };
 
 const lifecycleLabels: Record<Tracking["changes"][number]["lifecycle"], string> = {
-  TRACKING: "추적 중",
+  TRACKING: "추적 중 · 종료 미확인",
   EXPLICITLY_ENDED: "명시적 관찰 종료",
   LIFECYCLE_UNDETERMINED: "종료 여부 미확정",
+};
+
+const episodeSelectionLabels: Record<Tracking["observations"][number]["selected_date_status"], string> = {
+  TOP2_RETAINED: "포함",
+  TOP2_REMOVED: "제외",
+  TOP2_UNKNOWN: "미확인",
+};
+
+const checkpointSelectionLabels: Record<Tracking["changes"][number]["selection_status"], string> = {
+  TOP2_RETAINED: "포함",
+  TOP2_REMOVED: "제외",
+  TOP2_UNKNOWN: "미확인",
 };
 
 const receiptKindLabels: Record<Observation["checkpoints"][number]["receipt_times"][number]["kind"], string> = {
@@ -98,16 +110,24 @@ function shortDate(date: string): string {
   return date.slice(5).replace("-", ".");
 }
 
-function observationSummary(item: Observation): string {
+function observationSummary(item: Observation, selectedDate: string): string {
   const latest = item.checkpoints.at(-1);
   const baselineChanges = item.baseline_comparison?.evidence_changes ?? [];
   const comparison = baselineChanges.map((change) => changeLabels[change]).join(" · ") || "비교 자료 부족";
   const latestChanges = latest?.evidence_changes.filter((change) =>
     change !== "NO_CONFIRMED_CHANGE" && change !== "EVIDENCE_COMPARISON_UNAVAILABLE" && !baselineChanges.includes(change)) ?? [];
   const recent = latestChanges.length ? " · 최근 " + latestChanges.map((change) => changeLabels[change]).join(" · ") : "";
-  return shortDate(item.started_on) + " 시작 · " + (item.start_reason[0] ?? "선정 사유 자료 없음") +
-    " · 선정 당시 대비 " + comparison + recent + " · " + selectionLabels[item.selection_status] +
-    " · " + shortDate(latest?.business_date ?? item.started_on) + "까지 관찰 · " + lifecycleLabels[item.lifecycle] + ".";
+  const lastEvidence = item.last_evidence_date
+    ? (item.last_evidence_origin === "RECONSTRUCTED" ? "마지막 저장 근거일 " : "마지막 근거일 ") + shortDate(item.last_evidence_date)
+    : "근거일 미확인";
+  const comparisonDate = item.baseline_comparison_date ? " (비교 " + shortDate(item.baseline_comparison_date) + ")" : "";
+  const endDate = item.ended_on ? " · 종료 확인 " + shortDate(item.ended_on) : "";
+  return shortDate(item.started_on) + " 시작 · 최초 선정 " + originLabel(item.start_origin) +
+    " · 사유 " + (item.start_reason[0] ?? "자료 없음") +
+    " · 최근 Top2 포함 " + shortDate(item.latest_selected_on) +
+    " · 선택일 " + shortDate(selectedDate) + " Top2 " + episodeSelectionLabels[item.selected_date_status] +
+    " · " + lastEvidence + " · 선정 당시 대비 " + comparison + comparisonDate + recent +
+    " · " + lifecycleLabels[item.lifecycle] + endDate + ".";
 }
 
 function receivedAt(value: string): string {
@@ -145,7 +165,7 @@ function ObservationTimeline({ item }: Readonly<{ item: Observation }>) {
             <header>
               <time dateTime={checkpoint.business_date}>{checkpoint.business_date}</time>
               <span>{checkpoint.origin ? "INITIAL · " + originLabel(checkpoint.origin) : "INITIAL 판단 자료 없음"}</span>
-              <span>{selectionLabels[checkpoint.selection_status]}</span>
+              <span>INITIAL Top2 {checkpointSelectionLabels[checkpoint.selection_status]}</span>
               <span><StockLink date={checkpoint.business_date} code={item.stock_code} name="해당일 근거 보기" /></span>
             </header>
             {checkpoint.decision_as_of ? <p>판단 기준 <time dateTime={checkpoint.decision_as_of}>{receivedAt(checkpoint.decision_as_of)}</time></p> : null}
@@ -170,7 +190,7 @@ function ObservationTimeline({ item }: Readonly<{ item: Observation }>) {
               </li>)}
             </ul> : null}
             {close ? <p className="previous-candidate-close">
-              {closeCaptureLabel(checkpoint.close_origin, checkpoint.close_capture_outcome)} · 종가 Top2 {selectionLabels[checkpoint.close_top2_status]}
+              {closeCaptureLabel(checkpoint.close_origin, checkpoint.close_capture_outcome)} · 종가 Top2 {checkpointSelectionLabels[checkpoint.close_top2_status]}
               {checkpoint.close_decision_as_of ? " · CLOSE 판단 기준 " + receivedAt(checkpoint.close_decision_as_of) : ""}
               {checkpoint.close_data_completeness ? " · " + completenessSummary(checkpoint.close_data_completeness) : ""}
             </p> : null}
@@ -222,7 +242,7 @@ function LifecycleObservations({
               aria-current={item.observation_id === selected?.observation_id ? "page" : undefined}>
               {item.stock_name} ({item.stock_code}) · 시작 {shortDate(item.started_on)} · 최근 Top2 {shortDate(item.latest_selected_on)}
             </Link>
-            <span>{selectionLabels[item.selection_status]} · {lifecycleLabels[item.lifecycle]}</span>
+            <span>선택일 Top2 {episodeSelectionLabels[item.selected_date_status]} · {lifecycleLabels[item.lifecycle]}</span>
           </li>)}
         </ul>
       </details>
@@ -230,7 +250,7 @@ function LifecycleObservations({
         <header>
           <StockLink date={selected.started_on} code={selected.stock_code} name={selected.stock_name} />
         </header>
-        <p className="previous-candidate-summary">{observationSummary(selected)}</p>
+        <p className="previous-candidate-summary">{observationSummary(selected, tracking.date)}</p>
         <ObservationTimeline item={selected} />
       </article>
     </>
@@ -240,7 +260,7 @@ function LifecycleObservations({
         <StockLink date={item.started_on} code={item.stock_code} name={item.stock_name} />
       </div>
       <p className={"previous-candidate-summary previous-candidate-evidence-" + (item.baseline_comparison?.evidence_level.toLowerCase() ?? "unavailable")}>
-        {observationSummary(item)}
+        {observationSummary(item, tracking.date)}
         <span className="previous-candidate-evidence-level">
           {"선정 당시 비교 · " + (item.baseline_comparison?.evidence_level
             ? evidenceLevelLabel(item.baseline_comparison.evidence_level) : "비교 자료 없음")}

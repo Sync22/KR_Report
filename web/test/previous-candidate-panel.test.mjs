@@ -178,10 +178,16 @@ test("Watch selects one multi-day episode and distinguishes INITIAL from partial
       stock_code: "128940",
       stock_name: "한미약품",
       started_on: "2026-01-21",
+      start_origin: "CAPTURED",
       start_rank: 1,
       start_reason: ["증권사 리포트"],
       latest_selected_on: "2026-06-04",
       latest_selected_rank: 1,
+      last_evidence_date: "2026-06-04",
+      last_evidence_origin: "CAPTURED",
+      selected_date_status: "TOP2_UNKNOWN",
+      last_evidence_date: "2026-06-04",
+      selected_date_status: "TOP2_UNKNOWN",
       baseline_comparison_date: "2026-06-04",
       baseline_comparison: {
         evidence_changes: ["TARGET_RAISED"],
@@ -204,7 +210,13 @@ test("Watch selects one multi-day episode and distinguishes INITIAL from partial
       stock_code: "271560",
       stock_name: "오리온",
       started_on: "2026-02-12",
+      start_origin: "CAPTURED",
       latest_selected_on: "2026-06-02",
+      last_evidence_date: "2026-06-02",
+      last_evidence_origin: "CAPTURED",
+      selected_date_status: "TOP2_UNKNOWN",
+      last_evidence_date: "2026-06-02",
+      selected_date_status: "TOP2_UNKNOWN",
       baseline_comparison_date: null,
       baseline_comparison: null,
       checkpoints: [{ ...checkpoint, business_date: "2026-06-02", close_capture_outcome: null, close_data_completeness: null, close_initial_comparison: null }],
@@ -223,10 +235,13 @@ test("Watch selects one multi-day episode and distinguishes INITIAL from partial
     const markup = text(watchPanel);
     assert.match(markup, /한미약품 \(128940\)/);
     assert.match(markup, /선정 당시 대비/);
+    assert.match(markup, /최초 선정 기록 당시 자료/);
+    assert.match(markup, /최근 Top2 포함 06\.04 · 선택일 06\.05 Top2 미확인 · 마지막 근거일 06\.04/);
+    assert.match(markup, /추적 중 · 종료 미확인/);
     assert.match(markup, /660000원 → 700000원/);
     assert.match(markup, /CLOSE 당시 기록 · 부분 완료/);
     assert.match(markup, /INITIAL 완료 · 보고서 완료 · 뉴스 완료 · Toss 가격 부분 완료 · Toss 수급 미기록 · 마감 미기록/);
-    assert.match(markup, /종가 Top2 오늘 Top2 유지/);
+    assert.match(markup, /종가 Top2 포함/);
     assert.match(markup, /Toss 수급 부분 완료 · 마감 부분 완료/);
     assert.match(markup, /INITIAL과 CLOSE 비교 · 종가 순서 변경/);
     assert.match(markup, /보고서 수신/);
@@ -240,12 +255,15 @@ test("Watch selects one multi-day episode and distinguishes INITIAL from partial
     const mainMarkup = text(mainPanel);
     assert.match(mainMarkup, /한미약품/);
     assert.match(mainMarkup, /오리온/);
+    assert.match(mainMarkup, /최근 Top2 포함 06\.04 · 선택일 06\.05 Top2 미확인 · 마지막 근거일 06\.04/);
     assert.match(mainMarkup, /목표가 상향/);
     assert.doesNotMatch(mainMarkup, /660000원 → 700000원/);
     const reconstructedPanel = Panel({ tracking: {
       ...tracking,
       observations: [{
         ...hanmi,
+        start_origin: "RECONSTRUCTED",
+        last_evidence_origin: "RECONSTRUCTED",
         checkpoints: [{
           ...checkpoint,
           close_origin: "RECONSTRUCTED",
@@ -256,7 +274,22 @@ test("Watch selects one multi-day episode and distinguishes INITIAL from partial
       }],
     }, detail: true });
     assert.match(text(reconstructedPanel), /CLOSE 저장 자료 재구성/);
+    assert.match(text(reconstructedPanel), /최초 선정 저장 자료로 재구성/);
+    assert.match(text(reconstructedPanel), /마지막 저장 근거일 06\.04/);
     assert.doesNotMatch(text(reconstructedPanel), /CLOSE 저장 자료 재구성 · 완료/);
+    const endedPanel = Panel({ tracking: {
+      ...tracking,
+      observations: [{
+        ...hanmi,
+        lifecycle: "EXPLICITLY_ENDED",
+        ended_on: "2026-06-04",
+        closure_reason: "명시적 종료 확인",
+        selected_date_status: "TOP2_RETAINED",
+      }],
+    }, detail: true });
+    assert.match(text(endedPanel), /선택일 06\.05 Top2 포함/);
+    assert.match(text(endedPanel), /명시적 관찰 종료/);
+    assert.match(text(endedPanel), /종료 확인 2026-06-04 · 명시적 종료 확인/);
   } finally {
     delete globalThis.__trackingJsx;
   }

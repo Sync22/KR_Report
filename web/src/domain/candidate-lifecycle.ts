@@ -11,6 +11,7 @@ export type CandidateObservationDay = {
 };
 
 export type CandidateCloseComparison = CandidateInitialComparison;
+export type CandidateSelectedDateStatus = CandidateSelectionStatus;
 
 export type CandidateObservationCheckpoint = {
   business_date: string;
@@ -41,10 +42,14 @@ export type CandidateObservation = {
   stock_code: string;
   stock_name: string;
   started_on: string;
+  start_origin: CandidateDecision["origin"];
   start_rank: number;
   start_reason: string[];
   latest_selected_on: string;
   latest_selected_rank: number;
+  last_evidence_date: string | null;
+  last_evidence_origin: CandidateDecision["origin"] | null;
+  selected_date_status: CandidateSelectedDateStatus;
   baseline_comparison_date: string | null;
   baseline_comparison: {
     evidence_changes: CandidateEvidenceChange[];
@@ -102,6 +107,10 @@ function receiptTimes(decision: CandidateDecision | null, row: CandidateDecision
     unique.set(item.kind + "|" + item.received_at, { kind: item.kind, received_at: item.received_at });
   }
   return [...unique.values()].sort((left, right) => left.received_at.localeCompare(right.received_at));
+}
+
+function hasAvailableEvidence(decision: CandidateDecision, row: CandidateDecisionRow): boolean {
+  return decision.origin === "RECONSTRUCTED" || receiptTimes(decision, row).length > 0;
 }
 
 function closeStatus(decision: CandidateDecision | null, stockCode: string): CandidateSelectionStatus {
@@ -193,10 +202,14 @@ function createObservation(decision: CandidateDecision, stockCode: string, stabl
     stock_code: stockCode,
     stock_name: row?.stock_name ?? stockCode,
     started_on: decision.business_date,
+    start_origin: decision.origin,
     start_rank: rank,
     start_reason: row?.why_notable.slice(0, 3) ?? [],
     latest_selected_on: decision.business_date,
     latest_selected_rank: rank,
+    last_evidence_date: row && hasAvailableEvidence(decision, row) ? decision.business_date : null,
+    last_evidence_origin: row && hasAvailableEvidence(decision, row) ? decision.origin : null,
+    selected_date_status: "TOP2_RETAINED",
     baseline_comparison_date: null,
     baseline_comparison: null,
     lifecycle: decision.origin === "CAPTURED" ? "TRACKING" : "LIFECYCLE_UNDETERMINED",
@@ -207,7 +220,7 @@ function createObservation(decision: CandidateDecision, stockCode: string, stabl
     summary,
     checkpoints: [],
     initial_evidence_decision: row ? decision : null,
-    last_evidence_decision: row ? decision : null,
+    last_evidence_decision: row && hasAvailableEvidence(decision, row) ? decision : null,
   };
 }
 
@@ -258,7 +271,16 @@ function appendCheckpoint(observation: OpenObservation, day: CandidateObservatio
     close_top2_status: closeStatus(day.close, observation.stock_code),
     close_initial_comparison: closeComparison(day.close),
   });
-  if (row && decision) observation.last_evidence_decision = decision;
+  if (row && decision && hasAvailableEvidence(decision, row)) {
+    observation.last_evidence_decision = decision;
+    observation.last_evidence_date = day.business_date;
+    observation.last_evidence_origin = decision.origin;
+  }
+  const closeRow = rowFor(day.close, observation.stock_code);
+  if (day.close && closeRow && hasAvailableEvidence(day.close, closeRow)) {
+    observation.last_evidence_date = day.business_date;
+    observation.last_evidence_origin = day.close.origin;
+  }
 }
 
 export function buildCandidateObservationTimeline(days: CandidateObservationDay[]): CandidateObservation[] {
@@ -308,6 +330,7 @@ export function buildCandidateObservationTimeline(days: CandidateObservationDay[
       summary: change.summary,
       details: change.explanations.filter((item) => item.label === "오늘 달라진 사실"),
     } : null;
+    observation.selected_date_status = decisionStatus(days.at(-1)?.initial ?? null, observation.stock_code);
     const { initial_evidence_decision: _initialEvidenceDecision, last_evidence_decision: _lastEvidenceDecision, ...result } = observation;
     return result;
   });
