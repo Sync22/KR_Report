@@ -1,4 +1,5 @@
 import { isBusinessDate } from "./daily.ts";
+import { isTargetOutcome, type TargetObservationResult } from "./target-observation.ts";
 
 type RecordValue = Record<string, unknown>;
 
@@ -38,7 +39,12 @@ type DisplayItem = RecordValue & { display: string; stock_name: string; stock_co
 type DisplaySection = RecordValue & { label: string; available: boolean; items: DisplayItem[] };
 type BreadthItem = RecordValue & { category_type: "sector" | "theme"; public_category_id: string; display_name: string; category_display_name: string; snapshot_date: string | null; display: string };
 type BacktestReaction = RecordValue & { horizon_days: number; available: boolean; horizon_date: string | null; close_return_percent: number | null; unavailable_reason: string | null };
-type BacktestTargetObservation = RecordValue & { progress_caution: boolean; progress_notice: string | null; validation_notice: string | null };
+type BacktestTargetObservation = RecordValue & {
+  progress_caution: boolean;
+  progress_notice: string | null;
+  validation_notice: string | null;
+  target_outcomes?: { minimum: TargetObservationResult | null; maximum: TargetObservationResult | null };
+};
 type BacktestObservationRow = RecordValue & {
   business_date: string;
   stock_code: string;
@@ -162,7 +168,9 @@ function isTargetObservation(value: unknown): boolean {
     typeof value.progress_caution === "boolean" &&
     (value.progress_notice === null || typeof value.progress_notice === "string") &&
     (value.validation_notice === null || typeof value.validation_notice === "string") &&
-    (value.unavailable_reason === null || typeof value.unavailable_reason === "string");
+    (value.unavailable_reason === null || typeof value.unavailable_reason === "string") &&
+    (value.target_outcomes === undefined || (isRecord(value.target_outcomes) &&
+      [value.target_outcomes.minimum, value.target_outcomes.maximum].every((outcome) => outcome === null || isTargetOutcome(outcome))));
 }
 
 function isStockFlowObservation(value: unknown): boolean {

@@ -48,6 +48,7 @@ from stock_monitor.analysis.backtest_observation import (
     build_reaction_distribution_audit,
     build_weight_draft_audit,
 )
+from stock_monitor.analysis.target_observation import evaluate_target_observation
 from stock_monitor.config import (
     DEFAULT_MARKET_HOLIDAYS,
     DEFAULT_MARKET_HOLIDAY_COVERAGE_YEARS,
@@ -32305,7 +32306,7 @@ def _render_web_view_html() -> str:
         ? `<div class="detail-item"><b>기간별 수급량 <span class="muted">최근 31일 저장값 · 구분: 주</span></b>${flowReference}${renderInvestorFlowPeriodSummary(investorTabs.retail_foreign_institution)}${renderInvestorFlowBars(investorTabs.retail_foreign_institution)}</div>`
         : `<div class="detail-item"><span class="detail-meta">${esc(investorTabs.notice || data.investor_flow?.notice || "수급 데이터가 없습니다.")}</span></div>`;
       const targetJourneyBlock = targetJourney.available
-        ? `<div class="detail-item target-journey-section"><b>리포트 변화·도달 기록 <span class="muted">선택일 이후 저장 가격 이력 · 고가 우선/종가 보조</span></b>${renderTargetJourney(targetJourney.items)}</div>`
+        ? `<div class="detail-item target-journey-section"><b>리포트 변화·사후 가격 관측 <span class="muted">선택일 ${esc(targetJourney.business_date || data.business_date)}까지 저장 KRX</span></b>${renderTargetJourney(targetJourney.items)}</div>`
         : "";
       const targetTrailBlock = targetTrail.available
         ? `<div class="detail-item target-trail-section"><b>현재 목표가 진행 <span class="muted">선택일 Toss 저장값 기준</span></b>${targetAttainmentLine(targetTrail)}${targetProgressDetailLabel(targetProgress)}</div>`
@@ -32376,6 +32377,31 @@ def _render_web_view_html() -> str:
 
     function targetJourneyStatusLine(item) {
       if (!item) return "데이터 없음";
+      const observation = item.observation;
+      if (observation?.schema_version === 1) {
+        const through = observation.observed_through ? ` · 관측 ${observation.observed_through}` : "";
+        const evidence = observation.evidence_level === "VERIFIED" ? "근거 검증" : observation.evidence_level === "PROVISIONAL" ? "근거 잠정" : "근거 미확인";
+        if (observation.status === "HIT") {
+          if (observation.evidence_level === "VERIFIED" && observation.first_hit_date) {
+            return `목표가 확인 · ${observation.first_hit_date} · D+${number(observation.hit_trading_days)}${through}`;
+          }
+          if (observation.observed_crossing_date) {
+            const elapsed = observation.observed_crossing_trading_days === null ? "" : ` · D+${number(observation.observed_crossing_trading_days)}`;
+            return `저장 가격 교차 ${observation.observed_crossing_date}${elapsed} · 최초 도달일 미확정 · ${evidence}${through}`;
+          }
+          return `도달 근거 미확인 · ${evidence}${through}`;
+        }
+        if (observation.status === "OBSERVING") return `관측 중 · ${evidence}${through}`;
+        if (observation.status === "ENDED_WITHOUT_HIT") return `관측 기간 종료 · 저장 가격에서 교차 없음 · ${evidence}${through}`;
+        const missing = Array.isArray(observation.missing_sessions) ? observation.missing_sessions.length : 0;
+        const reasons = targetObservationReasonLabels(observation.reasons);
+        const missingDates = Array.isArray(observation.missing_sessions) ? observation.missing_sessions.slice(0, 2) : [];
+        const crossing = observation.observed_crossing_date
+          ? `저장 가격 교차 ${observation.observed_crossing_date}${observation.observed_crossing_trading_days === null ? "" : ` · D+${number(observation.observed_crossing_trading_days)}`} · 최초 도달일 미확정`
+          : "";
+        const details = [crossing, ...reasons, ...missingDates].filter(Boolean).join(" · ");
+        return `자료 부족${details ? ` · ${details}` : missing ? ` · 확인할 거래일 ${number(missing)}일` : ""} · ${evidence}${through}`;
+      }
       const observedThrough = item.observed_through ? ` · 관측 ${item.observed_through}` : "";
       if (item.status === "hit") {
         const days = item.hit_trading_days === 0 ? "당일" : `${number(item.hit_trading_days)}영업일`;
@@ -32393,6 +32419,19 @@ def _render_web_view_html() -> str:
         return parts.join(" · ");
       }
       return "가격 검증 대기";
+    }
+
+    function targetObservationReasonLabels(reasons) {
+      const labels = {
+        D0_TIMING_UNKNOWN: "발표일 장중 시점 미확인",
+        FIRST_HIT_UNCERTAIN: "앞선 도달 여부 미확인",
+        MISSING_SESSIONS: "거래일 가격 누락",
+        NO_PRICE_DATA: "저장 가격 없음",
+        PRICE_PROVENANCE_UNVERIFIED: "가격 세션·조정·확정 근거 부족",
+        REPORT_NOT_AVAILABLE_AS_OF: "판단 시점 이후 수신",
+        UNSUPPORTED_CALENDAR: "거래일 달력 미지원"
+      };
+      return Array.isArray(reasons) ? [...new Set(reasons.map((reason) => labels[reason]).filter(Boolean))] : [];
     }
 
     function targetProgressDetailLabel(progress) {
@@ -38376,21 +38415,11 @@ def _web_view_target_price_progress(
     summary: DailyStockSummary,
     market_reference: StockMarketDailySnapshot | None,
 ) -> dict:
-    market_series = (
-        repository.list_stock_market_daily_for_code_on_or_after(
-            summary.business_date,
-            summary.stock_code,
-            limit=21,
-        )
-        if summary.stock_code
-        else []
-    )
     return _web_view_target_price_progress_from_rows(
         summary,
         market_reference,
         baseline_date=summary.business_date if summary.stock_code else None,
         baseline_market=market_reference,
-        market_series=market_series,
     )
 
 
@@ -38400,7 +38429,6 @@ def _web_view_target_price_progress_from_rows(
     *,
     baseline_date: date | None,
     baseline_market: StockMarketDailySnapshot | None,
-    market_series: list[StockMarketDailySnapshot],
 ) -> dict:
     target_values = [
         value
@@ -38427,18 +38455,17 @@ def _web_view_target_price_progress_from_rows(
     ]
     progress_to_min = None
     progress_to_max = None
-    if baseline_price is not None:
+    same_price_source = baseline_market is not None and baseline_market.source == market_reference.source
+    if baseline_price is not None and same_price_source:
         progress_to_min = _web_view_target_progress_percent(current_price, baseline_price, target_min)
         progress_to_max = _web_view_target_progress_percent(current_price, baseline_price, target_max)
     valid_gaps = [value for value in gap_values if value is not None]
     valid_progress = [value for value in (progress_to_min, progress_to_max) if value is not None]
     progress_notice = _web_view_target_progress_notice(baseline_price, target_min, target_max)
-    validation = _web_view_target_validation(
-        market_series,
-        baseline_price=baseline_price,
-        target_min=target_min,
-        target_max=target_max,
-        progress_notice=progress_notice,
+    validation = _web_view_empty_target_validation(
+        "mixed_price_basis_unverified"
+        if progress_notice == "baseline_below_target_range"
+        else progress_notice or "missing_baseline_price"
     )
     return {
         "available": bool(valid_gaps or valid_progress),
@@ -38468,7 +38495,6 @@ def _build_web_view_target_journey(
     stock_code: str,
     *,
     limit: int = 6,
-    market_limit: int = 120,
 ) -> dict[str, object]:
     with repository.connect() as connection:
         rows = connection.execute(
@@ -38477,6 +38503,7 @@ def _build_web_view_target_journey(
                 business_date,
                 broker_name,
                 published_at,
+                collected_at,
                 target_price_value
             FROM reports
             WHERE stock_code = ?
@@ -38492,12 +38519,14 @@ def _build_web_view_target_journey(
             "business_date": date.fromisoformat(row["business_date"]),
             "broker_name": row["broker_name"],
             "published_at": row["published_at"],
+            "collected_at": row["collected_at"],
             "target_price_value": int(row["target_price_value"]),
         }
         for row in rows
     ]
     items: list[dict[str, object]] = []
-    for index, report_row in enumerate(report_rows[: max(limit, 0)]):
+    selected_reports = report_rows[: max(limit, 0)]
+    for index, report_row in enumerate(selected_reports):
         report_date = report_row["business_date"]
         target_price = int(report_row["target_price_value"])
         previous_row = next(
@@ -38513,36 +38542,57 @@ def _build_web_view_target_journey(
         market_series = repository.list_stock_market_daily_for_code_on_or_after(
             report_date,
             stock_code,
-            limit=market_limit,
+            limit=120,
         )
-        hit_index: int | None = None
-        hit_date: date | None = None
         observed_prices: list[int] = []
         latest_close: int | None = None
-        for market_index, market_row in enumerate(market_series):
-            if market_row.close_price is not None:
+        report_prices = [row for row in market_series if report_date <= row.business_date <= business_date]
+        for market_row in report_prices:
+            if market_row.business_date == business_date and market_row.close_price is not None:
                 latest_close = market_row.close_price
-            observed_price = market_row.high_price if market_row.high_price is not None else market_row.close_price
-            if observed_price is None:
-                continue
-            observed_prices.append(observed_price)
-            if hit_index is None and observed_price >= target_price:
-                hit_index = market_index
-                hit_date = market_row.business_date
-        if not observed_prices:
-            status = "no_market_data"
-        elif hit_index is not None:
+            if market_row.business_date > report_date:
+                observed_price = market_row.high_price if market_row.high_price is not None else market_row.close_price
+                if observed_price is not None:
+                    observed_prices.append(observed_price)
+        observation = evaluate_target_observation(
+            {
+                "mode": "RETROSPECTIVE_OUTCOME",
+                "report_business_date": report_date.isoformat(),
+                "report_published_at": report_row["published_at"],
+                "report_collected_at": report_row["collected_at"],
+                "publication_time_verified": False,
+                "decision_as_of": None,
+                "outcome_observed_until": business_date.isoformat(),
+                "target_price": target_price,
+                "horizon_days": None,
+                "prices": [
+                    {
+                        "price_business_date": market.business_date.isoformat(),
+                        "price_fetched_at": market.fetched_at.isoformat(),
+                        "high_price": market.high_price,
+                        "close_price": market.close_price,
+                    }
+                    for market in report_prices
+                ],
+            }
+        )
+        verified_hit = observation["status"] == "HIT" and observation["evidence_level"] == "VERIFIED"
+        if verified_hit:
             status = "hit"
-        else:
+        elif observation["status"] == "OBSERVING" or (
+            observation["status"] == "INSUFFICIENT_DATA" and observation["observed_through"] is not None
+        ):
             status = "in_progress"
+        else:
+            status = "no_market_data"
         current_attainment_percent = (
             round((latest_close / target_price) * 100, 1)
-            if latest_close is not None and target_price
+            if observation["evidence_level"] == "VERIFIED" and latest_close is not None and target_price
             else None
         )
         max_attainment_percent = (
             round((max(observed_prices) / target_price) * 100, 1)
-            if observed_prices and target_price
+            if observation["evidence_level"] == "VERIFIED" and observed_prices and target_price
             else None
         )
         items.append(
@@ -38554,11 +38604,12 @@ def _build_web_view_target_journey(
                 "target_price_display": _web_view_target_price_range_display(target_price, target_price),
                 "revision_direction_label": direction_label,
                 "status": status,
-                "hit_date": hit_date.isoformat() if hit_date else None,
-                "hit_trading_days": hit_index,
+                "hit_date": observation["first_hit_date"] if verified_hit else None,
+                "hit_trading_days": observation["hit_trading_days"] if verified_hit else None,
                 "current_attainment_percent": current_attainment_percent,
                 "max_attainment_percent": max_attainment_percent,
-                "observed_through": market_series[-1].business_date.isoformat() if market_series else None,
+                "observed_through": observation["observed_through"],
+                "observation": observation,
             }
         )
     return {
@@ -39523,7 +39574,6 @@ def build_web_view_candidate_evidence_snapshot(
                     market_reference,
                     baseline_date=first_target_date_by_code.get(stock_code),
                     baseline_market=baseline_market_by_code.get(stock_code),
-                    market_series=market_series_by_code.get(stock_code, []),
                 ),
                 "opinion_summary": summary.dominant_opinion,
                 "market_reference": _web_view_stock_market_reference(market_reference),
@@ -40482,10 +40532,16 @@ def build_web_view_backtest_observation_snapshot(
     now: datetime | None = None,
 ) -> dict:
     current = now or datetime.now(ZoneInfo(config.timezone))
+    outcome_as_of = (
+        current.astimezone(ZoneInfo(config.timezone)).date()
+        if current.tzinfo is not None
+        else current.date()
+    )
     rows = build_backtest_observation_rows(
         repository,
         business_date=business_date,
         mention_threshold=mention_threshold,
+        as_of_date=outcome_as_of,
     )
     picked_rows = rows[:limit]
     return {
@@ -40589,7 +40645,7 @@ def _web_view_reaction_window(item) -> dict:
 
 
 def _web_view_target_observation(item) -> dict:
-    return {
+    output = {
         "available": item.available,
         "gap_available": item.gap_available,
         "progress_available": item.progress_available,
@@ -40614,6 +40670,9 @@ def _web_view_target_observation(item) -> dict:
         "validation_notice": item.validation_notice,
         "unavailable_reason": item.unavailable_reason,
     }
+    if item.target_outcomes is not None:
+        output["target_outcomes"] = item.target_outcomes
+    return output
 
 
 def _web_view_stock_flow_observation(item) -> dict:

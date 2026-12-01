@@ -3,6 +3,7 @@ import "server-only";
 import { dailyStoredTimeLabel, isBusinessDate } from "@/domain/daily";
 import type { CandidateEvidenceRow } from "@/domain/candidate-evidence";
 import { isStockDetailSnapshot, type StockDetailSnapshot } from "@/domain/stocks";
+import { targetOutcomeLabel } from "@/domain/target-observation";
 import { getStockDetailSnapshot } from "@/server/stock-detail";
 
 type SelectableStock = Readonly<{ stock_code: string | null }>;
@@ -51,6 +52,7 @@ function stockQuantity(value: number | null): string {
 }
 
 function targetJourneyStatus(item: StockDetailSnapshot["target_journey"]["items"][number]): string {
+  if (item.observation) return targetOutcomeLabel(item.observation);
   const observed = item.observed_through ? ` · 관측 ${item.observed_through}` : "";
   if (item.status === "hit") return `달성 · ${item.hit_trading_days === 0 ? "당일" : `${item.hit_trading_days ?? "-"}영업일`}${observed}`;
   if (item.status === "in_progress") {
@@ -172,7 +174,7 @@ export default async function SelectedStockPanel({
           {stock.target_journey.available ? (
             <div className="table-wrap">
               <table>
-                <caption className="eyebrow table-caption">선택일 이후 저장 가격 이력 · 고가 우선, 종가 보조</caption>
+                <caption className="eyebrow table-caption">선택일까지 저장된 가격의 사후 관측</caption>
                 <thead><tr><th scope="col">리포트 기준일</th><th scope="col">증권사</th><th scope="col">리포트 목표가</th><th scope="col">저장 가격 기록</th></tr></thead>
                 <tbody>{stock.target_journey.items.map((item, index) => (
                   <tr key={`${item.report_date}-${item.broker_name}-${index}`}>

@@ -4,6 +4,7 @@ import type { DatabaseSync } from "node:sqlite";
 
 import { isBusinessDate } from "../domain/daily.ts";
 import type { BacktestObservationSnapshot } from "../domain/observation.ts";
+import { evaluateTargetObservation, targetTradingDaysAfter, targetWindowEnd } from "./target-observation.ts";
 import { withReadOnlyDatabase } from "./sqlite.ts";
 
 const HORIZONS = [1, 5, 10, 20] as const;
@@ -23,6 +24,7 @@ type MarketRow = DbRow & {
   business_date: string;
   stock_code: string;
   market: string | null;
+  high_price?: number | null;
   close_price: number | null;
   change_percent: number | null;
   volume: number | null;
@@ -133,9 +135,23 @@ function targetObservation(
   database: DatabaseSync,
   summary: SummaryRow,
   base: MarketRow | undefined,
-  series: MarketRow[],
+  asOfDate: string,
 ): BacktestObservationSnapshot["rows"][number]["target_observation"] {
   const targetValues = [summary.target_price_min, summary.target_price_max].filter((value): value is number => value !== null);
+  const proposedEnd = targetWindowEnd(summary.business_date, 20);
+  const outcomeUntil = proposedEnd && proposedEnd < asOfDate ? proposedEnd : asOfDate;
+  const targetSeries = summary.stock_code && targetValues.length ? database.prepare(`
+    SELECT business_date, stock_code, market, high_price, close_price, change_percent, volume, turnover, fetched_at
+    FROM stock_market_daily
+    WHERE business_date >= ? AND business_date <= ? AND stock_code = ? AND source = 'krx'
+    ORDER BY business_date ASC
+  `).all(summary.business_date, outcomeUntil, summary.stock_code) as MarketRow[] : [];
+  const targetOutcomes = summary.stock_code && targetValues.length
+    ? {
+      minimum: buildTargetOutcome(summary.business_date, Math.min(...targetValues), targetSeries, outcomeUntil),
+      maximum: buildTargetOutcome(summary.business_date, Math.max(...targetValues), targetSeries, outcomeUntil),
+    }
+    : null;
   const unavailable = (reason: string) => ({
     available: false, gap_available: false, progress_available: false, baseline_date: null,
     baseline_price: null, current_date: null, current_price: null, target_price_min: null,
@@ -145,6 +161,7 @@ function targetObservation(
     max_progress_to_min_percent: null, max_progress_to_max_percent: null,
     hit_min_horizon_days: null, hit_max_horizon_days: null, validation_notice: null,
     unavailable_reason: reason,
+    ...(targetOutcomes ? { target_outcomes: targetOutcomes } : {}),
   });
   if (!summary.stock_code || !targetValues.length) return unavailable("missing_target_price");
   if (!base || base.close_price === null) return unavailable("missing_base_close_price");
@@ -180,16 +197,21 @@ function targetObservation(
   if (baselinePrice === null) validation = emptyValidation("missing_baseline_price");
   else if (progressNotice !== "baseline_below_target_range") validation = emptyValidation(progressNotice ?? "unsupported_target_direction");
   else {
-    const observed = series.flatMap((item, index) => item.close_price === null ? [] : [{ item, index }]);
+    const observed = targetSeries.flatMap((item) => item.close_price === null ? [] : [{ item }]);
     if (!observed.length) validation = emptyValidation("missing_market_series");
     else {
       const minProgress = observed.map(({ item }) => targetProgress(item.close_price!, baselinePrice, targetMin)).filter((value): value is number => value !== null);
       const maxProgress = observed.map(({ item }) => targetProgress(item.close_price!, baselinePrice, targetMax)).filter((value): value is number => value !== null);
-      const hitMin = observed.find(({ item }) => item.close_price! >= targetMin)?.index ?? null;
-      const hitMax = observed.find(({ item }) => item.close_price! >= targetMax)?.index ?? null;
+      const minimumOutcome = targetOutcomes?.minimum;
+      const maximumOutcome = targetOutcomes?.maximum;
+      const hitMin = minimumOutcome?.status === "HIT" && minimumOutcome.evidence_level === "VERIFIED"
+        ? minimumOutcome.hit_trading_days : null;
+      const hitMax = maximumOutcome?.status === "HIT" && maximumOutcome.evidence_level === "VERIFIED"
+        ? maximumOutcome.hit_trading_days : null;
+      const observedThrough = observed.at(-1)?.item.business_date;
       validation = {
         validation_available: Boolean(minProgress.length || maxProgress.length || hitMin !== null || hitMax !== null),
-        validation_window_days: Math.max(...observed.map(({ index }) => index)),
+        validation_window_days: observedThrough ? targetTradingDaysAfter(summary.business_date, observedThrough) : null,
         max_progress_to_min_percent: minProgress.length ? Math.max(...minProgress) : null,
         max_progress_to_max_percent: maxProgress.length ? Math.max(...maxProgress) : null,
         hit_min_horizon_days: hitMin, hit_max_horizon_days: hitMax, validation_notice: "stored_window_only",
@@ -207,8 +229,34 @@ function targetObservation(
     target_gap_max_percent: gapValues.length ? Math.max(...gapValues) : null,
     progress_to_min_percent: progressToMin, progress_to_max_percent: progressToMax,
     progress_caution: progressNotice !== "baseline_below_target_range", progress_notice: progressNotice,
+    ...(targetOutcomes ? { target_outcomes: targetOutcomes } : {}),
     ...validation, validation_notice: validation.validation_notice as string | null, unavailable_reason: null,
   };
+}
+
+function buildTargetOutcome(
+  businessDate: string,
+  targetPrice: number,
+  series: MarketRow[],
+  outcomeUntil: string,
+) {
+  return evaluateTargetObservation({
+    mode: "RETROSPECTIVE_OUTCOME",
+    report_business_date: businessDate,
+    report_published_at: null,
+    report_collected_at: null,
+    publication_time_verified: false,
+    decision_as_of: null,
+    outcome_observed_until: outcomeUntil,
+    target_price: targetPrice,
+    horizon_days: 20,
+    prices: series.map((item) => ({
+      price_business_date: item.business_date,
+      price_fetched_at: item.fetched_at,
+      high_price: item.high_price ?? null,
+      close_price: item.close_price,
+    })),
+  });
 }
 
 function targetProgress(current: number, baseline: number, target: number): number | null {
@@ -232,7 +280,7 @@ function sumFlow(rows: DbRow[], types: string[], field: string): number | null {
   return values.length ? values.reduce((sum, value) => sum + value, 0) : null;
 }
 
-function backtestRow(database: DatabaseSync, summary: SummaryRow): BacktestObservationSnapshot["rows"][number] {
+function backtestRow(database: DatabaseSync, summary: SummaryRow, asOfDate: string): BacktestObservationSnapshot["rows"][number] {
   const stockCode = summary.stock_code || "";
   const base = database.prepare(`
     SELECT business_date, stock_code, market, close_price, change_percent, volume, turnover, fetched_at
@@ -257,7 +305,7 @@ function backtestRow(database: DatabaseSync, summary: SummaryRow): BacktestObser
     ORDER BY rank ASC, market ASC LIMIT 1
   `).get(summary.business_date, stockCode) as DbRow | undefined;
   const reactions = HORIZONS.map((horizon) => reactionWindow(horizon, base, series));
-  const target = targetObservation(database, summary, base, series);
+  const target = targetObservation(database, summary, base, asOfDate);
   const flow = {
     available: Boolean(flowRows.length),
     individual_net_buy_volume: sumFlow(flowRows, ["개인"], "net_buy_volume"),
@@ -322,7 +370,8 @@ export function buildBacktestObservationSnapshotFromDatabase(
     ORDER BY mention_count DESC, stock_name ASC
     LIMIT ?
   `).all(businessDate, mentionThreshold, limit) as SummaryRow[];
-  const rows = summaries.map((summary) => backtestRow(database, summary));
+  const asOfDate = dateTimeIso(now, timezone).slice(0, 10);
+  const rows = summaries.map((summary) => backtestRow(database, summary, asOfDate));
   return {
     now: dateTimeIso(now, timezone), timezone, surface: "web-view", read_only: true,
     business_date: businessDate, available: rows.length > 0,

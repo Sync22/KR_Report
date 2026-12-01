@@ -106,6 +106,11 @@ test("candidate evidence preserves stored cohort order and drives latest-date-on
     const now = new Date("2026-10-12T10:00:00+09:00");
     const beforeRead = statSync(databasePath);
     const directRegular = service.getCandidateEvidenceSnapshot("2026-10-12", 8, now);
+    const targetProgress = directRegular.rows.find((row) => row.stock_code === "000001").target_price_progress;
+    assert.equal(targetProgress.gap_available, true);
+    assert.equal(targetProgress.progress_available, false);
+    assert.equal(targetProgress.validation_notice, "mixed_price_basis_unverified");
+    assert.equal(targetProgress.hit_min_horizon_days, null);
     const directFallback = service.getCandidateEvidenceSnapshot("2026-10-08", 8, now);
     const regularRouteResponse = route.GET(new Request("http://next.local/api/candidate-evidence?date=2026-10-12&limit=999&ignored=1"));
     assert.equal(regularRouteResponse.status, 200);

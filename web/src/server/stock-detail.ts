@@ -6,6 +6,7 @@ import { dirname, resolve } from "node:path";
 
 import { isBusinessDate } from "../domain/daily.ts";
 import { withReadOnlyDatabase } from "./sqlite.ts";
+import { evaluateTargetObservation } from "./target-observation.ts";
 
 type DbRow = Record<string, unknown>;
 type SummaryRow = {
@@ -51,6 +52,7 @@ type ReportRow = {
   stock_name: string;
   broker_name: string;
   published_at: string;
+  collected_at: string | null;
   target_price_value: number;
 };
 type NewsRow = {
@@ -223,13 +225,6 @@ function targetProgress(
     notice: "선택 날짜의 저장 리포트 요약이 없어 목표가 도달 참고를 계산하지 않습니다.",
   };
   const targets = [summary.target_price_min, summary.target_price_max].filter((item): item is number => item !== null);
-  const marketSeries = database.prepare(`
-    SELECT business_date, stock_code, stock_name, market, close_price, change_percent,
-           high_price, volume, turnover, fetched_at, source
-    FROM stock_market_daily
-    WHERE business_date >= ? AND stock_code = ? AND source = ?
-    ORDER BY business_date ASC LIMIT 21
-  `).all(businessDate, stockCode, "krx") as unknown as MarketRow[];
   if (!summary.stock_code || !targets.length || !reference || reference.close_price === null) return {
     available: false, gap_available: false, progress_available: false,
     validation_available: false, validation_window_days: null,
@@ -257,45 +252,17 @@ function targetProgress(
   const progressNotice = baselinePrice < targetMin ? "baseline_below_target_range"
     : baselinePrice > targetMax ? "baseline_above_target_range" : "baseline_inside_target_range";
 
-  let validation: Record<string, unknown>;
-  if (progressNotice !== "baseline_below_target_range") {
-    validation = {
-      validation_available: false, validation_window_days: null,
-      max_progress_to_min_percent: null, max_progress_to_max_percent: null,
-      hit_min_horizon_days: null, hit_max_horizon_days: null,
-      validation_notice: progressNotice,
-    };
-  } else {
-    const observed = marketSeries.flatMap((item, index) => item.close_price === null ? [] : [{ item, index }]);
-    if (!observed.length) {
-      validation = {
-        validation_available: false, validation_window_days: null,
-        max_progress_to_min_percent: null, max_progress_to_max_percent: null,
-        hit_min_horizon_days: null, hit_max_horizon_days: null,
-        validation_notice: "missing_market_series",
-      };
-    } else {
-      const progressesMin = observed.map(({ item }) => percent(item.close_price! - baselinePrice, targetMin - baselinePrice)).filter((item): item is number => item !== null);
-      const progressesMax = observed.map(({ item }) => percent(item.close_price! - baselinePrice, targetMax - baselinePrice)).filter((item): item is number => item !== null);
-      const hitMin = observed.find(({ item }) => item.close_price! >= targetMin)?.index ?? null;
-      const hitMax = observed.find(({ item }) => item.close_price! >= targetMax)?.index ?? null;
-      validation = {
-        validation_available: !!(progressesMin.length || progressesMax.length || hitMin !== null || hitMax !== null),
-        validation_window_days: Math.max(...observed.map(({ index }) => index)),
-        max_progress_to_min_percent: progressesMin.length ? Math.max(...progressesMin) : null,
-        max_progress_to_max_percent: progressesMax.length ? Math.max(...progressesMax) : null,
-        hit_min_horizon_days: hitMin,
-        hit_max_horizon_days: hitMax,
-        validation_notice: "stored_window_only",
-      };
-    }
-  }
-
   return {
     available: !!(gaps.length || validProgress.length),
     gap_available: !!gaps.length,
     progress_available: !!validProgress.length,
-    ...validation,
+    validation_available: false,
+    validation_window_days: null,
+    max_progress_to_min_percent: null,
+    max_progress_to_max_percent: null,
+    hit_min_horizon_days: null,
+    hit_max_horizon_days: null,
+    validation_notice: progressNotice === "baseline_below_target_range" ? "mixed_price_basis_unverified" : progressNotice,
     policy: "range_only",
     baseline_date: businessDate,
     baseline_price: baselinePrice,
@@ -336,7 +303,7 @@ function targetRevisionSummary(current: number | null, previous: number | null, 
 
 function targetReportRows(database: DatabaseSync, businessDate: string, stockCode: string): ReportRow[] {
   return database.prepare(`
-    SELECT business_date, stock_name, broker_name, published_at, target_price_value
+    SELECT business_date, stock_name, broker_name, published_at, collected_at, target_price_value
     FROM reports
     WHERE stock_code = ? AND business_date <= ? AND target_price_value IS NOT NULL
     ORDER BY business_date DESC, published_at DESC, broker_name ASC
@@ -428,24 +395,38 @@ function targetJourney(database: DatabaseSync, rows: ReportRow[], businessDate: 
       SELECT business_date, stock_code, stock_name, market, close_price, change_percent,
              high_price, volume, turnover, fetched_at, source
       FROM stock_market_daily
-      WHERE business_date >= ? AND stock_code = ? AND source = ?
+      WHERE business_date >= ? AND business_date <= ? AND stock_code = ? AND source = ?
       ORDER BY business_date ASC LIMIT 120
-    `).all(row.business_date, stockCode, "krx") as unknown as MarketRow[];
-    let hitIndex: number | null = null;
-    let hitDate: string | null = null;
+    `).all(row.business_date, businessDate, stockCode, "krx") as unknown as MarketRow[];
+    const target = row.target_price_value;
+    const observation = evaluateTargetObservation({
+      mode: "RETROSPECTIVE_OUTCOME",
+      report_business_date: row.business_date,
+      report_published_at: row.published_at,
+      report_collected_at: row.collected_at,
+      publication_time_verified: false,
+      decision_as_of: null,
+      outcome_observed_until: businessDate,
+      target_price: target,
+      horizon_days: null,
+      prices: series.map((market) => ({
+        price_business_date: market.business_date,
+        price_fetched_at: market.fetched_at,
+        high_price: market.high_price,
+        close_price: market.close_price,
+      })),
+    });
     const observed: number[] = [];
     let latestClose: number | null = null;
-    series.forEach((market, marketIndex) => {
+    series.forEach((market) => {
       if (market.close_price !== null) latestClose = market.close_price;
       const price = market.high_price ?? market.close_price;
-      if (price === null) return;
-      observed.push(price);
-      if (hitIndex === null && price >= row.target_price_value) {
-        hitIndex = marketIndex;
-        hitDate = market.business_date;
-      }
+      if (price !== null) observed.push(price);
     });
-    const target = row.target_price_value;
+    const verifiedHit = observation.status === "HIT" && observation.evidence_level === "VERIFIED";
+    const status = verifiedHit ? "hit" : observation.status === "OBSERVING" ||
+      (observation.status === "INSUFFICIENT_DATA" && observation.observed_through !== null)
+      ? "in_progress" : "no_market_data";
     return {
       report_date: row.business_date,
       broker_name: row.broker_name,
@@ -453,12 +434,15 @@ function targetJourney(database: DatabaseSync, rows: ReportRow[], businessDate: 
       target_price_value: target,
       target_price_display: formatTargetRange(target, target),
       revision_direction_label: directionLabel,
-      status: !observed.length ? "no_market_data" : hitIndex !== null ? "hit" : "in_progress",
-      hit_date: hitDate,
-      hit_trading_days: hitIndex,
-      current_attainment_percent: latestClose !== null && target ? roundHalfEven(latestClose / target * 100, 1) : null,
-      max_attainment_percent: observed.length && target ? roundHalfEven(Math.max(...observed) / target * 100, 1) : null,
-      observed_through: series.at(-1)?.business_date ?? null,
+      status,
+      hit_date: verifiedHit ? observation.first_hit_date : null,
+      hit_trading_days: verifiedHit ? observation.hit_trading_days : null,
+      current_attainment_percent: observation.evidence_level === "VERIFIED" && latestClose !== null && target
+        ? roundHalfEven(latestClose / target * 100, 1) : null,
+      max_attainment_percent: observation.evidence_level === "VERIFIED" && observed.length && target
+        ? roundHalfEven(Math.max(...observed) / target * 100, 1) : null,
+      observed_through: observation.observed_through ?? series.at(-1)?.business_date ?? null,
+      observation,
     };
   });
   return {
