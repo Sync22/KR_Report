@@ -8,6 +8,7 @@ from email.utils import parsedate_to_datetime
 from http import HTTPStatus
 from threading import Lock
 from time import monotonic
+from typing import TypeVar
 from zoneinfo import ZoneInfo
 
 from stock_monitor.fetch import toss_openapi
@@ -16,6 +17,7 @@ from stock_monitor.fetch import toss_openapi
 INVESTOR_RANKING_CANDIDATE_LIMIT = 10
 _INVESTOR_LABELS = {"foreigner": "외국인", "institution": "기관", "individual": "개인"}
 _SEOUL = ZoneInfo("Asia/Seoul")
+_LookupResult = TypeVar("_LookupResult")
 
 
 class InvestorRankingsUnavailable(RuntimeError):
@@ -52,19 +54,62 @@ class TossInvestorRankingsLookup:
         self._token: toss_openapi.TossAccessToken | None = None
         self._issuance_attempted = False
         self._token_expires_at = 0.0
-        self._next_lookup_at = 0.0
+        self._rate_group_next_lookup_at = {"RANKING": 0.0, "STOCK_TRADING_TREND": 0.0}
+        self._next_token_issue_at = 0.0
 
     def __call__(self) -> dict[str, toss_openapi.TossInvestorRanking]:
+        return self._lookup("RANKING", self._fetch_investor_rankings)
+
+    def program_trades(self, symbol: str, until: date) -> tuple[toss_openapi.TossProgramTradeRecord, ...]:
+        if not toss_openapi.is_toss_program_trade_symbol(symbol):
+            raise ValueError("Toss program trades require a six-character Korean stock code.")
+        if not isinstance(until, date) or isinstance(until, datetime):
+            raise ValueError("Toss program trades require a report date.")
+        return self._lookup(
+            "STOCK_TRADING_TREND",
+            lambda access_token: self._fetch_program_trades(access_token, symbol=symbol, until=until),
+        )
+
+    def _fetch_investor_rankings(self, access_token: str):
+        return toss_openapi.fetch_toss_investor_rankings(
+            base_url=self._config.base_url,
+            access_token=access_token,
+            timeout_seconds=self._timeout,
+            live_enabled=True,
+            urlopen=self._urlopen,
+        )
+
+    def _fetch_program_trades(self, access_token: str, *, symbol: str, until: date):
+        try:
+            return toss_openapi.fetch_toss_program_trades(
+                base_url=self._config.base_url,
+                access_token=access_token,
+                symbol=symbol,
+                until=until,
+                timeout_seconds=self._timeout,
+                live_enabled=True,
+                urlopen=self._urlopen,
+            )
+        except (toss_openapi.TossOpenApiParseError, toss_openapi.TossOpenApiValidationError):
+            raise InvestorRankingsUnavailable("toss_invalid_response", HTTPStatus.BAD_GATEWAY) from None
+
+    def _lookup(self, rate_group: str, lookup: Callable[[str], _LookupResult]) -> _LookupResult:
         if not self._lock.acquire(blocking=False):
             raise InvestorRankingsUnavailable("toss_lookup_busy", HTTPStatus.TOO_MANY_REQUESTS)
         try:
             now = self._clock()
-            if now < self._next_lookup_at:
+            next_lookup_at = self._rate_group_next_lookup_at[rate_group]
+            if now < next_lookup_at:
                 raise InvestorRankingsUnavailable(
                     "toss_rate_limited", HTTPStatus.TOO_MANY_REQUESTS,
-                    retry_after=math.ceil(self._next_lookup_at - now),
+                    retry_after=math.ceil(next_lookup_at - now),
                 )
-            self._next_lookup_at = now + 1
+            self._rate_group_next_lookup_at[rate_group] = now + 1
+            if self._token is None and now < self._next_token_issue_at:
+                raise InvestorRankingsUnavailable(
+                    "toss_rate_limited", HTTPStatus.TOO_MANY_REQUESTS,
+                    retry_after=math.ceil(self._next_token_issue_at - now),
+                )
             if not self._issuance_attempted:
                 # Issuance may have succeeded even if the response was lost.
                 self._issuance_attempted = True
@@ -80,13 +125,7 @@ class TossInvestorRankingsLookup:
                 self._token_expires_at = now + self._token.expires_in
             if self._token is None or self._clock() >= self._token_expires_at:
                 raise InvestorRankingsUnavailable("toss_authentication_failed", HTTPStatus.BAD_GATEWAY)
-            return toss_openapi.fetch_toss_investor_rankings(
-                base_url=self._config.base_url,
-                access_token=self._token.access_token,
-                timeout_seconds=self._timeout,
-                live_enabled=True,
-                urlopen=self._urlopen,
-            )
+            return lookup(self._token.access_token)
         except toss_openapi.TossOpenApiHttpError as exc:
             if exc.status_code == 401:
                 self._token = None
@@ -98,7 +137,9 @@ class TossInvestorRankingsLookup:
                     # A rate-limit rejection can be retried on the next eligible click.
                     self._issuance_attempted = False
                 delay = _retry_delay(exc.retry_after)
-                self._next_lookup_at = self._clock() + delay
+                if self._token is None:
+                    self._next_token_issue_at = self._clock() + delay
+                self._rate_group_next_lookup_at[rate_group] = self._clock() + delay
                 raise InvestorRankingsUnavailable(
                     "toss_rate_limited", HTTPStatus.TOO_MANY_REQUESTS, retry_after=delay,
                 ) from None

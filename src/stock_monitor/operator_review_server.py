@@ -13,12 +13,15 @@ from typing import Iterator, NoReturn
 from urllib.parse import parse_qs, urlencode, urlsplit, urlunsplit
 
 from stock_monitor.db.repository import StockMonitorRepository
+from stock_monitor.fetch.toss_openapi import is_toss_program_trade_symbol
 from stock_monitor.operator_investor_rankings import (
     INVESTOR_RANKING_CANDIDATE_LIMIT,
     InvestorRankingsUnavailable,
     TossInvestorRankingsLookup,
     build_investor_rankings_projection,
 )
+from stock_monitor.operator_program_trades import lookup_program_trade_timeline, program_trade_state
+from stock_monitor.operator_program_trades_ui import PROGRAM_TRADES_HTML, PROGRAM_TRADES_SCRIPT, PROGRAM_TRADES_STYLE
 
 
 DEFAULT_OPERATOR_REVIEW_HOST = "127.0.0.1"
@@ -27,6 +30,7 @@ DEFAULT_NEWBBY_BASE_URL = "http://127.0.0.1:8734"
 OPERATOR_REVIEW_PAGE_PATH = "/"
 OPERATOR_REVIEW_API_PATH = "/api/operator-review"
 OPERATOR_INVESTOR_RANKINGS_API_PATH = f"{OPERATOR_REVIEW_API_PATH}/investor-rankings"
+OPERATOR_PROGRAM_TRADES_API_PATH = f"{OPERATOR_REVIEW_API_PATH}/program-trades"
 _STOCK_CODE_PATTERN = re.compile(r"^[0-9]{6}$")
 _DATE_PATTERN = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
 
@@ -98,9 +102,11 @@ def build_operator_review_payload(
     business_date: date,
     *,
     newbby_base_url: str = DEFAULT_NEWBBY_BASE_URL,
+    include_program_trade_candidates: bool = False,
 ) -> dict[str, object]:
-    if not repository.list_daily_summaries(business_date):
-        return {
+    summaries = repository.list_daily_summaries(business_date)
+    if not summaries:
+        payload = {
             "surface": "operator-review",
             "business_date": business_date.isoformat(),
             "source": "selected_date_main_snapshot",
@@ -114,6 +120,9 @@ def build_operator_review_payload(
             "candidates": [],
             "empty_state": "선택 날짜의 저장된 후보 요약이 없습니다. 이 화면에서는 요약을 재생성하지 않습니다.",
         }
+        if include_program_trade_candidates:
+            payload["program_trade_candidates"] = []
+        return payload
 
     # Use the same selected-date builder as Main without invoking its broader
     # daily summary path, which may repair missing opening-context summaries.
@@ -123,7 +132,7 @@ def build_operator_review_payload(
         config,
         repository,
         business_date=business_date,
-        limit=2,
+        limit=INVESTOR_RANKING_CANDIDATE_LIMIT if include_program_trade_candidates else 2,
     )
     rows = candidate_snapshot.get("rows") if isinstance(candidate_snapshot, dict) else []
     candidates = []
@@ -239,7 +248,7 @@ def build_operator_review_payload(
             }
         )
 
-    return {
+    payload = {
         "surface": "operator-review",
         "business_date": business_date.isoformat(),
         "source": "selected_date_main_snapshot",
@@ -253,6 +262,11 @@ def build_operator_review_payload(
         "candidates": candidates,
         "empty_state": None if candidates else "선택한 날짜의 저장된 메인 후보가 없습니다.",
     }
+    if include_program_trade_candidates:
+        payload["program_trade_candidates"] = _domestic_report_candidates(
+            _project_stored_report_candidates(rows, summaries, business_date)
+        )
+    return payload
 
 
 def _reference_projection(value: dict, *, source: str, business_date: date) -> dict[str, object]:
@@ -314,33 +328,41 @@ def build_operator_review_snapshot(
     business_date: date,
     *,
     newbby_base_url: str = DEFAULT_NEWBBY_BASE_URL,
+    include_program_trade_candidates: bool = False,
 ) -> dict[str, object]:
     repository = _ReadOnlyStockMonitorRepository(config.db_path, timezone=config.timezone)
-    return build_operator_review_payload(
-        config,
-        repository,
-        business_date,
-        newbby_base_url=newbby_base_url,
-    )
+    with repository.read_session():
+        return build_operator_review_payload(
+            config,
+            repository,
+            business_date,
+            newbby_base_url=newbby_base_url,
+            include_program_trade_candidates=include_program_trade_candidates,
+        )
 
 
-def _build_investor_rankings_candidates(config, business_date: date) -> list[dict[str, object]]:
+def _build_stored_report_candidates(config, business_date: date) -> list[dict[str, object]]:
     from stock_monitor.cli import build_web_view_candidate_evidence_snapshot
 
     repository = _ReadOnlyStockMonitorRepository(config.db_path, timezone=config.timezone)
     with repository.read_session():
-        summaries = {item.stock_code: item for item in repository.list_daily_summaries(business_date)}
+        summaries = repository.list_daily_summaries(business_date)
         if not summaries:
             return []
         snapshot = build_web_view_candidate_evidence_snapshot(
             config, repository, business_date=business_date, limit=INVESTOR_RANKING_CANDIDATE_LIMIT,
         )
 
+    return _project_stored_report_candidates(snapshot["rows"], summaries, business_date)
+
+
+def _project_stored_report_candidates(rows, summaries, business_date: date) -> list[dict[str, object]]:
+    summary_by_code = {item.stock_code: item for item in summaries}
     candidates = []
     seen = set()
-    for row in snapshot["rows"][:INVESTOR_RANKING_CANDIDATE_LIMIT]:
+    for row in rows[:INVESTOR_RANKING_CANDIDATE_LIMIT]:
         code = row["stock_code"]
-        summary = summaries.get(code)
+        summary = summary_by_code.get(code)
         if summary is None or code in seen:
             continue
         seen.add(code)
@@ -366,10 +388,13 @@ def _build_investor_rankings_candidates(config, business_date: date) -> list[dic
 
 
 def render_operator_review_html(
-    default_date: str | None = None, *, investor_rankings_enabled: bool = False,
+    default_date: str | None = None,
+    *,
+    investor_rankings_enabled: bool = False,
+    program_trades_enabled: bool = False,
 ) -> str:
     safe_default_date = escape(default_date or "", quote=True)
-    return """<!doctype html>
+    template = """<!doctype html>
 <html lang="ko">
 <head>
   <meta charset="utf-8">
@@ -402,6 +427,7 @@ def render_operator_review_html(
     #investor-review button:disabled { cursor: default; opacity: .65; }
     #investor-matches { padding-left: 24px; }
     #investor-matches > li { padding-block: 8px; border-top: 1px solid #34445a; }
+    __PROGRAM_TRADES_STYLE__
   </style>
 </head>
 <body>
@@ -425,6 +451,7 @@ def render_operator_review_html(
     <ul id="investor-sources" aria-label="투자자별 기준 시각"></ul>
     <ul id="investor-matches" aria-label="교차 일치 종목"></ul>
   </section>
+  __PROGRAM_TRADES_HTML__
   <script>
     const input = document.getElementById('business-date');
     const statusNode = document.getElementById('status');
@@ -500,7 +527,11 @@ def render_operator_review_html(
     }
 
     async function loadReview() {
-      if (!/^\\d{4}-\\d{2}-\\d{2}$/.test(selectedDate)) return;
+      if (!selectedDate || input.value !== selectedDate) {
+        window.setProgramTradeCandidates([], 'no-date');
+        statusNode.textContent = '저장된 기준일이 없습니다. 데이터를 수집하거나 기준일을 선택하세요.';
+        return;
+      }
       statusNode.textContent = `${selectedDate} 저장 근거를 읽는 중…`;
       try {
         const params = new URLSearchParams({date: selectedDate});
@@ -508,19 +539,22 @@ def render_operator_review_html(
           headers: {Accept: 'application/json'}
         });
         const payload = await response.json();
+        if (input.value !== selectedDate) return;
         if (!response.ok) throw new Error(payload.error || '저장 자료를 읽을 수 없습니다.');
+        window.setProgramTradeCandidates(payload.program_trade_candidates);
         cardsNode.replaceChildren();
         if (!payload.candidates.length) appendText(cardsNode, 'p', payload.empty_state, 'empty');
         else payload.candidates.forEach(candidate => cardsNode.appendChild(renderCandidate(candidate)));
         statusNode.textContent = `${payload.business_date} · ${payload.source} · 읽기 전용`;
       } catch (error) {
+        if (input.value !== selectedDate) return;
+        window.setProgramTradeCandidates([], 'unavailable');
         cardsNode.replaceChildren();
         statusNode.textContent = error.message || '저장 자료를 읽을 수 없습니다.';
+      } finally {
+        if (input.value !== selectedDate) statusNode.textContent = '변경한 기준일을 불러오세요.';
       }
     }
-    if (selectedDate) loadReview();
-    else statusNode.textContent = '저장된 기준일이 없습니다. 데이터를 수집하거나 기준일을 선택하세요.';
-
     const investorButton = document.getElementById('investor-lookup');
     const investorStatus = document.getElementById('investor-status');
     const investorSources = document.getElementById('investor-sources');
@@ -616,10 +650,18 @@ def render_operator_review_html(
         updateInvestorButton();
       }
     });
+    __PROGRAM_TRADES_SCRIPT__
+    loadReview();
   </script>
 </body>
-</html>""".replace("__DEFAULT_DATE__", safe_default_date).replace(
-        "__INVESTOR_ENABLED__", "true" if investor_rankings_enabled else "false",
+</html>"""
+    return (
+        template.replace("__DEFAULT_DATE__", safe_default_date)
+        .replace("__INVESTOR_ENABLED__", "true" if investor_rankings_enabled else "false")
+        .replace("__PROGRAM_TRADES_STYLE__", PROGRAM_TRADES_STYLE)
+        .replace("__PROGRAM_TRADES_HTML__", PROGRAM_TRADES_HTML)
+        .replace("__PROGRAM_TRADES_SCRIPT__", PROGRAM_TRADES_SCRIPT)
+        .replace("__PROGRAM_TRADES_ENABLED__", "true" if program_trades_enabled else "false")
     )
 
 
@@ -635,13 +677,23 @@ def _route_operator_review_request(
     newbby_base_url: str = DEFAULT_NEWBBY_BASE_URL,
     investor_rankings: TossInvestorRankingsLookup | None = None,
     investor_action: bool = False,
+    program_action: bool = False,
+    same_origin_fetch: bool = False,
 ) -> tuple[HTTPStatus, str, bytes]:
     if method != "GET":
         return _json_response(HTTPStatus.METHOD_NOT_ALLOWED, {"error": "method_not_allowed"})
     parsed = urlsplit(target)
+    lookup_actions = {
+        OPERATOR_INVESTOR_RANKINGS_API_PATH: investor_action,
+        OPERATOR_PROGRAM_TRADES_API_PATH: program_action,
+    }
+    if parsed.path in lookup_actions and (
+        not lookup_actions[parsed.path] or parsed.scheme or parsed.netloc or parsed.fragment
+    ):
+        return _json_response(HTTPStatus.FORBIDDEN, {"error": "explicit_loopback_action_required"})
+    if parsed.path == OPERATOR_PROGRAM_TRADES_API_PATH:
+        return _route_program_trades(parsed.query, config, investor_rankings)
     if parsed.path == OPERATOR_INVESTOR_RANKINGS_API_PATH:
-        if not investor_action or parsed.scheme or parsed.netloc or parsed.fragment:
-            return _json_response(HTTPStatus.FORBIDDEN, {"error": "explicit_loopback_action_required"})
         try:
             dates = parse_qs(parsed.query, keep_blank_values=True, max_num_fields=1)
         except ValueError:
@@ -653,7 +705,7 @@ def _route_operator_review_request(
             return _json_response(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "investor_rankings_disabled"})
         business_date = date.fromisoformat(date_values[0])
         try:
-            candidates = _build_investor_rankings_candidates(config, business_date)
+            candidates = _build_stored_report_candidates(config, business_date)
         except (OSError, sqlite3.Error, RuntimeError):
             return _json_response(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "stored_review_data_unavailable"})
         if not candidates:
@@ -683,7 +735,9 @@ def _route_operator_review_request(
             HTTPStatus.OK,
             "text/html; charset=utf-8",
             render_operator_review_html(
-                selected_date, investor_rankings_enabled=investor_rankings is not None,
+                selected_date,
+                investor_rankings_enabled=investor_rankings is not None,
+                program_trades_enabled=investor_rankings is not None,
             ).encode("utf-8"),
         )
     if parsed.path != OPERATOR_REVIEW_API_PATH:
@@ -698,10 +752,47 @@ def _route_operator_review_request(
             config,
             business_date,
             newbby_base_url=newbby_base_url,
+            include_program_trade_candidates=same_origin_fetch,
         )
     except (OSError, sqlite3.Error, RuntimeError):
         return _json_response(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "stored_review_data_unavailable"})
     return _json_response(HTTPStatus.OK, payload)
+
+
+def _domestic_report_candidates(candidates: list[dict[str, object]]) -> list[dict[str, object]]:
+    return [row for row in candidates if is_toss_program_trade_symbol(row["stock_code"])]
+
+
+def _route_program_trades(
+    query_string: str,
+    config,
+    lookup: TossInvestorRankingsLookup | None,
+) -> tuple[HTTPStatus, str, bytes]:
+    try:
+        query = parse_qs(query_string, keep_blank_values=True, strict_parsing=True, max_num_fields=2)
+    except ValueError:
+        query = {}
+    date_values = query.get("date", [])
+    symbols = query.get("symbol", [])
+    if (
+        set(query) != {"date", "symbol"}
+        or len(date_values) != 1 or not _valid_iso_date(date_values[0])
+        or len(symbols) != 1 or not is_toss_program_trade_symbol(symbols[0])
+    ):
+        return _json_response(HTTPStatus.BAD_REQUEST, program_trade_state("INVALID_REQUEST"))
+    business_date = date.fromisoformat(date_values[0])
+    symbol = symbols[0]
+    if lookup is None:
+        return _json_response(HTTPStatus.SERVICE_UNAVAILABLE, program_trade_state(
+            "DISABLED", business_date=business_date, symbol=symbol,
+        ))
+    try:
+        candidates = _domestic_report_candidates(_build_stored_report_candidates(config, business_date))
+    except (OSError, sqlite3.Error, RuntimeError):
+        return _json_response(HTTPStatus.SERVICE_UNAVAILABLE, program_trade_state(
+            "STORED_DATA_UNAVAILABLE", business_date=business_date, symbol=symbol,
+        ))
+    return _json_response(*lookup_program_trade_timeline(business_date, symbol, candidates, lookup.program_trades))
 
 
 def _valid_iso_date(value: str) -> bool:
@@ -750,27 +841,32 @@ def _make_operator_review_handler(
             self.end_headers()
             self.wfile.write(body)
 
-        def _is_investor_action(self) -> bool:
+        def _is_same_origin_fetch(self) -> bool:
             authority = f"{DEFAULT_OPERATOR_REVIEW_HOST}:{self.server.server_address[1]}"
             return (
                 self.client_address[0] == DEFAULT_OPERATOR_REVIEW_HOST
                 and self.headers.get_all("Host") == [authority]
                 and self.headers.get_all("Sec-Fetch-Site") == ["same-origin"]
-                and self.headers.get_all("X-Operator-Review-Action") == ["investor-rankings"]
                 and self.headers.get_all("Origin") in (None, [f"http://{authority}"])
-                and not any(name in self.headers for name in (
-                    "Forwarded", "X-Forwarded-For", "X-Forwarded-Host", "CF-Connecting-IP",
-                ))
+                and not any(
+                    name.lower().startswith("x-forwarded-")
+                    or name.lower() in {"forwarded", "cf-connecting-ip"}
+                    for name in self.headers
+                )
             )
 
         def do_GET(self) -> None:
+            same_origin_fetch = self._is_same_origin_fetch()
+            actions = self.headers.get_all("X-Operator-Review-Action")
             status, content_type, body = _route_operator_review_request(
                 "GET",
                 self.path,
                 config,
                 newbby_base_url=newbby_base_url,
                 investor_rankings=investor_rankings,
-                investor_action=self._is_investor_action(),
+                investor_action=same_origin_fetch and actions == ["investor-rankings"],
+                program_action=same_origin_fetch and actions == ["program-trades"],
+                same_origin_fetch=same_origin_fetch,
             )
             self._respond(status, content_type, body)
 
