@@ -13,14 +13,14 @@ import {
 } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
 import { execFileSync } from "node:child_process";
-import { join, resolve, sep } from "node:path";
+import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { DatabaseSync } from "node:sqlite";
 
 import { CANDIDATE_SELECTION_POLICY_VERSION } from "../src/domain/candidate-decision.ts";
 import { isBusinessDate } from "../src/domain/daily.ts";
 import { buildCandidateDecisionSourceFromDatabase } from "../src/server/candidate-evidence.ts";
-import { isVerifiedTradingBusinessDay } from "../src/server/observation-summary.ts";
+import { isTradingBusinessDay, isTradingCalendarDateSupported, isVerifiedTradingBusinessDay } from "../src/server/observation-summary.ts";
 import {
   readCandidateDecisionForTrigger,
   readCandidateDecision,
@@ -31,11 +31,6 @@ import {
 
 const projectRoot = resolve(fileURLToPath(new URL("../..", import.meta.url)));
 const SQLITE_TIMEOUT_MS = 10_000;
-
-function isSupportedMarketBusinessDate(value) {
-  const year = Number(value.slice(0, 4));
-  return isBusinessDate(value) && year >= 2024 && year <= 2026 && isVerifiedTradingBusinessDay(value);
-}
 
 export function parseCaptureArguments(argv) {
   const options = { db: null, ledger: null, date: null, phase: null, record: false, requireEvent: false, eventId: null };
@@ -84,10 +79,9 @@ export function parseCaptureArguments(argv) {
   const date = options.date ?? "";
   const dateYear = Number(date.slice(0, 4));
   const blockedCalendarRequest = options.record && options.requireEvent && isBusinessDate(date) && dateYear >= 2024;
-  const supportedDateShape = isSupportedMarketBusinessDate(date) || blockedCalendarRequest;
-  const closureOnlyDate = options.closedObservations.length > 0 && isSupportedMarketBusinessDate(date);
+  const supportedDateShape = isVerifiedTradingBusinessDay(date) || blockedCalendarRequest;
   if (!options.db || !options.ledger || !options.date || !options.phase ||
-      (!supportedDateShape && !closureOnlyDate) || !["INITIAL", "CLOSE"].includes(options.phase)) {
+      !supportedDateShape || !["INITIAL", "CLOSE"].includes(options.phase)) {
     throw new TypeError("Usage: capture-candidate-decision.mjs --db PATH --ledger PATH --date YYYY-MM-DD --phase INITIAL|CLOSE [--record --require-event --event-id ID] [--close-observation CODE --closure-reason TEXT]");
   }
   if (options.closedObservations.length && (!options.record || options.phase !== "CLOSE")) {
@@ -249,21 +243,27 @@ export function validateCapturedCandidateSource(source, phase, { detail, source:
     }
     return source;
   }
+  const coverage = String(sourceEvent.detail ?? "");
+  const targets = coverage.match(/(?:^|;\s*)candidate_targets=(\d+)(?=;|$)/);
+  const missing = coverage.match(/(?:^|;\s*)candidate_missing=(\d+)(?=;|$)/);
+  const targetCount = targets ? Number(targets[1]) : -1;
+  const missingCount = missing ? Number(missing[1]) : -1;
+  const supportedStocks = source.population.filter(({ stock_code }) => /^\d{6}$/.test(stock_code));
+  const coveredCount = supportedStocks.filter(({ receipts }) =>
+    receipts.some(({ reference }) => reference.startsWith("toss-baseline:")) &&
+    ["외국인", "기관"].every((group) => receipts.some(({ reference }) =>
+      reference.startsWith("toss-flow:") && reference.endsWith(":" + group)))).length;
+  if (targetCount !== supportedStocks.length || missingCount < 0 || missingCount > targetCount ||
+      coveredCount < targetCount - missingCount) {
+    throw new Error("CLOSE reassessment evidence no longer matches committed coverage");
+  }
   if (source.close_top2?.length) return source;
   if (summaryCount === 0 && !(initial?.origin === "CAPTURED" &&
       initial.data_completeness?.reports === "COMPLETE" &&
       initial.population.length === 0 && initial.excluded_missing_code_count === 0)) {
     throw new Error("An empty CLOSE population requires a verified same-day INITIAL record");
   }
-  const coverage = String(sourceEvent.detail ?? "");
-  const targets = coverage.match(/(?:^|;\s*)candidate_targets=(\d+)(?=;|$)/);
-  const missing = coverage.match(/(?:^|;\s*)candidate_missing=(\d+)(?=;|$)/);
-  const closeEvidenceMissing = source.population.some(({ receipts }) =>
-    !receipts.some(({ reference }) => reference.startsWith("toss-baseline:")) ||
-    !["외국인", "기관"].every((group) => receipts.some(({ reference }) =>
-      reference.startsWith("toss-flow:") && reference.endsWith(":" + group))));
-  if (!targets || Number(targets[1]) !== codedCount || !missing || Number(missing[1]) !== 0 ||
-      (codedCount > 0 && source.close_top2 === null) || closeEvidenceMissing) {
+  if (targetCount !== codedCount || missingCount !== 0 || (codedCount > 0 && source.close_top2 === null)) {
     throw new Error("CLOSE reassessment evidence is missing for an empty result");
   }
   return { ...source, close_top2: [] };
@@ -387,11 +387,13 @@ export async function captureCandidateDecision(argv) {
   if (options.help) return { help: "--db PATH --ledger PATH --date YYYY-MM-DD --phase INITIAL|CLOSE [--record --require-event --event-id ID] [--close-observation CODE --closure-reason TEXT]" };
   const databasePath = resolve(projectRoot, options.db);
   const ledgerPath = resolve(projectRoot, options.ledger);
-  if (ledgerPath === databasePath || ledgerPath.startsWith(`${resolve(databasePath, "..")}${sep}backups${sep}`)) {
+  const backupRelativePath = relative(resolve(databasePath, "..", "backups"), ledgerPath);
+  if (relative(databasePath, ledgerPath) === "" ||
+      (!isAbsolute(backupRelativePath) && backupRelativePath !== ".." && !backupRelativePath.startsWith(`..${sep}`))) {
     throw new Error("Decision ledger must be stored separately from the database and backups");
   }
   const developmentDatabase = resolve(projectRoot, "data/stock_monitor.db");
-  if (options.record && databasePath !== developmentDatabase) {
+  if (options.record && relative(developmentDatabase, databasePath) !== "") {
     throw new Error("CAPTURED decisions may only use the DESK development database");
   }
   if (!options.record && options.closedObservations.length) {
@@ -399,19 +401,6 @@ export async function captureCandidateDecision(argv) {
   }
   if (options.record && !options.requireEvent && !options.closedObservations.length) {
     throw new Error("A captured decision requires a completed producer readiness event");
-  }
-  if (options.record && !isSupportedMarketBusinessDate(options.date)) {
-    return withCandidateDecisionCaptureLock(ledgerPath, options.date, options.phase, () => {
-      const prior = readCandidateDecision(ledgerPath, options.date, options.phase);
-      if (prior?.origin === "CAPTURED") {
-        return { status: "existing", decision_id: prior.decision_id, capture_outcome: prior.capture_outcome ?? null };
-      }
-      const attemptId = randomUUID();
-      const outcome = writeCaptureAttempt(ledgerPath, options.date, options.phase, options.eventId, "BLOCKED_CALENDAR", attemptId, {
-        reason: "2027 and later trading calendars are not approved for captured decisions.",
-      });
-      return { status: "blocked", outcome, business_date: options.date, phase: options.phase };
-    });
   }
   if (options.closedObservations.length && !options.requireEvent) {
     const receivedAt = new Date().toISOString();
@@ -424,10 +413,29 @@ export async function captureCandidateDecision(argv) {
     return { origin: "CAPTURED", business_date: options.date, phase: "CLOSE", closures };
   }
 
-  const result = await withCandidateDecisionCaptureLock(ledgerPath, options.date, options.phase, async () => {
+  return withCandidateDecisionCaptureLock(ledgerPath, options.date, options.phase, async () => {
     const attemptId = options.record ? randomUUID() : null;
     if (options.record) writeCaptureAttempt(ledgerPath, options.date, options.phase, options.eventId, "RUNNING", attemptId);
+    let published = false;
     try {
+      if (options.requireEvent) {
+        const sameTrigger = readCandidateDecisionForTrigger(ledgerPath, options.date, options.phase, options.eventId);
+        if (sameTrigger) {
+          published = true;
+          writeCaptureAttempt(ledgerPath, options.date, options.phase, options.eventId, sameTrigger.capture_outcome ?? "COMPLETE", attemptId, {
+            decision_id: sameTrigger.decision_id, trigger_event_id: options.eventId,
+          });
+          return { status: "existing", decision_id: sameTrigger.decision_id, capture_outcome: sameTrigger.capture_outcome ?? null };
+        }
+        if (!isTradingBusinessDay(options.date)) {
+          const outcome = writeCaptureAttempt(ledgerPath, options.date, options.phase, options.eventId, "BLOCKED_CALENDAR", attemptId, {
+            reason: isTradingCalendarDateSupported(options.date)
+              ? "Date is a weekend or a market closure."
+              : "Trading calendar year is unapproved.",
+          });
+          return { status: "blocked", outcome, business_date: options.date, phase: options.phase };
+        }
+      }
       const { db, capturedAt } = openCandidateDecisionSnapshot(databasePath, { requireWal: options.record });
       let source;
       let eventReference = null;
@@ -437,7 +445,6 @@ export async function captureCandidateDecision(argv) {
       let triggerDetail = null;
       let initial = null;
       let skippedDecision = null;
-      let skipStatus = "";
       try {
         if (options.record && kstDate(capturedAt) !== options.date) {
           throw new Error("A CAPTURED decision must use today's KST business date");
@@ -453,17 +460,8 @@ export async function captureCandidateDecision(argv) {
             triggerDetail = events.detail ?? null;
             decisionAsOf = events.trigger.event_time;
             eventReference = events.source;
-            const sameTrigger = readCandidateDecisionForTrigger(ledgerPath, options.date, options.phase, options.eventId);
-            if (sameTrigger) {
-              skippedDecision = sameTrigger;
-              skipStatus = "existing";
-            } else {
-              const prior = readCandidateDecision(ledgerPath, options.date, options.phase);
-              if (prior?.origin === "CAPTURED") {
-                skippedDecision = prior;
-                skipStatus = "skipped";
-              }
-            }
+            const prior = readCandidateDecision(ledgerPath, options.date, options.phase);
+            if (prior?.origin === "CAPTURED") skippedDecision = prior;
           }
           if (!skippedDecision) {
             if (events) assertSummariesMatchTrigger(db, options.date, events);
@@ -491,7 +489,7 @@ export async function captureCandidateDecision(argv) {
           options.date,
           options.phase,
           options.eventId,
-          skipStatus === "existing" ? skippedDecision.capture_outcome ?? "COMPLETE" : "SKIPPED_ALREADY_CAPTURED",
+          "SKIPPED_ALREADY_CAPTURED",
           attemptId,
           {
             decision_id: skippedDecision.decision_id,
@@ -499,7 +497,7 @@ export async function captureCandidateDecision(argv) {
           },
         );
         return {
-          status: skipStatus,
+          status: "skipped",
           decision_id: skippedDecision.decision_id,
           capture_outcome: skippedDecision.capture_outcome ?? null,
         };
@@ -546,6 +544,7 @@ export async function captureCandidateDecision(argv) {
         ...comparison,
       });
       const write = writeCandidateDecision(ledgerPath, sealed);
+      published = true;
       const captured = {
         ...write,
         origin: sealed.origin,
@@ -576,7 +575,7 @@ export async function captureCandidateDecision(argv) {
       );
       return captured;
     } catch (error) {
-      if (options.record) writeCaptureAttempt(
+      if (options.record && !published) writeCaptureAttempt(
         ledgerPath,
         options.date,
         options.phase,
@@ -588,11 +587,11 @@ export async function captureCandidateDecision(argv) {
       throw error;
     }
   });
-  return result;
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
   try {
+    if (process.argv.includes("--require-event")) process.stderr.write(`Candidate capture worker started (pid=${process.pid}).\n`);
     const result = await captureCandidateDecision(process.argv.slice(2));
     if (result.help) process.stdout.write(`${result.help}\n`);
     else process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);

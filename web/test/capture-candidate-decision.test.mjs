@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
-import { DatabaseSync } from "node:sqlite";
-import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
+import { spawn, spawnSync } from "node:child_process";
+import { backup, DatabaseSync } from "node:sqlite";
+import { cpSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { once } from "node:events";
 import os from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
 
@@ -17,7 +17,7 @@ import {
   withCandidateDecisionCaptureLock,
   writeCaptureAttempt,
 } from "../scripts/capture-candidate-decision.mjs";
-import { readCandidateDecision, readCandidateDecisionForTrigger, sealCandidateDecision, writeCandidateDecision } from "../src/server/candidate-decision-ledger.ts";
+import { readCandidateDecision, readCandidateDecisionForTrigger, readCandidateDecisionTimeline, sealCandidateDecision, writeCandidateDecision } from "../src/server/candidate-decision-ledger.ts";
 
 const valid = ["--db", "data/stock_monitor.db", "--ledger", ".candidate-decisions", "--date", "2026-12-02", "--phase", "INITIAL"];
 
@@ -89,6 +89,9 @@ test("CLOSE preserves a verified zero but rejects unavailable reassessment", () 
   const partial = { ...calculated, top2: ["000001"], close_top2: ["000001"] };
   assert.deepEqual(validateCapturedCandidateSource(partial, "CLOSE",
     { ...complete, source: { detail: "candidate_targets=1; candidate_missing=1" } }), partial);
+  assert.throws(() => validateCapturedCandidateSource({
+    ...partial, population: [{ stock_code: "000001", receipts: population[0].receipts.slice(0, 2) }],
+  }, "CLOSE", complete), /committed coverage/i);
 });
 
 test("capture CLI requires explicit database, ledger, date and phase", () => {
@@ -124,6 +127,35 @@ test("record capture refuses a non-development database before opening it", asyn
   await assert.rejects(() => captureCandidateDecision([
     "--db", "data/not-development.db", "--ledger", ".candidate-decisions", "--date", "2026-12-02", "--phase", "INITIAL", "--record",
   ]), /DESK development database/);
+});
+
+test("worker records explicit calendar blocks before opening the DB", async () => {
+  const ledger = mkdtempSync(join(os.tmpdir(), "candidate-calendar-"));
+  const previous = process.env.STOCK_MONITOR_HOLIDAYS;
+  process.env.STOCK_MONITOR_HOLIDAYS = "2026-12-02,2027-01-04";
+  try {
+    for (const [date, message] of [["2026-12-02", /market closure/], ["2027-01-05", /year is unapproved/]]) {
+      const result = await captureCandidateDecision([
+        "--db", "data/stock_monitor.db", "--ledger", ledger, "--date", date,
+        "--phase", "INITIAL", "--record", "--require-event", "--event-id", "1",
+      ]);
+      assert.equal(result.outcome.status, "BLOCKED_CALENDAR");
+      assert.match(result.outcome.reason, message);
+    }
+    const sealed = capturedDecision();
+    const { path } = writeCandidateDecision(ledger, sealed);
+    const stored = readFileSync(path, "utf8");
+    const retry = await captureCandidateDecision([
+      "--db", "data/stock_monitor.db", "--ledger", ledger, "--date", sealed.business_date,
+      "--phase", sealed.phase, "--record", "--require-event", "--event-id", "7",
+    ]);
+    assert.equal(retry.status, "existing");
+    assert.equal(readFileSync(path, "utf8"), stored);
+  } finally {
+    if (previous === undefined) delete process.env.STOCK_MONITOR_HOLIDAYS;
+    else process.env.STOCK_MONITOR_HOLIDAYS = previous;
+    rmSync(ledger, { recursive: true, force: true });
+  }
 });
 
 test("capture pins committed WAL rows without blocking a concurrent writer", () => {
@@ -241,40 +273,99 @@ test("empty INITIAL and CLOSE remain separate and idempotent when the ledger is 
   }
 });
 
-test("concurrent duplicate dispatches publish one captured decision", async () => {
-  const root = mkdtempSync(join(os.tmpdir(), "candidate-capture-once-"));
+test("real Node workers persist success, failure and independent phase outcomes", async () => {
+  const webRoot = fileURLToPath(new URL("..", import.meta.url));
+  const root = mkdtempSync(join(webRoot, ".candidate-worker-"));
   const ledger = join(root, "ledger");
-  const buildCountPath = join(root, "build-count.txt");
-  const captureScript = new URL("../scripts/capture-candidate-decision.mjs", import.meta.url).href;
-  const ledgerScript = new URL("../src/server/candidate-decision-ledger.ts", import.meta.url).href;
-  const childCode = `
-    import { withCandidateDecisionCaptureLock } from ${JSON.stringify(captureScript)};
-    import { writeCandidateDecision } from ${JSON.stringify(ledgerScript)};
-    import { readCandidateDecision } from ${JSON.stringify(ledgerScript)};
-    import { writeFileSync } from "node:fs";
-    const [decisionText, ledgerRoot, buildCountPath] = process.argv.slice(1);
-    await withCandidateDecisionCaptureLock(ledgerRoot, "2026-12-02", "INITIAL", async () => {
-      if (readCandidateDecision(ledgerRoot, "2026-12-02", "INITIAL")?.origin === "CAPTURED") return;
-      writeFileSync(buildCountPath, "build\\n", { flag: "a" });
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100);
-      return writeCandidateDecision(ledgerRoot, JSON.parse(decisionText));
-    });
-  `;
-  const runChild = async () => {
+  const date = "2026-12-02";
+  const script = join(root, "web", "scripts", "capture-candidate-decision.mjs");
+  const dbPath = join(root, "data", "stock_monitor.db");
+  const frozenTime = "data:text/javascript," + encodeURIComponent(`
+    import { mock } from "node:test";
+    mock.timers.enable({ apis: ["Date"], now: new Date("2026-12-02T21:00:00+09:00") });
+  `);
+  const runWorker = async (phase, eventId) => {
     const child = spawn(process.execPath, [
-      "--conditions=react-server", "--experimental-strip-types", "--input-type=module", "-e", childCode,
-      JSON.stringify(capturedDecision()), ledger, buildCountPath,
-    ], { cwd: fileURLToPath(new URL("..", import.meta.url)), stdio: ["ignore", "ignore", "pipe"] });
-    const errors = [];
-    child.stderr.setEncoding("utf8");
-    child.stderr.on("data", (chunk) => errors.push(chunk));
-    const [exitCode] = await once(child, "exit");
-    assert.equal(exitCode, 0, errors.join(""));
+      "--conditions=react-server", "--experimental-strip-types", "--import", frozenTime, script,
+      "--db", dbPath, "--ledger", ledger, "--date", date, "--phase", phase, "--record", "--require-event", "--event-id", String(eventId),
+    ], { cwd: root, stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, STOCK_MONITOR_HOLIDAYS: "" } });
+    let output = "";
+    let errors = "";
+    child.stdout.setEncoding("utf8").on("data", (chunk) => { output += chunk; });
+    child.stderr.setEncoding("utf8").on("data", (chunk) => { errors += chunk; });
+    const [exitCode] = await once(child, "close");
+    assert.match(errors, /capture worker started/);
+    return { exitCode, errors, result: output ? JSON.parse(output) : null };
   };
+  const receipt = (phase, id) => JSON.parse(readFileSync(join(ledger, ".attempts", date, phase, `${id}.json`), "utf8"));
   try {
-    await Promise.all([runChild(), runChild()]);
-    assert.equal(readFileSync(buildCountPath, "utf8"), "build\n");
-    assert.equal(readdirSync(join(ledger, "2026-12-02", "INITIAL")).length, 1);
+    mkdirSync(resolve(script, ".."), { recursive: true });
+    cpSync(join(webRoot, "scripts", "capture-candidate-decision.mjs"), script);
+    cpSync(join(webRoot, "src"), join(root, "web", "src"), { recursive: true });
+    const python = spawnSync("python", ["-c", `
+from pathlib import Path
+import sys
+from stock_monitor.db.repository import StockMonitorRepository
+repository = StockMonitorRepository(Path(sys.argv[1]))
+repository.initialize()
+repository.enable_wal_mode()
+`, dbPath], { env: { ...process.env, PYTHONPATH: resolve(webRoot, "..", "src") }, encoding: "utf8" });
+    assert.equal(python.status, 0, python.error?.message ?? python.stderr);
+    const producer = new DatabaseSync(dbPath);
+    try {
+      const insert = producer.prepare("INSERT INTO operation_events (id, event_time, component, event_type, status, business_date, detail) VALUES (?, ?, ?, ?, ?, ?, ?)");
+      const token = "d".repeat(32);
+      const pollAt = date + "T09:00:00+09:00";
+      const closeAt = date + "T20:06:00+09:00";
+      insert.run(1, pollAt, "poll", "manual-poll", "success", date, `candidate_capture_token=${token}; empty_population_confirmed=1`);
+      insert.run(2, date + "T09:00:01+09:00", "poll", "candidate-decision-ready", "success", date, JSON.stringify({
+        source_event_id: 1, source_event_time: pollAt, source_status: "success", source_capture_token: token,
+        api_item_parse_errors: 0, summary_count: 0, empty_population_confirmed: true, api_response_unverified: false,
+      }));
+      insert.run(3, closeAt, "toss-market-context", "capture", "partial", date, "candidate_targets=0; candidate_missing=0");
+      for (const eventId of [4, 5]) {
+        insert.run(eventId, date + "T20:06:01+09:00", "candidate-decision", "capture-ready", "success", date, JSON.stringify({
+          source_event_id: 3, source_event_time: closeAt, source_status: "partial", summary_count: 0,
+        }));
+      }
+      const missing = await runWorker("INITIAL", 99);
+      assert.equal(missing.exitCode, 1);
+      assert.match(receipt("INITIAL", 99).error, /readiness event is missing/);
+      assert.equal(receipt("INITIAL", 99).status, "FAILED");
+
+      const duplicate = await Promise.all([runWorker("INITIAL", 2), runWorker("INITIAL", 2)]);
+      for (const worker of duplicate) assert.equal(worker.exitCode, 0, worker.errors);
+      assert.deepEqual(duplicate.map(({ result }) => result.status).sort(), ["existing", "written"]);
+      assert.equal(receipt("INITIAL", 2).status, "COMPLETE");
+      assert.deepEqual(readCandidateDecision(ledger, date, "INITIAL").top2, []);
+      assert.equal(readdirSync(join(ledger, date, "INITIAL")).length, 1);
+
+      const different = await Promise.all([runWorker("CLOSE", 4), runWorker("CLOSE", 5)]);
+      for (const worker of different) assert.equal(worker.exitCode, 0, worker.errors);
+      assert.deepEqual(different.map(({ result }) => result.status).sort(), ["skipped", "written"]);
+      assert.deepEqual([receipt("CLOSE", 4).status, receipt("CLOSE", 5).status].sort(), ["PARTIAL", "SKIPPED_ALREADY_CAPTURED"]);
+      assert.deepEqual(readCandidateDecision(ledger, date, "CLOSE").close_top2, []);
+      assert.equal(readdirSync(join(ledger, date, "CLOSE")).length, 1);
+
+      const restoredDatabase = join(root, "restored.db");
+      const restoredLedger = join(root, "restored-ledger");
+      await backup(producer, restoredDatabase);
+      cpSync(ledger, restoredLedger, { recursive: true });
+      const restored = openCandidateDecisionSnapshot(restoredDatabase, { requireWal: false });
+      try {
+        const [day] = readCandidateDecisionTimeline(restoredLedger, date);
+        assert.deepEqual(day, readCandidateDecisionTimeline(ledger, date)[0]);
+        for (const decision of [day.initial, day.close]) {
+          const trigger = decision.capture_trigger_event_reference;
+          assert.equal(restored.db.prepare("SELECT event_time FROM operation_events WHERE id = ?")
+            .get(trigger.event_id).event_time, trigger.event_time);
+        }
+      } finally {
+        restored.db.close();
+      }
+    } finally {
+      producer.close();
+    }
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -289,38 +380,54 @@ test("a retry after publish returns the existing record without rebuilding", asy
       throw new Error("interrupted after publish");
     }), /interrupted after publish/);
 
-    let builds = 0;
-    const result = await withCandidateDecisionCaptureLock(ledger, "2026-12-02", "INITIAL", async () => {
-      if (readCandidateDecision(ledger, "2026-12-02", "INITIAL")?.origin === "CAPTURED") return { status: "existing" };
-      builds += 1;
-      throw new Error("existing decision must be returned");
-    });
+    writeCaptureAttempt(ledger, "2026-12-02", "INITIAL", 7, "RUNNING", "interrupted-attempt");
+    const result = await captureCandidateDecision([
+      "--db", "data/stock_monitor.db", "--ledger", ledger, "--date", "2026-12-02", "--phase", "INITIAL",
+      "--record", "--require-event", "--event-id", "7",
+    ]);
     assert.equal(result.status, "existing");
-    assert.equal(builds, 0);
+    const receipt = JSON.parse(readFileSync(join(ledger, ".attempts", "2026-12-02", "INITIAL", "7.json"), "utf8"));
+    assert.equal(receipt.status, "COMPLETE");
+    assert.equal(receipt.previous_status, "INTERRUPTED");
+    assert.equal(receipt.decision_id, capturedDecision().decision_id);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
 });
 
-test("capture recovers its phase lock after a worker process exits", async () => {
+test("forced termination leaves a RUNNING receipt and releases the phase lock", { timeout: 5000 }, async () => {
   const root = mkdtempSync(join(os.tmpdir(), "candidate-capture-crash-"));
   const ledger = join(root, "ledger");
   const captureScript = new URL("../scripts/capture-candidate-decision.mjs", import.meta.url).href;
   const childCode = `
-    import { withCandidateDecisionCaptureLock } from ${JSON.stringify(captureScript)};
+    import { withCandidateDecisionCaptureLock, writeCaptureAttempt } from ${JSON.stringify(captureScript)};
     const [ledgerRoot] = process.argv.slice(1);
-    await withCandidateDecisionCaptureLock(ledgerRoot, "2026-12-02", "INITIAL", async () => process.exit(17));
+    await withCandidateDecisionCaptureLock(ledgerRoot, "2026-12-02", "INITIAL", async () => {
+      writeCaptureAttempt(ledgerRoot, "2026-12-02", "INITIAL", 7, "RUNNING", "killed-worker");
+      console.log("phase lock acquired");
+      await new Promise((resolve) => setTimeout(resolve, 10000));
+    });
   `;
   try {
     const child = spawn(process.execPath, [
       "--conditions=react-server", "--experimental-strip-types", "--input-type=module", "-e", childCode, ledger,
-    ], { cwd: fileURLToPath(new URL("..", import.meta.url)), stdio: "ignore" });
-    const [childExitCode] = await once(child, "exit");
-    assert.equal(childExitCode, 17);
+    ], { cwd: fileURLToPath(new URL("..", import.meta.url)), stdio: ["ignore", "pipe", "inherit"] });
+    await once(child.stdout, "data");
+    const closed = once(child, "close");
+    assert.equal(child.kill("SIGKILL"), true);
+    const [childExitCode, signal] = await closed;
+    assert.equal(childExitCode, null);
+    assert.equal(signal, "SIGKILL");
+    const receiptPath = join(ledger, ".attempts", "2026-12-02", "INITIAL", "7.json");
+    assert.equal(JSON.parse(readFileSync(receiptPath, "utf8")).status, "RUNNING");
 
-    const result = await withCandidateDecisionCaptureLock(ledger, "2026-12-02", "INITIAL", async () =>
-      writeCandidateDecision(ledger, capturedDecision()));
-    assert.equal(result.status, "written");
+    await withCandidateDecisionCaptureLock(ledger, "2026-12-02", "INITIAL", () => writeCandidateDecision(ledger, capturedDecision()));
+    const result = await captureCandidateDecision([
+      "--db", "data/stock_monitor.db", "--ledger", ledger, "--date", "2026-12-02", "--phase", "INITIAL",
+      "--record", "--require-event", "--event-id", "7",
+    ]);
+    assert.equal(result.status, "existing");
+    assert.equal(JSON.parse(readFileSync(receiptPath, "utf8")).previous_status, "INTERRUPTED");
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

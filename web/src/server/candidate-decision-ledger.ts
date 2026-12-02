@@ -584,6 +584,65 @@ export function readCandidateDecisionTimeline(ledgerDirectory: string, throughDa
   return timeline;
 }
 
+export function candidateDecisionLedgerSnapshotKey(ledgerDirectory: string, throughDate: string): string {
+  if (!isBusinessDate(throughDate)) throw new TypeError("Candidate timeline date is invalid");
+  const root = resolve(ledgerDirectory);
+  assertLedgerRoot(root);
+  const entries: string[][] = [];
+  const capture = (path: string, relativePath: string, directory?: boolean): void => {
+    const status = lstatSync(path, { bigint: true });
+    if (directory !== undefined && status.isDirectory() !== directory) {
+      throw new Error("Decision ledger path has an invalid type");
+    }
+    const metadata = [status.dev, status.ino, status.mode, status.size, status.mtimeNs, status.ctimeNs].map(String);
+    if (relativePath === "." && status.isSymbolicLink()) {
+      const target = statSync(path, { bigint: true });
+      metadata.push(target.dev.toString(), target.ino.toString(), target.size.toString(), target.mtimeNs.toString(), target.ctimeNs.toString());
+    }
+    entries.push([relativePath, ...metadata]);
+  };
+  const captureOptionalDirectory = (path: string, relativePath: string): boolean => {
+    try {
+      capture(path, relativePath, true);
+      return true;
+    } catch (error) {
+      if (error && typeof error === "object" && "code" in error && error.code === "ENOENT") {
+        entries.push([relativePath, "missing"]);
+        return false;
+      }
+      throw error;
+    }
+  };
+  const captureRecords = (path: string, relativePath: string): void => {
+    for (const filename of readdirSync(path).filter((name) => name.endsWith(".json")).sort()) {
+      capture(join(path, filename), relativePath + "/" + filename);
+    }
+  };
+
+  capture(root, ".");
+  for (const name of readdirSync(root).filter((entry) => /^\d{4}-\d{2}-\d{2}$/.test(entry)).sort()) {
+    if (!isBusinessDate(name)) throw new Error("Decision ledger contains an invalid date directory");
+    const datePath = join(root, name);
+    capture(datePath, name, true);
+    if (name > throughDate) continue;
+    for (const phase of ["INITIAL", "CLOSE"] as const) {
+      const phasePath = join(datePath, phase);
+      if (captureOptionalDirectory(phasePath, name + "/" + phase)) captureRecords(phasePath, name + "/" + phase);
+    }
+  }
+
+  const closureRoot = join(root, "observation-closures");
+  if (captureOptionalDirectory(closureRoot, "observation-closures")) {
+    for (const name of readdirSync(closureRoot).filter((entry) => /^\d{4}-\d{2}-\d{2}$/.test(entry)).sort()) {
+      if (!isBusinessDate(name)) throw new Error("Observation closure ledger contains an invalid date directory");
+      const datePath = join(closureRoot, name);
+      capture(datePath, "observation-closures/" + name, true);
+      if (name <= throughDate) captureRecords(datePath, "observation-closures/" + name);
+    }
+  }
+  return createHash("sha256").update(JSON.stringify(entries), "utf8").digest("hex");
+}
+
 export function listCandidateDecisionDates(ledgerDirectory: string): string[] {
   assertLedgerRoot(ledgerDirectory);
   return allLedgerDates(ledgerDirectory)

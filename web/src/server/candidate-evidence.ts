@@ -16,7 +16,7 @@ const MARKET_HISTORY_SOURCE = "krx";
 const DEFAULT_HOLIDAYS = new Set([
   "2024-01-01", "2024-02-09", "2024-02-12", "2024-03-01", "2024-04-10", "2024-05-01",
   "2024-05-06", "2024-05-15", "2024-06-06", "2024-08-15", "2024-09-16", "2024-09-17",
-  "2024-09-18", "2024-10-03", "2024-10-09", "2024-12-25", "2024-12-31",
+  "2024-09-18", "2024-10-01", "2024-10-03", "2024-10-09", "2024-12-25", "2024-12-31",
   "2025-01-01", "2025-01-27", "2025-01-28", "2025-01-29", "2025-01-30", "2025-03-03",
   "2025-05-01", "2025-05-05", "2025-05-06", "2025-06-03", "2025-06-06", "2025-08-15",
   "2025-10-03", "2025-10-06", "2025-10-07", "2025-10-08", "2025-10-09", "2025-12-25",
@@ -224,6 +224,17 @@ function cutoffParameters(cutoff: string | null): string[] {
 
 function publicationTimePrecision(value: string): "DATE_ONLY" | "SOURCE_TIMESTAMP" {
   return /T00:00:00(?:\.0{1,6})?(?:Z|[+-]\d{2}:\d{2})$/.test(value) ? "DATE_ONLY" : "SOURCE_TIMESTAMP";
+}
+
+function receiptTiming(receivedAt: string | null, publishedAt?: string): Pick<
+  CandidateEvidenceReceipt, "received_at" | "published_at" | "publication_time_precision"
+> {
+  return {
+    received_at: timestampMicros(receivedAt) === null ? null : receivedAt,
+    ...(publishedAt && timestampMicros(publishedAt) !== null
+      ? { published_at: publishedAt, publication_time_precision: publicationTimePrecision(publishedAt) }
+      : {}),
+  };
 }
 
 function uniqueStockCodes(summaries: SummaryRow[]): string[] {
@@ -1344,10 +1355,7 @@ function buildCandidateEvidenceSnapshot(
           const key = kind + ":" + reference;
           if (receiptRefs.has(key)) return;
           receiptRefs.add(key);
-          receipts.push({
-            kind, reference, received_at: receivedAt,
-            ...(publishedAt ? { published_at: publishedAt, publication_time_precision: publicationTimePrecision(publishedAt) } : {}),
-          });
+          receipts.push({ kind, reference, ...receiptTiming(receivedAt, publishedAt) });
         };
         const brokerTargets: CandidateDecisionRow["broker_targets"] = [];
         for (const report of sourceReports) {
@@ -1358,10 +1366,8 @@ function buildCandidateEvidenceSnapshot(
               broker: report.broker_name.trim(),
               target: report.target_price_value,
               reference,
-              received_at: report.collected_at ?? null,
               business_date: report.business_date,
-              published_at: report.published_at,
-              publication_time_precision: publicationTimePrecision(report.published_at),
+              ...receiptTiming(report.collected_at ?? null, report.published_at),
             });
           }
         }

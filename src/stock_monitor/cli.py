@@ -2341,7 +2341,7 @@ def main(argv: list[str] | None = None) -> int:
                 as_json=args.json,
                 candidate_capture_token=capture_event_token,
             )
-            if exit_code == 0 and args.live and args.scheduled:
+            if exit_code == 0 and capture_event_token:
                 try:
                     ready_event = _record_candidate_decision_ready(
                         config,
@@ -2355,8 +2355,10 @@ def main(argv: list[str] | None = None) -> int:
                         _launch_candidate_decision_capture(
                             config, business_date=args.date, phase="CLOSE", event_id=ready_event["id"],
                         )
+                    else:
+                        print("Candidate CLOSE capture was not queued because producer readiness was not recorded.", file=sys.stderr)
                 except Exception as exc:
-                    print(f"Candidate CLOSE decision capture failed: {exc}", file=sys.stderr)
+                    print(f"Candidate CLOSE decision capture dispatch failed: {exc}", file=sys.stderr)
             return exit_code
         except Exception as exc:
             if not args.scheduled:
@@ -8234,7 +8236,6 @@ def _run_toss_priority_baseline_collect(
             "Set STOCK_MONITOR_TOSS_OPENAPI_CLIENT_ID and "
             "STOCK_MONITOR_TOSS_OPENAPI_CLIENT_SECRET before using --live."
         )
-    fetched_at_fallback = datetime.now(ZoneInfo(config.timezone))
     toss_payloads = [
         run_toss_readonly_probe(
             base_url=toss_config.base_url,
@@ -8249,6 +8250,7 @@ def _run_toss_priority_baseline_collect(
         )
         for offset in range(0, len(symbols_to_fetch), 2)
     ]
+    received_at = datetime.now(ZoneInfo(config.timezone))
     quote_items = [
         item
         for toss_payload in toss_payloads
@@ -8270,7 +8272,7 @@ def _run_toss_priority_baseline_collect(
                 last_price=last_price,
                 currency=str(item.get("currency") or "").strip() or None,
                 source="toss_openapi",
-                fetched_at=_parse_toss_quote_timestamp(item.get("timestamp"), fetched_at_fallback),
+                fetched_at=received_at,
             )
         )
     repository.save_toss_priority_quote_baselines(rows)
@@ -8451,6 +8453,7 @@ def _run_toss_market_context_capture(
         reference_date=business_date,
         priority_symbols=candidate_symbols[:2],
     )
+    market_received_at = datetime.now(ZoneInfo(config.timezone))
     stock_universe_error: str | None = None
     try:
         stock_universe_payload = provider.get_stock_universe()
@@ -8631,7 +8634,7 @@ def _run_toss_market_context_capture(
         else:
             stock_rows.append(
                 StockMarketDailySnapshot(
-                    business_date, stock_code, stock_name, market, checked_at, source="toss_openapi",
+                    business_date, stock_code, stock_name, market, market_received_at, source="toss_openapi",
                     close_price=last_price, change_amount=change_amount, change_percent=change_percent,
                     volume=_safe_optional_int(item.get("tradingVolume")),
                     turnover=_safe_optional_int(item.get("tradingAmount")),
@@ -8683,7 +8686,7 @@ def _run_toss_market_context_capture(
             sell_amount = _safe_optional_int(item.get("sellAmount"))
             market_flow_rows.append(
                 MarketInvestorFlowDaily(
-                    business_date, str(market), label, checked_at,
+                    business_date, str(market), label, market_received_at,
                     buy_amount=buy_amount, sell_amount=sell_amount,
                     net_buy_amount=(buy_amount - sell_amount) if buy_amount is not None and sell_amount is not None else None,
                     amount_unit="원", source="toss_openapi",
@@ -8701,6 +8704,7 @@ def _run_toss_market_context_capture(
         )
         for offset in range(0, len(candidate_symbols), 2)
     ]
+    quote_received_at = datetime.now(ZoneInfo(config.timezone))
     quote_rows = [
         item
         for quote_payload in quote_payloads
@@ -8716,7 +8720,7 @@ def _run_toss_market_context_capture(
             last_price=_safe_optional_int(item.get("lastPrice")),
             currency=str(item.get("currency") or "").strip() or None,
             source="toss_openapi",
-            fetched_at=_parse_toss_quote_timestamp(item.get("timestamp"), checked_at),
+            fetched_at=quote_received_at,
         )
         for item in quote_rows
         if str(item.get("symbol") or "").strip() in candidate_symbols
@@ -8745,7 +8749,7 @@ def _run_toss_market_context_capture(
             stock_code=str(item.get("symbol") or "").strip(),
             stock_name=candidate_names.get(str(item.get("symbol") or "").strip()) or str(item.get("symbol") or "").strip(),
             market="KR",
-            fetched_at=_parse_toss_quote_timestamp(item.get("timestamp"), checked_at),
+            fetched_at=quote_received_at,
             source="toss_openapi",
             close_price=_safe_optional_int(item.get("lastPrice")),
         )
@@ -8767,7 +8771,6 @@ def _run_toss_market_context_capture(
         stock_code = str(item.get("symbol") or "").strip()
         if stock_code not in candidate_symbols:
             continue
-        fetched_at = _parse_toss_quote_timestamp(item.get("updated_at"), checked_at)
         for label, field_name in (("외국인", "foreigner_net_buy_volume"), ("기관", "institution_net_buy_volume")):
             net_buy_volume = _safe_optional_int(item.get(field_name))
             if net_buy_volume is None:
@@ -8778,7 +8781,7 @@ def _run_toss_market_context_capture(
                     stock_code=stock_code,
                     stock_name=candidate_names.get(stock_code),
                     investor_type=label,
-                    fetched_at=fetched_at,
+                    fetched_at=quote_received_at,
                     net_buy_volume=net_buy_volume,
                     volume_unit="주",
                     source="toss_openapi",
@@ -18509,7 +18512,7 @@ def _run_scheduled_poll(
         scheduled_run_at=now,
         candidate_capture_token=capture_token,
     )
-    if exit_code == 0 and not dry_run:
+    if exit_code == 0 and not dry_run and capture_token:
         try:
             ready_event = _record_candidate_decision_ready(
                 config, repository, business_date=today, phase="INITIAL", not_before=now,
@@ -18517,6 +18520,8 @@ def _run_scheduled_poll(
             )
             if ready_event:
                 _launch_candidate_decision_capture(config, business_date=today, phase="INITIAL", event_id=ready_event["id"])
+            else:
+                print("Candidate INITIAL capture was not queued because producer readiness was not recorded.", file=sys.stderr)
         except Exception as exc:
             print(f"Candidate INITIAL decision capture could not start: {exc}", file=sys.stderr)
     return exit_code
@@ -18701,7 +18706,11 @@ def _launch_candidate_decision_capture(
 ) -> bool:
     if os.getenv("STOCK_MONITOR_CANDIDATE_LIFECYCLE_CAPTURE") != "1":
         return False
-    ledger_path = os.getenv("STOCK_MONITOR_CANDIDATE_TRACKING_LEDGER", "data/candidate-decisions")
+    ledger_path = os.getenv("STOCK_MONITOR_CANDIDATE_TRACKING_LEDGER", "").strip() or "data/candidate-decisions"
+    ledger_root = (config.root_dir / ledger_path).resolve()
+    database_path = config.db_path.resolve()
+    if ledger_root == database_path or ledger_root.is_relative_to((database_path.parent / "backups").resolve()):
+        raise ValueError("Decision ledger must be stored separately from the database and backups")
     command = [
         "node",
         "--conditions=react-server",
@@ -18710,7 +18719,7 @@ def _launch_candidate_decision_capture(
         "--db",
         str(config.db_path),
         "--ledger",
-        ledger_path,
+        str(ledger_root),
         "--date",
         business_date.isoformat(),
         "--phase",
@@ -18720,13 +18729,32 @@ def _launch_candidate_decision_capture(
         "--event-id",
         str(event_id),
     ]
-    ledger_root = Path(ledger_path)
-    if not ledger_root.is_absolute():
-        ledger_root = config.root_dir / ledger_root
     log_path = ledger_root / ".attempts" / business_date.isoformat() / phase / f"{event_id}.log"
+    dispatch_path = log_path.with_suffix(".dispatch.json")
+
+    def record_dispatch(status: str, **details: object) -> None:
+        receipt = {
+            "schema_version": 1, "business_date": business_date.isoformat(), "phase": phase,
+            "event_id": event_id, "status": status, "updated_at": datetime.now(ZoneInfo(config.timezone)).isoformat(),
+            **details,
+        }
+        temporary_path = dispatch_path.with_suffix(f".{secrets.token_hex(8)}.tmp")
+        try:
+            fd = os.open(temporary_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                json.dump(receipt, handle)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temporary_path, dispatch_path)
+        finally:
+            temporary_path.unlink(missing_ok=True)
+
     try:
+        ledger_root.mkdir(parents=True, exist_ok=True, mode=0o700)
         log_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        with log_path.open("ab") as log:
+        record_dispatch("REQUESTED")
+        log_fd = os.open(log_path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_BINARY", 0), 0o600)
+        with os.fdopen(log_fd, "ab") as log:
             process = subprocess.Popen(
                 command,
                 cwd=config.root_dir,
@@ -18735,16 +18763,21 @@ def _launch_candidate_decision_capture(
                 stderr=subprocess.STDOUT,
                 close_fds=True,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0,
+                env={**os.environ, "STOCK_MONITOR_HOLIDAYS": ",".join(
+                    item.isoformat() for item in sorted(config.holiday_overrides)
+                )},
             )
-        try:
-            log_path.chmod(0o600)
-        except OSError:
-            pass
     except OSError as exc:
-        with log_path.open("a", encoding="utf-8") as log:
-            log.write(f"Capture worker launch failed: {exc}\n")
+        try:
+            record_dispatch("LAUNCH_FAILED", error=str(exc))
+        except OSError as receipt_error:
+            print(f"Candidate {phase} dispatch receipt could not be written: {receipt_error}", file=sys.stderr)
         print(f"Candidate {phase} decision capture could not start: {exc}", file=sys.stderr)
         return False
+    try:
+        record_dispatch("SPAWNED", pid=process.pid)
+    except OSError as exc:
+        print(f"Candidate {phase} worker spawned but dispatch receipt could not be updated: {exc}", file=sys.stderr)
     print(f"Candidate {phase} decision capture queued for event {event_id} (pid={process.pid}).", file=sys.stderr)
     return True
 
@@ -43079,7 +43112,10 @@ def _run_operator_control(config: RuntimeConfig, repository: StockMonitorReposit
         print(f"실행일 판단: {explanation['date']} | {'실행 가능' if explanation['runnable'] else '실행 제외'}")
         if explanation["effective_reason"]:
             print(f"- 대표 사유: {explanation['effective_reason']}")
-        print(f"- 영업일: {'Y' if explanation['is_business_day'] else 'N'}")
+        if explanation["market_calendar_supported"]:
+            print(f"- 영업일: {'Y' if explanation['is_business_day'] else 'N'}")
+        else:
+            print("- 영업일: 미확인 (기본 달력 연도 미지원)")
         print(f"- 기본 KRX 휴장일 표 연도 지원: {'Y' if explanation['market_calendar_supported'] else 'N'}")
         print(f"- 시장 휴장일: {'Y' if explanation['is_market_holiday'] else 'N'}")
         print(f"- 운영 일시정지: {'Y' if explanation['is_operator_paused'] else 'N'}")
@@ -43087,8 +43123,12 @@ def _run_operator_control(config: RuntimeConfig, repository: StockMonitorReposit
         print(f"- DB 실행 제외: {'Y' if explanation['is_db_run_suppressed'] else 'N'}")
         if explanation["db_reason"]:
             print(f"- DB 사유: {explanation['db_reason']}")
-        print(f"- 이전 영업일: {explanation['previous_business_day']}")
-        print(f"- 다음 영업일: {explanation['next_business_day']}")
+        for label, key in (("이전 영업일", "previous"), ("다음 영업일", "next")):
+            date_key = f"{key}_business_day"
+            if explanation[f"{date_key}_supported"]:
+                print(f"- {label}: {explanation[date_key]}")
+            else:
+                print(f"- {label}: 기본 달력 지원 범위 밖")
         return 0
 
     raise ValueError(f"Unsupported operator-control action: {action}")
@@ -44460,7 +44500,7 @@ def _explain_run_date(
         db_reason = control.detail or "" if control else ""
 
     effective_reason = None
-    if is_business and not market_calendar_supported:
+    if not market_calendar_supported:
         matched_reasons.append("market_calendar_unsupported_year")
         effective_reason = (
             f"market_calendar_unsupported_year: built-in KRX holiday dates do not cover {target.year}; "
@@ -44479,6 +44519,8 @@ def _explain_run_date(
         matched_reasons.append("db_no_run_date")
         effective_reason = effective_reason or f"{target.isoformat()} is configured as an operator no-run date."
 
+    previous = previous_business_day(target, config.holiday_overrides)
+    next_date = next_business_day(target, config.holiday_overrides)
     return {
         "date": target.isoformat(),
         "runnable": effective_reason is None,
@@ -44491,8 +44533,10 @@ def _explain_run_date(
         "is_env_run_suppressed": is_env_run_suppressed,
         "is_db_run_suppressed": is_db_run_suppressed,
         "db_reason": db_reason,
-        "previous_business_day": previous_business_day(target, config.holiday_overrides).isoformat(),
-        "next_business_day": next_business_day(target, config.holiday_overrides).isoformat(),
+        "previous_business_day": previous.isoformat(),
+        "next_business_day": next_date.isoformat(),
+        "previous_business_day_supported": previous.year in DEFAULT_MARKET_HOLIDAY_COVERAGE_YEARS,
+        "next_business_day_supported": next_date.year in DEFAULT_MARKET_HOLIDAY_COVERAGE_YEARS,
     }
 
 

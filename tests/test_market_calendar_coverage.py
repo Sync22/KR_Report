@@ -41,6 +41,8 @@ def test_run_date_blocks_unsupported_weekday_without_changing_date_helpers(
     assert explanation["runnable"] is False
     assert explanation["market_calendar_supported"] is False
     assert "market_calendar_unsupported_year" in explanation["effective_reason"]
+    assert explanation["previous_business_day_supported"] is True
+    assert explanation["next_business_day_supported"] is False
 
     cli_module._run_operator_control(
         config,
@@ -49,8 +51,12 @@ def test_run_date_blocks_unsupported_weekday_without_changing_date_helpers(
     )
     output = capsys.readouterr().out
     assert "실행 제외" in output
+    assert "- 영업일: 미확인 (기본 달력 연도 미지원)" in output
     assert "기본 KRX 휴장일 표 연도 지원: N" in output
     assert "market_calendar_unsupported_year" in output
+    assert "기본 달력 지원 범위 밖" in output
+    assert "- 이전 영업일: 2026-12-30" in output
+    assert "2027-01-04" not in output
 
     verified = cli_module._explain_run_date(config, repository, date(2026, 12, 30))
     assert verified["market_calendar_supported"] is True
@@ -74,6 +80,12 @@ def test_extra_holiday_does_not_extend_default_calendar_coverage(tmp_path, monke
     assert coverage["default_coverage_years"] == [2024, 2025, 2026]
     assert coverage["current_year_supported"] is False
     assert cli_module._scheduled_skip_reason(config, date(2027, 1, 5)) is not None
+    holiday_explanation = cli_module._explain_run_date(config, repository, date(2027, 1, 4))
+    assert holiday_explanation["is_business_day"] is False
+    assert holiday_explanation["market_calendar_supported"] is False
+    assert "market_calendar_unsupported_year" in holiday_explanation["effective_reason"]
+    assert "market_calendar_unsupported_year" in holiday_explanation["matched_reasons"]
+    assert "market_non_business_day" in holiday_explanation["matched_reasons"]
     status = cli_module.build_operator_status_snapshot(
         config,
         repository,

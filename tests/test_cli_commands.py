@@ -1205,6 +1205,11 @@ def test_scheduled_poll_records_capture_receipt_after_summaries_and_isolates_cap
     assert len(capture_calls) == 1
     assert "--phase" in capture_calls[0]
     assert "INITIAL" in capture_calls[0]
+    event_id = capture_calls[0][capture_calls[0].index("--event-id") + 1]
+    dispatch_path = tmp_path / "data/candidate-decisions/.attempts" / str(fixed_now.date()) / "INITIAL" / f"{event_id}.dispatch.json"
+    receipt = json.loads(dispatch_path.read_text(encoding="utf-8"))
+    assert receipt["status"] == "LAUNCH_FAILED"
+    assert receipt["event_id"] == int(event_id)
     assert "Node capture runner unavailable" in capsys.readouterr().err
 
 
@@ -1234,6 +1239,59 @@ def test_scheduled_poll_failure_does_not_create_candidate_capture_receipt(tmp_pa
     assert repository.list_operation_events(
         component="poll", event_type="candidate-decision-ready", business_date=fixed_now.date(),
     ) == []
+
+
+def test_candidate_capture_is_off_for_scheduled_poll_and_toss_without_flag(tmp_path, monkeypatch) -> None:
+    monkeypatch.delenv("STOCK_MONITOR_CANDIDATE_LIFECYCLE_CAPTURE", raising=False)
+    monkeypatch.setenv("STOCK_MONITOR_CANDIDATE_TRACKING_LEDGER", str(tmp_path / "ledger"))
+    monkeypatch.setattr(cli_module, "_scheduled_skip_reason", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(cli_module, "_operation_profile_skip_reason", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(cli_module, "is_within_time_window", lambda *_args, **_kwargs: True)
+    config = RuntimeConfig.from_env(root_dir=tmp_path)
+    repository = StockMonitorRepository(config.db_path, timezone=config.timezone)
+    repository.initialize()
+    source_calls = []
+    worker_calls = []
+    readiness_calls = []
+
+    def collect(*_args, **kwargs):
+        source_calls.append(kwargs["candidate_capture_token"])
+        return 0
+
+    monkeypatch.setattr(cli_module, "_run_manual_poll", collect)
+    monkeypatch.setattr(cli_module, "_run_toss_market_context_capture", collect)
+    monkeypatch.setattr(cli_module, "_record_candidate_decision_ready", lambda *args, **kwargs: readiness_calls.append(kwargs))
+    monkeypatch.setattr(cli_module.subprocess, "Popen", lambda *args, **kwargs: worker_calls.append(args))
+    assert cli_module._run_scheduled_poll(config, repository, limit=50, dry_run=False, headless=True, send_intraday_alert=False) == 0
+    monkeypatch.setenv("STOCK_MONITOR_DB_PATH", str(config.db_path))
+    assert cli_module.main([
+        "toss-market-context-capture", "--date", "2026-12-02",
+        "--live", "--scheduled", "--confirm-token-reissue", "--confirm-save",
+    ]) == 0
+    assert source_calls == [None, None]
+    assert readiness_calls == worker_calls == []
+    assert not (tmp_path / "ledger").exists()
+
+
+def test_candidate_capture_spawn_receipt_is_separate_from_worker_result(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("STOCK_MONITOR_CANDIDATE_LIFECYCLE_CAPTURE", "1")
+    monkeypatch.delenv("STOCK_MONITOR_CANDIDATE_TRACKING_LEDGER", raising=False)
+    monkeypatch.delenv("STOCK_MONITOR_HOLIDAYS", raising=False)
+    (tmp_path / ".env").write_text("STOCK_MONITOR_HOLIDAYS=2026-12-02\n", encoding="utf-8")
+    config = RuntimeConfig.from_env(root_dir=tmp_path)
+    attempt_dir = tmp_path / "data/candidate-decisions/.attempts/2026-12-02/CLOSE"
+    receipt_path = attempt_dir / "12.dispatch.json"
+
+    def spawn(_command, **kwargs):
+        assert json.loads(receipt_path.read_text(encoding="utf-8"))["status"] == "REQUESTED"
+        assert "2026-12-02" in kwargs["env"]["STOCK_MONITOR_HOLIDAYS"].split(",")
+        return type("Worker", (), {"pid": 42})()
+
+    monkeypatch.setattr(cli_module.subprocess, "Popen", spawn)
+    assert cli_module._launch_candidate_decision_capture(config, business_date=date(2026, 12, 2), phase="CLOSE", event_id=12)
+    receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+    assert (receipt["status"], receipt["event_id"], receipt["pid"]) == ("SPAWNED", 12, 42)
+    assert not (attempt_dir / "12.json").exists()
 
 
 def test_scheduled_poll_does_not_capture_stale_same_day_summaries(tmp_path, monkeypatch) -> None:
@@ -2547,6 +2605,14 @@ def test_toss_market_context_capture_saves_close_snapshot_with_fake_provider(tmp
     assert [item.net_buy_volume for item in repository.list_stock_investor_flow_daily(
         date(2026, 7, 10), "005930", source="toss_openapi"
     )] == [-30, 120]
+    receipt_time = CloseTime.now(ZoneInfo(config.timezone))
+    baseline = repository.list_toss_priority_quote_baselines(
+        business_date=business_date, stock_codes=["005930"], baseline_time="20:00",
+    )[0]
+    assert baseline.fetched_at == receipt_time
+    assert all(row.fetched_at == receipt_time for row in repository.list_stock_investor_flow_daily(
+        business_date, "005930", source="toss_openapi",
+    ))
     assert repository.list_latest_toss_market_context_snapshot(business_date=date(2026, 7, 10)) == [
         TossMarketContextSnapshot(
             business_date=business_date,

@@ -9,7 +9,7 @@ import { buildCandidateObservationTimeline, type CandidateObservation } from "..
 import { CANDIDATE_SELECTION_POLICY_VERSION, type CandidateDecision } from "../domain/candidate-decision.ts";
 import { isBusinessDate } from "../domain/daily.ts";
 import { buildCandidateDecisionSourceFromDatabase } from "./candidate-evidence.ts";
-import { readCandidateDecisionTimeline, sealCandidateDecision } from "./candidate-decision-ledger.ts";
+import { candidateDecisionLedgerSnapshotKey, readCandidateDecisionTimeline, sealCandidateDecision } from "./candidate-decision-ledger.ts";
 import { isChartLabLocalHost } from "./chart-lab-local.ts";
 import { isVerifiedTradingBusinessDay } from "./observation-summary.ts";
 import { withReadOnlyDatabase } from "./sqlite.ts";
@@ -127,10 +127,10 @@ function databaseSnapshotKey(): string | null {
   const root = resolve(process.cwd(), "..");
   const database = resolve(root, process.env.STOCK_MONITOR_DB_PATH?.trim() || "data/stock_monitor.db");
   try {
-    return [database, database + "-wal", database + "-shm"].map((path) => {
+    return [database, database + "-wal"].map((path) => {
       try {
         const status = statSync(path, { bigint: true });
-        return path + ":" + status.size + ":" + status.mtimeNs;
+        return path + ":" + status.dev + ":" + status.ino + ":" + status.size + ":" + status.mtimeNs + ":" + status.ctimeNs;
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code === "ENOENT") return path + ":missing";
         throw error;
@@ -142,16 +142,21 @@ function databaseSnapshotKey(): string | null {
 }
 
 export function getPreviousCandidateTrackingPreview(date: string): CandidateTrackingPreview {
+  const previousDate = previousCandidateTradingDate(date);
+  if (!previousDate) return unavailable(date, null, "CALENDAR_UNSUPPORTED");
   try {
     const ledgerRoot = process.env.STOCK_MONITOR_CANDIDATE_TRACKING_LEDGER?.trim() || undefined;
-    const beforeKey = ledgerRoot ? null : databaseSnapshotKey();
-    const cacheKey = beforeKey ? date + "|" + beforeKey : null;
+    const beforeDatabaseKey = databaseSnapshotKey();
+    const beforeLedgerKey = ledgerRoot ? candidateDecisionLedgerSnapshotKey(ledgerRoot, date) : "";
+    const cacheKey = beforeDatabaseKey ? [date, beforeDatabaseKey, ledgerRoot ?? "", beforeLedgerKey].join("|") : null;
     if (cacheKey && previewCache.has(cacheKey)) return previewCache.get(cacheKey)!;
     return withReadOnlyDatabase((database) => {
       database.exec("BEGIN");
       try {
         const preview = buildPreviousCandidateTrackingPreviewFromDatabase(database, date, ledgerRoot);
-        if (cacheKey && beforeKey === databaseSnapshotKey()) {
+        const afterLedgerKey = ledgerRoot ? candidateDecisionLedgerSnapshotKey(ledgerRoot, date) : "";
+        if (cacheKey && beforeDatabaseKey === databaseSnapshotKey() && beforeLedgerKey === afterLedgerKey) {
+          for (const key of previewCache.keys()) if (key.startsWith(date + "|")) previewCache.delete(key);
           previewCache.set(cacheKey, preview);
           if (previewCache.size > 12) previewCache.delete(previewCache.keys().next().value!);
         }
@@ -161,6 +166,6 @@ export function getPreviousCandidateTrackingPreview(date: string): CandidateTrac
       }
     });
   } catch {
-    return unavailable(date, previousCandidateTradingDate(date), "READ_FAILED");
+    return unavailable(date, previousDate, "READ_FAILED");
   }
 }
