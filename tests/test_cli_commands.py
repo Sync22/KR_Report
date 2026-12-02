@@ -98,6 +98,17 @@ from stock_monitor.models import (
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
 
+def _mock_candidate_input_preparation(monkeypatch, sha256: str = "a" * 64):
+    calls: list[tuple[list[str], dict]] = []
+
+    def prepare(command: list[str], **kwargs):
+        calls.append((command, kwargs))
+        return cli_module.subprocess.CompletedProcess(command, 0, json.dumps({"sha256": sha256}), "")
+
+    monkeypatch.setattr(cli_module.subprocess, "run", prepare)
+    return calls
+
+
 def test_web_view_checks_do_not_import_cli_module() -> None:
     source = (PROJECT_ROOT / "src/stock_monitor/cli_web_view_checks.py").read_text(encoding="utf-8")
 
@@ -1111,8 +1122,9 @@ def test_decision_journal_dry_run_json_freezes_candidate_pool(tmp_path, monkeypa
     assert "target_revision_available" in payload["candidates"][0]
 
 
+@pytest.mark.parametrize("proof_failure", [False, True], ids=["ready", "prepare-timeout"])
 def test_scheduled_poll_records_capture_receipt_after_summaries_and_isolates_capture_failure(
-    tmp_path, monkeypatch, capsys,
+    tmp_path, monkeypatch, capsys, proof_failure,
 ) -> None:
     completion_now = datetime.now(ZoneInfo("Asia/Seoul")) + timedelta(seconds=1)
     fixed_now = completion_now - timedelta(seconds=2)
@@ -1134,6 +1146,30 @@ def test_scheduled_poll_records_capture_receipt_after_summaries_and_isolates_cap
     repository = StockMonitorRepository(config.db_path, timezone=config.timezone)
     repository.initialize()
     capture_calls = []
+    prepare_calls = []
+    expected_source_event_id = []
+
+    def prepare_initial(command, **kwargs):
+        prepare_calls.append((command, kwargs))
+        assert command[-6] == "--prepare-initial"
+        assert command[-5] == str(config.db_path.resolve())
+        assert command[-4] == str((config.root_dir / "data/candidate-decisions").resolve())
+        assert command[-3] == fixed_now.date().isoformat()
+        assert command[-1] == str(expected_source_event_id[0])
+        assert kwargs["timeout"] == 15
+        with sqlite3.connect(config.db_path, timeout=0) as contender:
+            with pytest.raises(sqlite3.OperationalError, match="locked"):
+                contender.execute("BEGIN IMMEDIATE")
+            assert contender.execute(
+                "SELECT COUNT(*) FROM operation_events WHERE event_type = 'candidate-decision-ready'"
+            ).fetchone()[0] == 0
+        if proof_failure:
+            raise cli_module.subprocess.TimeoutExpired(command, 15)
+        return cli_module.subprocess.CompletedProcess(
+            command, 0, json.dumps({"sha256": "a" * 64}), "",
+        )
+
+    monkeypatch.setattr(cli_module.subprocess, "run", prepare_initial)
 
     def fail_capture(command, **_kwargs):
         capture_calls.append(command)
@@ -1154,6 +1190,11 @@ def test_scheduled_poll_records_capture_receipt_after_summaries_and_isolates_cap
             business_date=fixed_now.date(),
             detail=f"api_item_parse_errors=0; candidate_capture_token={kwargs['candidate_capture_token']}",
         ))
+        with repository.connect() as connection:
+            expected_source_event_id.append(connection.execute(
+                "SELECT id FROM operation_events WHERE component = 'poll' AND event_type = 'manual-poll' AND detail LIKE ?",
+                (f"%{kwargs['candidate_capture_token']}%",),
+            ).fetchone()["id"])
         repository.insert_reports(
             [
                 Report(
@@ -1186,31 +1227,41 @@ def test_scheduled_poll_records_capture_receipt_after_summaries_and_isolates_cap
     )
     assert result == 0
     assert len(events) == 1
-    assert events[0].status == "success"
+    assert events[0].status == ("failed" if proof_failure else "success")
     assert events[0].business_date == fixed_now.date()
-    assert events[0].event_time >= fixed_now
     assert len(poll_events) == 1
-    ready_detail = json.loads(events[0].detail)
-    assert ready_detail["source_capture_token"]
+    assert poll_events[0].status == "success"
+    assert len(prepare_calls) == 1
+    assert len(capture_calls) == (0 if proof_failure else 1)
+    detail = json.loads(events[0].detail)
+    assert detail["source_event_id"] == expected_source_event_id[0]
+    assert detail["source_event_time"] == fixed_now.isoformat()
+    assert detail["source_status"] == "success"
     with repository.connect() as connection:
-        source_event_id = connection.execute(
-            "SELECT id FROM operation_events WHERE component = 'poll' AND event_type = 'manual-poll' AND detail LIKE ?",
-            (f"%{ready_detail['source_capture_token']}%",),
-        ).fetchone()["id"]
-    assert ready_detail["source_event_id"] == source_event_id
-    assert ready_detail["api_item_parse_errors"] == 0
-    assert ready_detail["summary_count"] == 1
-    assert ready_detail["coded_summary_count"] == 1
-    assert ready_detail["empty_population_confirmed"] is False
-    assert len(capture_calls) == 1
-    assert "--phase" in capture_calls[0]
-    assert "INITIAL" in capture_calls[0]
-    event_id = capture_calls[0][capture_calls[0].index("--event-id") + 1]
-    dispatch_path = tmp_path / "data/candidate-decisions/.attempts" / str(fixed_now.date()) / "INITIAL" / f"{event_id}.dispatch.json"
-    receipt = json.loads(dispatch_path.read_text(encoding="utf-8"))
-    assert receipt["status"] == "LAUNCH_FAILED"
-    assert receipt["event_id"] == int(event_id)
-    assert "Node capture runner unavailable" in capsys.readouterr().err
+        connection.execute("BEGIN IMMEDIATE")
+        connection.execute("ROLLBACK")
+    if proof_failure:
+        assert "error" in detail
+        capsys.readouterr()
+    else:
+        assert detail["source_capture_token"]
+        assert detail["api_item_parse_errors"] == 0
+        assert detail["empty_population_confirmed"] is False
+        assert detail["summary_count"] == 1
+        assert detail["coded_summary_count"] == 1
+        assert detail["initial_input_proof"] == {"sha256": "a" * 64}
+        with repository.connect() as connection:
+            readiness_id = connection.execute(
+                "SELECT id FROM operation_events WHERE component = 'poll' AND event_type = 'candidate-decision-ready' AND business_date = ? AND detail = ?",
+                (fixed_now.date().isoformat(), events[0].detail),
+            ).fetchone()["id"]
+        assert capture_calls[0][-1] == str(readiness_id)
+        event_id = capture_calls[0][capture_calls[0].index("--event-id") + 1]
+        dispatch_path = tmp_path / "data/candidate-decisions/.attempts" / str(fixed_now.date()) / "INITIAL" / f"{event_id}.dispatch.json"
+        receipt = json.loads(dispatch_path.read_text(encoding="utf-8"))
+        assert receipt["status"] == "LAUNCH_FAILED"
+        assert receipt["event_id"] == int(event_id)
+        assert "Node capture runner unavailable" in capsys.readouterr().err
 
 
 def test_scheduled_poll_failure_does_not_create_candidate_capture_receipt(tmp_path, monkeypatch) -> None:
@@ -1481,6 +1532,7 @@ def test_initial_ready_preserves_empty_source_proof_and_rejects_older_only_data(
     config = RuntimeConfig.from_env(root_dir=tmp_path)
     repository = StockMonitorRepository(config.db_path, timezone=config.timezone)
     repository.initialize()
+    prepare_calls = _mock_candidate_input_preparation(monkeypatch)
     repository.record_operation_event(OperationEvent(
         event_time=started_at + timedelta(seconds=1),
         component="poll",
@@ -1505,6 +1557,9 @@ def test_initial_ready_preserves_empty_source_proof_and_rejects_older_only_data(
     assert detail["empty_population_confirmed"] is True
     assert detail["api_raw_item_count"] == 0
     assert detail["summary_count"] == 0
+    assert detail["initial_input_proof"] == {"sha256": "a" * 64}
+    assert len(prepare_calls) == 1
+    assert prepare_calls[0][0][-6] == "--prepare-initial"
 
     older_only_token = "c" * 32
     repository.record_operation_event(OperationEvent(
@@ -1522,6 +1577,7 @@ def test_initial_ready_preserves_empty_source_proof_and_rejects_older_only_data(
         config, repository, business_date=business_date, phase="INITIAL", not_before=started_at,
         source_event_token=older_only_token,
     ) is None
+    assert len(prepare_calls) == 1
 
 
 def test_manual_poll_accepts_empty_source_only_with_opt_in_valid_empty_attestation(tmp_path, monkeypatch) -> None:
@@ -1570,6 +1626,7 @@ def test_initial_ready_confirms_uncoded_raw_summaries_without_claiming_empty_sou
     config = RuntimeConfig.from_env(root_dir=tmp_path)
     repository = StockMonitorRepository(config.db_path, timezone=config.timezone)
     repository.initialize()
+    prepare_calls = _mock_candidate_input_preparation(monkeypatch)
     repository.insert_reports(
         [
             Report(
@@ -1609,6 +1666,8 @@ def test_initial_ready_confirms_uncoded_raw_summaries_without_claiming_empty_sou
     assert detail["summary_count"] == 1
     assert detail["coded_summary_count"] == 0
     assert detail["empty_population_confirmed"] is False
+    assert detail["initial_input_proof"] == {"sha256": "a" * 64}
+    assert len(prepare_calls) == 1
 
 
 def test_initial_ready_rejects_an_unverified_api_envelope_even_with_saved_candidates(tmp_path, monkeypatch) -> None:
@@ -1620,6 +1679,11 @@ def test_initial_ready_rejects_an_unverified_api_envelope_even_with_saved_candid
     config = RuntimeConfig.from_env(root_dir=tmp_path)
     repository = StockMonitorRepository(config.db_path, timezone=config.timezone)
     repository.initialize()
+    monkeypatch.setattr(
+        cli_module.subprocess,
+        "run",
+        lambda *_args, **_kwargs: pytest.fail("unverified source must not prepare a candidate snapshot"),
+    )
     repository.insert_reports(
         [
             Report(

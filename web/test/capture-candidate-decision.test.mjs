@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { backup, DatabaseSync } from "node:sqlite";
-import { cpSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { once } from "node:events";
 import os from "node:os";
 import { join, resolve } from "node:path";
@@ -273,7 +273,7 @@ test("empty INITIAL and CLOSE remain separate and idempotent when the ledger is 
   }
 });
 
-test("real Node workers persist success, failure and independent phase outcomes", async () => {
+test("real Node workers persist success, failure and independent phase outcomes", async (t) => {
   const webRoot = fileURLToPath(new URL("..", import.meta.url));
   const root = mkdtempSync(join(webRoot, ".candidate-worker-"));
   const ledger = join(root, "ledger");
@@ -286,10 +286,10 @@ test("real Node workers persist success, failure and independent phase outcomes"
     ${code}
   `);
   const frozenTime = workerPreload(date + "T21:00:00+09:00");
-  const runWorker = async (phase, eventId, ledgerPath = ledger, preload = frozenTime) => {
+  const runWorker = async (phase, eventId, ledgerPath = ledger, preload = frozenTime, workerDate = date) => {
     const child = spawn(process.execPath, [
       "--conditions=react-server", "--experimental-strip-types", "--import", preload, script,
-      "--db", dbPath, "--ledger", ledgerPath, "--date", date, "--phase", phase, "--record", "--require-event", "--event-id", String(eventId),
+      "--db", dbPath, "--ledger", ledgerPath, "--date", workerDate, "--phase", phase, "--record", "--require-event", "--event-id", String(eventId),
     ], { cwd: root, stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, STOCK_MONITOR_HOLIDAYS: "" } });
     let output = "";
     let errors = "";
@@ -299,7 +299,41 @@ test("real Node workers persist success, failure and independent phase outcomes"
     assert.match(errors, /capture worker started/);
     return { exitCode, errors, result: output ? JSON.parse(output) : null };
   };
-  const receipt = (phase, id, ledgerPath = ledger) => JSON.parse(readFileSync(join(ledgerPath, ".attempts", date, phase, `${id}.json`), "utf8"));
+  const receipt = (phase, id, ledgerPath = ledger, workerDate = date) => JSON.parse(readFileSync(join(ledgerPath, ".attempts", workerDate, phase, `${id}.json`), "utf8"));
+  const recordInitialReady = (ledgerPath, token, readyDate = date) => {
+    const python = spawnSync("python", ["-c", `
+from datetime import date, datetime
+from pathlib import Path
+from time import perf_counter
+from unittest.mock import patch
+import json, sys
+from stock_monitor import cli
+from stock_monitor.config import RuntimeConfig
+from stock_monitor.db.repository import StockMonitorRepository
+ready_date = date.fromisoformat(sys.argv[3])
+class FrozenTime(datetime):
+    @classmethod
+    def now(cls, tz=None):
+        return datetime.fromisoformat(ready_date.isoformat() + "T09:05:00+09:00")
+root = Path(sys.argv[1])
+config = RuntimeConfig.from_env(root_dir=root, db_path=root / "data/stock_monitor.db")
+repository = StockMonitorRepository(config.db_path)
+started = perf_counter()
+with patch.object(cli, "datetime", FrozenTime):
+    ready = cli._record_candidate_decision_ready(
+        config, repository, business_date=ready_date, phase="INITIAL",
+        not_before=datetime.fromisoformat(ready_date.isoformat() + "T09:00:00+09:00"),
+        source_event_token=sys.argv[2],
+    )
+print(json.dumps({"ready": ready, "preparation_elapsed_ms": (perf_counter() - started) * 1000}))
+`, root, token, readyDate], {
+      env: { ...process.env, PYTHONPATH: resolve(webRoot, "..", "src"), STOCK_MONITOR_HOLIDAYS: "",
+        STOCK_MONITOR_CANDIDATE_TRACKING_LEDGER: ledgerPath, STOCK_MONITOR_CANDIDATE_LIFECYCLE_CAPTURE: "1" },
+      encoding: "utf8",
+    });
+    if (python.status !== 0) throw new Error(python.error?.message ?? python.stderr);
+    return JSON.parse(python.stdout);
+  };
   const recordCloseReady = (ledgerPath, token) => {
     const python = spawnSync("python", ["-c", `
 from datetime import date, datetime
@@ -349,24 +383,28 @@ repository.enable_wal_mode()
       const token = "d".repeat(32);
       const pollAt = date + "T09:00:00+09:00";
       const closeAt = date + "T20:06:00+09:00";
-      insert.run(1, pollAt, "poll", "manual-poll", "success", date, `candidate_capture_token=${token}; empty_population_confirmed=1`);
-      insert.run(2, date + "T09:00:01+09:00", "poll", "candidate-decision-ready", "success", date, JSON.stringify({
-        source_event_id: 1, source_event_time: pollAt, source_status: "success", source_capture_token: token,
-        api_item_parse_errors: 0, summary_count: 0, empty_population_confirmed: true, api_response_unverified: false,
-      }));
+      insert.run(1, pollAt, "poll", "manual-poll", "success", date,
+        `candidate_capture_token=${token}; api_item_parse_errors=0; api_raw_item_count=0; api_empty_response_confirmed=1; api_response_unverified=0; empty_population_confirmed=1; candidate_rows_count=0`);
       insert.run(3, closeAt, "toss-market-context", "capture", "partial", date,
         "candidate_capture_token=empty-capture; candidate_targets=0; candidate_missing=0; candidate_field_receipts={}");
       insert.run(4, closeAt, "toss-market-context", "capture", "partial", date,
         "candidate_capture_token=empty-capture-2; candidate_targets=0; candidate_missing=0; candidate_field_receipts={}");
+      const initialReady = recordInitialReady(ledger, token);
+      assert.ok(initialReady.ready);
+      const initialReadyDetail = JSON.parse(initialReady.ready.detail);
+      assert.match(initialReadyDetail.initial_input_proof.sha256, /^[a-f0-9]{64}$/);
+      if (process.env.STOCK_MONITOR_TEST_DIAGNOSTICS === "1") {
+        t.diagnostic(`Synthetic INITIAL proof preparation: ${initialReady.preparation_elapsed_ms.toFixed(2)} ms`);
+      }
       const missing = await runWorker("INITIAL", 99);
       assert.equal(missing.exitCode, 1);
       assert.match(receipt("INITIAL", 99).error, /readiness event is missing/);
       assert.equal(receipt("INITIAL", 99).status, "FAILED");
 
-      const duplicate = await Promise.all([runWorker("INITIAL", 2), runWorker("INITIAL", 2)]);
+      const duplicate = await Promise.all([runWorker("INITIAL", initialReady.ready.id), runWorker("INITIAL", initialReady.ready.id)]);
       for (const worker of duplicate) assert.equal(worker.exitCode, 0, worker.errors);
       assert.deepEqual(duplicate.map(({ result }) => result.status).sort(), ["existing", "written"]);
-      assert.equal(receipt("INITIAL", 2).status, "COMPLETE");
+      assert.equal(receipt("INITIAL", initialReady.ready.id).status, "COMPLETE");
       assert.deepEqual(readCandidateDecision(ledger, date, "INITIAL").top2, []);
       assert.equal(readdirSync(join(ledger, date, "INITIAL")).length, 1);
 
@@ -555,6 +593,187 @@ repository.enable_wal_mode()
       assert.equal(partial.exitCode, 0, partial.errors);
       assert.equal(partial.result.capture_outcome, "PARTIAL");
       assert.deepEqual(partial.result.close_top2, codes.slice(0, 2));
+
+      const initialDate = "2026-12-03";
+      const initialCodes = ["000001", "000002", "000003"];
+      const reportCounts = [3, 3, 3];
+      const initialTime = initialDate + "T09:00:00+09:00";
+      const summaryTime = initialDate + "T09:04:00+09:00";
+      const reportTime = initialDate + "T09:02:00+09:00";
+      const initialToken = "e".repeat(32);
+      const addInitialPoll = (captureToken, parseErrors = 0, pollTime = initialTime) => {
+        const rawItemCount = reportCounts.reduce((total, count) => total + count, 0);
+        const detail = [
+          `candidate_capture_token=${captureToken}`,
+          `api_item_parse_errors=${parseErrors}`,
+          `api_raw_item_count=${rawItemCount}`,
+          "api_empty_response_confirmed=0",
+          "api_response_unverified=0",
+          "empty_population_confirmed=0",
+          "candidate_rows_count=3",
+        ].join("; ");
+        return Number(insert.run(null, pollTime, "poll", "manual-poll", "success", initialDate, detail).lastInsertRowid);
+      };
+      const addInitialRows = () => {
+        const addSummary = producer.prepare(`INSERT INTO daily_stock_summaries
+          (business_date, stock_name, stock_code, mention_count, broker_display, target_price_min, target_price_max, dominant_opinion, generated_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, 'N/A', ?)`);
+        const addReport = producer.prepare(`INSERT INTO reports
+          (business_date, identity_key, stock_name, stock_code, title, broker_name, published_at, collected_at, opinion_normalized, target_price_value)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'N/A', ?)`);
+        for (const [index, code] of initialCodes.entries()) {
+          const target = 120000;
+          const brokers = index === 0 ? ["Broker A", "Broker A", "Broker A"]
+            : index === 1 ? ["Broker A", "Broker B", "Broker A"]
+              : ["Broker B", "Broker C", "Broker B"];
+          const brokerDisplay = index === 0 ? "Broker A (3)"
+            : index === 1 ? "Broker A (2), Broker B (1)" : "Broker B (2), Broker C (1)";
+          addSummary.run(initialDate, `Initial ${code}`, code, reportCounts[index], brokerDisplay, target, target, summaryTime);
+          for (let reportIndex = 0; reportIndex < reportCounts[index]; reportIndex += 1) {
+            const broker = brokers[reportIndex];
+            addReport.run(initialDate, `${code}-report-${reportIndex}`, `Initial ${code}`, code,
+              `Initial synthetic report ${code} ${reportIndex}`, broker,
+              `${initialDate}T08:30:00+09:00`, reportTime, target);
+          }
+        }
+      };
+      const emptyInitialFiles = (ledgerPath) => {
+        const directory = join(ledgerPath, initialDate, "INITIAL");
+        return existsSync(directory) ? readdirSync(directory).filter((name) => name.endsWith(".json")).length : 0;
+      };
+      const eventCountBefore = producer.prepare("SELECT COUNT(*) AS count FROM operation_events WHERE event_type = 'candidate-decision-ready'").get().count;
+      addInitialPoll(initialToken);
+      addInitialRows();
+      const populatedInitialReady = recordInitialReady(ledger, initialToken, initialDate);
+      assert.ok(populatedInitialReady.ready);
+      const initialProof = JSON.parse(populatedInitialReady.ready.detail).initial_input_proof;
+      assert.match(initialProof.sha256, /^[a-f0-9]{64}$/);
+      assert.equal(producer.prepare("SELECT COUNT(*) AS count FROM operation_events WHERE event_type = 'candidate-decision-ready'").get().count,
+        eventCountBefore + 1);
+      if (process.env.STOCK_MONITOR_TEST_DIAGNOSTICS === "1") {
+        t.diagnostic(`Synthetic populated INITIAL proof preparation: ${populatedInitialReady.preparation_elapsed_ms.toFixed(2)} ms`);
+      }
+
+      const initialReadyId = populatedInitialReady.ready.id;
+      const earlyLedger = join(root, "initial-early");
+      const early = await runWorker("INITIAL", initialReadyId, earlyLedger,
+        workerPreload(initialDate + "T09:11:00+09:00"), initialDate);
+      assert.equal(early.exitCode, 0, early.errors);
+      const earlyDecision = readCandidateDecision(earlyLedger, initialDate, "INITIAL");
+      const earlyDecisionBytes = readFileSync(early.result.path);
+      assert.equal(earlyDecision.initial_input_sha256, initialProof.sha256);
+      assert.deepEqual(earlyDecision.top2, ["000003", "000002"]);
+      assert.deepEqual(early.result.top2, earlyDecision.top2);
+
+      const delayedInitialLedger = join(root, "initial-delayed");
+      const delayedInitial = await runWorker("INITIAL", initialReadyId, delayedInitialLedger,
+        workerPreload(initialDate + "T21:00:00+09:00"), initialDate);
+      assert.equal(delayedInitial.exitCode, 0, delayedInitial.errors);
+      assert.deepEqual(readFileSync(delayedInitial.result.path), readFileSync(early.result.path));
+      const earlyReceipt = receipt("INITIAL", initialReadyId, earlyLedger, initialDate);
+      const delayedReceipt = receipt("INITIAL", initialReadyId, delayedInitialLedger, initialDate);
+      assert.notEqual(delayedReceipt.started_at, earlyReceipt.started_at);
+      assert.notEqual(delayedReceipt.completed_at, earlyReceipt.completed_at);
+      const beforeExisting = readFileSync(delayedInitial.result.path);
+      const existing = await runWorker("INITIAL", initialReadyId, delayedInitialLedger,
+        workerPreload(initialDate + "T21:05:00+09:00"), initialDate);
+      assert.equal(existing.exitCode, 0, existing.errors);
+      assert.equal(existing.result.status, "existing");
+      assert.deepEqual(readFileSync(delayedInitial.result.path), beforeExisting);
+
+      const initialRaceLedger = join(root, "initial-same-event-race");
+      const sameEventRace = await Promise.all([
+        runWorker("INITIAL", initialReadyId, initialRaceLedger, workerPreload(initialDate + "T21:01:00+09:00"), initialDate),
+        runWorker("INITIAL", initialReadyId, initialRaceLedger, workerPreload(initialDate + "T21:01:00+09:00"), initialDate),
+      ]);
+      for (const worker of sameEventRace) assert.equal(worker.exitCode, 0, worker.errors);
+      assert.deepEqual(sameEventRace.map(({ result }) => result.status).sort(), ["existing", "written"]);
+      assert.equal(emptyInitialFiles(initialRaceLedger), 1);
+
+      const partialToken = "f".repeat(32);
+      addInitialPoll(partialToken, 1, initialDate + "T09:01:00+09:00");
+      const partialInitialReady = recordInitialReady(ledger, partialToken, initialDate);
+      assert.ok(partialInitialReady.ready);
+      const partialInitialLedger = join(root, "initial-partial");
+      const partialInitial = await runWorker("INITIAL", partialInitialReady.ready.id, partialInitialLedger,
+        workerPreload(initialDate + "T21:00:00+09:00"), initialDate);
+      assert.equal(partialInitial.exitCode, 0, partialInitial.errors);
+      assert.equal(partialInitial.result.capture_outcome, "PARTIAL");
+      assert.equal(readCandidateDecision(partialInitialLedger, initialDate, "INITIAL").data_completeness.reports, "PARTIAL");
+
+      const distinctToken = "a".repeat(32);
+      addInitialPoll(distinctToken);
+      const distinctReady = recordInitialReady(ledger, distinctToken, initialDate);
+      assert.ok(distinctReady.ready);
+      assert.notEqual(distinctReady.ready.id, initialReadyId);
+      const distinctLedger = join(root, "initial-distinct-event-race");
+      const distinctEventRace = await Promise.all([
+        runWorker("INITIAL", initialReadyId, distinctLedger, workerPreload(initialDate + "T21:02:00+09:00"), initialDate),
+        runWorker("INITIAL", distinctReady.ready.id, distinctLedger, workerPreload(initialDate + "T21:02:00+09:00"), initialDate),
+      ]);
+      for (const worker of distinctEventRace) assert.equal(worker.exitCode, 0, worker.errors);
+      assert.deepEqual(distinctEventRace.map(({ result }) => result.status).sort(), ["skipped", "written"]);
+      assert.equal(emptyInitialFiles(distinctLedger), 1);
+
+      const removedReportId = producer.prepare("SELECT id FROM reports WHERE business_date = ? AND identity_key = ?")
+        .get(initialDate, "000003-report-0").id;
+      const changedInitial = async (label, mutate, restore, checkTop2 = false) => {
+        const changedLedger = join(root, `initial-mismatch-${label}`);
+        producer.exec(mutate);
+        try {
+          if (checkTop2) {
+            const replay = await captureCandidateDecision([
+              "--db", dbPath, "--ledger", join(root, `initial-replay-${label}`), "--date", initialDate, "--phase", "INITIAL",
+            ]);
+            if (checkTop2 === "reordered") assert.deepEqual(replay.top2, ["000001", "000003"]);
+            else assert.deepEqual(replay.top2, earlyDecision.top2);
+          }
+          const changed = await runWorker("INITIAL", initialReadyId, changedLedger,
+            workerPreload(initialDate + "T21:10:00+09:00"), initialDate);
+          assert.equal(changed.exitCode, 1);
+          assert.match(changed.errors, /INITIAL inputs differ from the producer readiness proof/);
+          assert.equal(receipt("INITIAL", initialReadyId, changedLedger, initialDate).status, "FAILED");
+          assert.equal(readCandidateDecision(changedLedger, initialDate, "INITIAL"), null);
+          assert.equal(emptyInitialFiles(changedLedger), 0);
+
+          const existing = await runWorker("INITIAL", initialReadyId, earlyLedger,
+            workerPreload(initialDate + "T21:11:00+09:00"), initialDate);
+          assert.equal(existing.exitCode, 0, existing.errors);
+          assert.equal(existing.result.status, "existing");
+          assert.equal(existing.result.decision_id, earlyDecision.decision_id);
+          assert.deepEqual(readFileSync(early.result.path), earlyDecisionBytes);
+        } finally {
+          producer.exec(restore);
+        }
+      };
+      await changedInitial("broker-reorders-top2-at-same-receipt-time",
+        `UPDATE reports SET broker_name=CASE identity_key WHEN '000001-report-1' THEN 'Broker B' ELSE 'Broker C' END
+         WHERE business_date='${initialDate}' AND identity_key IN ('000001-report-1','000001-report-2');
+         UPDATE daily_stock_summaries SET broker_display='Broker A (1), Broker B (1), Broker C (1)'
+         WHERE business_date='${initialDate}' AND stock_code='000001'`,
+        `UPDATE reports SET broker_name='Broker A' WHERE business_date='${initialDate}' AND identity_key IN ('000001-report-1','000001-report-2');
+         UPDATE daily_stock_summaries SET broker_display='Broker A (3)'
+         WHERE business_date='${initialDate}' AND stock_code='000001'`, "reordered");
+      await changedInitial("selected-target-same-receipt-time",
+        `UPDATE reports SET target_price_value=target_price_value+100 WHERE business_date='${initialDate}' AND identity_key='000003-report-0'`,
+        `UPDATE reports SET target_price_value=120000 WHERE business_date='${initialDate}' AND identity_key='000003-report-0'`, true);
+      await changedInitial("summary-same-receipt-time",
+        `UPDATE daily_stock_summaries SET mention_count=mention_count+1 WHERE business_date='${initialDate}' AND stock_code='000003'`,
+        `UPDATE daily_stock_summaries SET mention_count=3 WHERE business_date='${initialDate}' AND stock_code='000003'`);
+      await changedInitial("removed-report",
+        `DELETE FROM reports WHERE business_date='${initialDate}' AND identity_key='000003-report-0'`,
+        `INSERT INTO reports (id, business_date, identity_key, stock_name, stock_code, title, broker_name, published_at, collected_at, opinion_normalized, target_price_value)
+         VALUES (${removedReportId}, '${initialDate}', '000003-report-0', 'Initial 000003', '000003', 'Initial synthetic report 000003 0', 'Broker B', '${initialDate}T08:30:00+09:00', '${reportTime}', 'N/A', 120000)`);
+      await changedInitial("unselected-row-same-receipt-time",
+        `UPDATE reports SET target_price_value=target_price_value+100 WHERE business_date='${initialDate}' AND identity_key='000001-report-0'`,
+        `UPDATE reports SET target_price_value=120000 WHERE business_date='${initialDate}' AND identity_key='000001-report-0'`, true);
+
+      const failedNoReadiness = join(root, "initial-no-readiness");
+      const missingInitial = await runWorker("INITIAL", 999999, failedNoReadiness,
+        workerPreload(initialDate + "T21:00:00+09:00"), initialDate);
+      assert.equal(missingInitial.exitCode, 1);
+      assert.equal(readCandidateDecision(failedNoReadiness, initialDate, "INITIAL"), null);
+      assert.equal(emptyInitialFiles(failedNoReadiness), 0);
     } finally {
       producer.close();
     }

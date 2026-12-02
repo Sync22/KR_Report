@@ -127,6 +127,10 @@ function assertDecisionInput(input: CandidateDecisionInput): void {
   if (input.origin === "CAPTURED" && (typeof input.selector_revision !== "string" || !input.selector_revision.trim())) {
     throw new TypeError("Captured decisions require a selector revision");
   }
+  if (input.initial_input_sha256 !== undefined && (input.origin !== "CAPTURED" || input.phase !== "INITIAL" ||
+      !input.capture_trigger_event_reference || !/^[a-f0-9]{64}$/.test(input.initial_input_sha256))) {
+    throw new TypeError("INITIAL input proof is invalid");
+  }
   if (input.close_input_sha256 !== undefined && (input.origin !== "CAPTURED" || input.phase !== "CLOSE" ||
       !input.capture_trigger_event_reference || !/^[a-f0-9]{64}$/.test(input.close_input_sha256))) {
     throw new TypeError("CLOSE input proof is invalid");

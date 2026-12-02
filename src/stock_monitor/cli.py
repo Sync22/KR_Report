@@ -18667,83 +18667,33 @@ def _record_candidate_decision_ready(
 ) -> dict[str, object] | None:
     if os.getenv("STOCK_MONITOR_CANDIDATE_LIFECYCLE_CAPTURE") != "1":
         return None
-    if phase == "INITIAL":
-        if not not_before or not source_event_token:
-            return None
-        summaries = repository.list_daily_summaries(business_date)
-        coded_summary_count = sum(1 for row in summaries if re.fullmatch(r"\d{6}", str(row.stock_code or "")))
-        with repository.connect() as connection:
-            poll_event = connection.execute(
+    if phase not in ("INITIAL", "CLOSE"):
+        raise ValueError("Candidate decision capture phase must be INITIAL or CLOSE")
+    if not source_event_token or (phase == "INITIAL" and not_before is None):
+        return None
+    day = business_date.isoformat()
+    after = not_before.isoformat() if not_before else None
+    token_field = f";candidate_capture_token={source_event_token};"
+    with repository.connect() as connection, connection:
+        # Keep writers out between the selector snapshot and the readiness commit.
+        connection.execute("BEGIN IMMEDIATE")
+        if phase == "INITIAL":
+            component, event_type = "poll", "candidate-decision-ready"
+            source = connection.execute(
                 """
                 SELECT id, event_time, status, detail
                 FROM operation_events
                 WHERE component = 'poll' AND event_type = 'manual-poll' AND status = 'success'
-                  AND business_date = ? AND event_time >= ? AND INSTR(COALESCE(detail, ''), ?) > 0
+                  AND business_date = ? AND event_time >= ?
+                  AND INSTR(';' || REPLACE(COALESCE(detail, ''), '; ', ';') || ';', ?) > 0
                 ORDER BY event_time DESC, id DESC
                 LIMIT 1
                 """,
-                (business_date.isoformat(), not_before.isoformat(), source_event_token),
+                (day, after, token_field),
             ).fetchone()
-        if not poll_event:
-            return None
-        reports = repository.list_reports_for_business_date(business_date)
-        try:
-            parse_error_value = _extract_detail_field(poll_event["detail"], "api_item_parse_errors")
-            parse_errors = int(parse_error_value) if parse_error_value is not None else None
-        except ValueError:
-            parse_errors = None
-        api_empty_response_confirmed = _extract_detail_field(poll_event["detail"], "api_empty_response_confirmed") == "1"
-        api_response_unverified = _extract_detail_field(poll_event["detail"], "api_response_unverified") == "1"
-        source_empty_confirmed = _extract_detail_field(poll_event["detail"], "empty_population_confirmed") == "1"
-        raw_api_item_count = _extract_detail_field(poll_event["detail"], "api_raw_item_count")
-        candidate_rows_count = _extract_detail_field(poll_event["detail"], "candidate_rows_count")
-        summary_refreshed = any(summary.generated_at >= not_before for summary in summaries)
-        if api_response_unverified:
-            return None
-        confirmed_raw_empty = (
-            not summaries
-            and not reports
-            and api_empty_response_confirmed
-            and source_empty_confirmed
-            and raw_api_item_count == "0"
-            and candidate_rows_count == "0"
-            and parse_errors == 0
-        )
-        if summaries:
-            if not summary_refreshed or not reports:
-                return None
-            if coded_summary_count == 0 and parse_errors != 0:
-                return None
-        elif not confirmed_raw_empty:
-            return None
-        component = "poll"
-        event_type = "candidate-decision-ready"
-        detail = json.dumps({
-            "producer": "scheduled-poll",
-            "source_event_id": int(poll_event["id"]),
-            "source_event_time": str(poll_event["event_time"]),
-            "source_status": str(poll_event["status"]),
-            "source_capture_token": source_event_token,
-            "api_item_parse_errors": parse_errors,
-            "api_raw_item_count": int(raw_api_item_count) if raw_api_item_count and raw_api_item_count.isdigit() else None,
-            "api_empty_response_confirmed": api_empty_response_confirmed,
-            "api_response_unverified": api_response_unverified,
-            "empty_population_confirmed": confirmed_raw_empty,
-            "candidate_rows_count": int(candidate_rows_count) if candidate_rows_count and candidate_rows_count.isdigit() else None,
-            "same_day_report_count": len(reports),
-            "summary_count": len(summaries),
-            "coded_summary_count": coded_summary_count,
-        }, separators=(",", ":"))
-        status = "success"
-    elif phase == "CLOSE":
-        if not source_event_token:
-            return None
-        component = "candidate-decision"
-        event_type = "capture-ready"
-        status = "success"
-        with repository.connect() as connection, connection:
-            connection.execute("BEGIN IMMEDIATE")
-            toss_event = connection.execute(
+        else:
+            component, event_type = "candidate-decision", "capture-ready"
+            source = connection.execute(
                 """
                 SELECT id, event_time, status, detail
                 FROM operation_events
@@ -18754,13 +18704,73 @@ def _record_candidate_decision_ready(
                 ORDER BY event_time DESC, id DESC
                 LIMIT 1
                 """,
-                (
-                    business_date.isoformat(),
-                    not_before.isoformat() if not_before else None,
-                    not_before.isoformat() if not_before else None,
-                    f";candidate_capture_token={source_event_token};",
-                ),
+                (day, after, after, token_field),
             ).fetchone()
+        if not source or _extract_detail_field(source["detail"], "candidate_capture_token") != source_event_token:
+            return None
+        summaries = connection.execute(
+            "SELECT stock_code, generated_at FROM daily_stock_summaries WHERE business_date = ?",
+            (day,),
+        ).fetchall()
+        coded_summary_count = sum(bool(re.fullmatch(r"\d{6}", row["stock_code"] or "")) for row in summaries)
+        detail = {
+            "source_event_id": int(source["id"]),
+            "source_event_time": str(source["event_time"]),
+            "source_status": str(source["status"]),
+            "summary_count": len(summaries),
+            "coded_summary_count": coded_summary_count,
+        }
+        if phase == "INITIAL":
+            report_count = connection.execute(
+                "SELECT COUNT(*) FROM reports WHERE business_date = ?", (day,),
+            ).fetchone()[0]
+            try:
+                parse_error_value = _extract_detail_field(source["detail"], "api_item_parse_errors")
+                parse_errors = int(parse_error_value) if parse_error_value is not None else None
+            except ValueError:
+                parse_errors = None
+            api_empty_response_confirmed = _extract_detail_field(source["detail"], "api_empty_response_confirmed") == "1"
+            api_response_unverified = _extract_detail_field(source["detail"], "api_response_unverified") == "1"
+            source_empty_confirmed = _extract_detail_field(source["detail"], "empty_population_confirmed") == "1"
+            raw_api_item_count = _extract_detail_field(source["detail"], "api_raw_item_count")
+            candidate_rows_count = _extract_detail_field(source["detail"], "candidate_rows_count")
+            if api_response_unverified:
+                return None
+            confirmed_raw_empty = (
+                not summaries
+                and not report_count
+                and api_empty_response_confirmed
+                and source_empty_confirmed
+                and raw_api_item_count == "0"
+                and candidate_rows_count == "0"
+                and parse_errors == 0
+            )
+            if summaries:
+                summary_refreshed = any(datetime.fromisoformat(row["generated_at"]) >= not_before for row in summaries)
+                if not summary_refreshed or not report_count or (coded_summary_count == 0 and parse_errors != 0):
+                    return None
+            elif not confirmed_raw_empty:
+                return None
+            detail.update(
+                producer="scheduled-poll",
+                source_capture_token=source_event_token,
+                api_item_parse_errors=parse_errors,
+                api_raw_item_count=int(raw_api_item_count) if raw_api_item_count and raw_api_item_count.isdigit() else None,
+                api_empty_response_confirmed=api_empty_response_confirmed,
+                api_response_unverified=api_response_unverified,
+                empty_population_confirmed=confirmed_raw_empty,
+                candidate_rows_count=int(candidate_rows_count) if candidate_rows_count and candidate_rows_count.isdigit() else None,
+                same_day_report_count=report_count,
+            )
+        else:
+            try:
+                candidate_targets = int(_extract_detail_field(source["detail"], "candidate_targets") or "")
+                candidate_missing = int(_extract_detail_field(source["detail"], "candidate_missing") or "")
+            except ValueError:
+                return None
+            empty_candidate_targets = candidate_targets == 0 and candidate_missing == 0
+            if not summaries and not empty_candidate_targets:
+                return None
             after_close_news = connection.execute(
                 """
                 SELECT status
@@ -18770,93 +18780,55 @@ def _record_candidate_decision_ready(
                 ORDER BY event_time DESC, id DESC
                 LIMIT 1
                 """,
-                (
-                    business_date.isoformat(),
-                    not_before.isoformat() if not_before else None,
-                    not_before.isoformat() if not_before else None,
-                ),
+                (day, after, after),
             ).fetchone()
-            if not toss_event or _extract_detail_field(toss_event["detail"], "candidate_capture_token") != source_event_token:
-                return None
-            try:
-                candidate_targets = int(_extract_detail_field(toss_event["detail"], "candidate_targets") or "")
-                candidate_missing = int(_extract_detail_field(toss_event["detail"], "candidate_missing") or "")
-            except ValueError:
-                return None
-            summaries = connection.execute(
-                "SELECT stock_code FROM daily_stock_summaries WHERE business_date = ?",
-                (business_date.isoformat(),),
-            ).fetchall()
-            empty_candidate_targets = candidate_targets == 0 and candidate_missing == 0
-            if not summaries and not empty_candidate_targets:
-                return None
+            detail.update(
+                candidate_targets=candidate_targets,
+                candidate_missing=candidate_missing,
+                empty_candidate_targets_confirmed=empty_candidate_targets,
+                after_close_news_status=str(after_close_news["status"]) if after_close_news else "NOT_RECORDED",
+            )
 
-            # Keep writers out between the selector snapshot and the readiness commit.
-            cutoff = datetime.now(ZoneInfo(config.timezone)).isoformat()
-            ledger = os.getenv("STOCK_MONITOR_CANDIDATE_TRACKING_LEDGER", "").strip() or "data/candidate-decisions"
+        cutoff = datetime.now(ZoneInfo(config.timezone)).isoformat()
+        ledger = os.getenv("STOCK_MONITOR_CANDIDATE_TRACKING_LEDGER", "").strip() or "data/candidate-decisions"
+        status = "success"
+        try:
             proof = subprocess.run(
                 [
                     "node", "--conditions=react-server", "--experimental-strip-types",
                     str(config.root_dir / "web" / "scripts" / "capture-candidate-decision.mjs"),
-                    "--prepare-close", str(repository.db_path.resolve()), str((config.root_dir / ledger).resolve()),
-                    business_date.isoformat(), cutoff, str(toss_event["id"]),
+                    f"--prepare-{phase.lower()}", str(repository.db_path.resolve()), str((config.root_dir / ledger).resolve()),
+                    day, cutoff, str(source["id"]),
                 ],
                 cwd=config.root_dir, capture_output=True, text=True, encoding="utf-8", timeout=15, check=False,
                 env=_candidate_capture_environment(config),
             )
             if proof.returncode:
-                raise RuntimeError(f"CLOSE readiness proof failed: {proof.stderr.strip()}")
-            close_input_proof = json.loads(proof.stdout)
-            if not isinstance(close_input_proof, dict) or not re.fullmatch(r"[a-f0-9]{64}", str(close_input_proof.get("sha256", ""))):
-                raise ValueError("CLOSE readiness proof has no valid digest")
-            detail = json.dumps({
-                "source_event_id": int(toss_event["id"]),
-                "source_event_time": str(toss_event["event_time"]),
-                "source_status": str(toss_event["status"]),
-                "candidate_targets": candidate_targets,
-                "candidate_missing": candidate_missing,
-                "empty_candidate_targets_confirmed": empty_candidate_targets,
-                "after_close_news_status": str(after_close_news["status"]) if after_close_news else "NOT_RECORDED",
-                "summary_count": len(summaries),
-                "coded_summary_count": sum(bool(re.fullmatch(r"\d{6}", row["stock_code"] or "")) for row in summaries),
-                "capture_token": secrets.token_hex(16),
-                "close_input_proof": close_input_proof,
-            }, separators=(",", ":"))
-            cursor = connection.execute(
-                "INSERT INTO operation_events (event_time, component, event_type, status, business_date, detail) VALUES (?, ?, ?, ?, ?, ?)",
-                (cutoff, component, event_type, status, business_date.isoformat(), detail),
-            )
-            return {
-                "id": cursor.lastrowid, "event_time": cutoff, "component": component, "event_type": event_type,
-                "status": status, "business_date": business_date.isoformat(), "detail": detail,
-            }
-    else:
-        raise ValueError("Candidate decision capture phase must be INITIAL or CLOSE")
-
-    capture_token = secrets.token_hex(16)
-    detail = json.dumps({**json.loads(detail), "capture_token": capture_token}, separators=(",", ":"))
-    repository.record_operation_event(_operation_event(
-        config,
-        component=component,
-        event_type=event_type,
-        status=status,
-        business_date=business_date,
-        detail=detail,
-    ))
-    with repository.connect() as connection:
-        row = connection.execute(
-            """
-            SELECT id, event_time, status, component, event_type, business_date, detail
-            FROM operation_events
-            WHERE component = ? AND event_type = ? AND business_date = ? AND detail = ?
-            ORDER BY id DESC
-            LIMIT 1
-            """,
-            (component, event_type, business_date.isoformat(), detail),
-        ).fetchone()
-    if row is None:
-        return None
-    return dict(row)
+                raise RuntimeError(f"{phase} readiness proof failed: {proof.stderr.strip()}")
+            input_proof = json.loads(proof.stdout)
+            if not isinstance(input_proof, dict) or not re.fullmatch(r"[a-f0-9]{64}", str(input_proof.get("sha256", ""))):
+                raise ValueError(f"{phase} readiness proof has no valid digest")
+            detail[f"{phase.lower()}_input_proof"] = input_proof
+        except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as exc:
+            if phase != "INITIAL":
+                raise
+            connection.rollback()
+            status = "failed"
+            cutoff = datetime.now(ZoneInfo(config.timezone)).isoformat()
+            detail["error"] = str(exc)
+            print(f"Candidate INITIAL readiness could not be proven: {exc}", file=sys.stderr)
+        detail["capture_token"] = secrets.token_hex(16)
+        serialized = json.dumps(detail, separators=(",", ":"))
+        cursor = connection.execute(
+            "INSERT INTO operation_events (event_time, component, event_type, status, business_date, detail) VALUES (?, ?, ?, ?, ?, ?)",
+            (cutoff, component, event_type, status, day, serialized),
+        )
+        if status == "failed":
+            return None
+        return {
+            "id": cursor.lastrowid, "event_time": cutoff, "component": component, "event_type": event_type,
+            "status": status, "business_date": day, "detail": serialized,
+        }
 
 
 def _candidate_capture_environment(config: RuntimeConfig) -> dict[str, str]:

@@ -117,6 +117,7 @@ export type CandidateDecisionInput = CandidateDecisionSource & {
   data_completeness?: CandidateDataCompleteness;
   capture_event_reference?: CandidateCaptureEventReference;
   capture_trigger_event_reference?: CandidateCaptureEventReference;
+  initial_input_sha256?: string;
   close_input_sha256?: string;
   initial_comparison?: CandidateInitialComparison;
 };

@@ -288,17 +288,31 @@ function compareCloseFieldReceipts(report, inputs, codes, event) {
   }
 }
 
+function readDecisionInputs(db, date, cutoff) {
+  let inputs;
+  const source = buildCandidateDecisionSourceFromDatabase(db, date, new Date(cutoff), cutoff, (value) => { inputs = value; });
+  return { inputs, source };
+}
+
+function hashInputProof(proof) {
+  return createHash("sha256").update(JSON.stringify(proof, normalizedInputs), "utf8").digest("hex");
+}
+
+function readInitialInputs(db, date, cutoff, sourceEvent, selectorRevision) {
+  const { inputs, source } = readDecisionInputs(db, date, cutoff);
+  return { source, sha256: hashInputProof({ version: 1, phase: "INITIAL", date, cutoff, selectorRevision, sourceEvent, inputs, source }) };
+}
+
 function readCloseInputs(db, date, cutoff, sourceEvent, selectorRevision, initialDecisionId) {
   const manifest = detailField(sourceEvent.detail, "candidate_field_receipts");
   if (!manifest) throw new Error("CLOSE source event is missing producer field receipts");
   const coverage = JSON.parse(manifest);
-  let inputs;
-  const source = buildCandidateDecisionSourceFromDatabase(db, date, new Date(cutoff), cutoff, (value) => { inputs = value; });
+  const { inputs, source } = readDecisionInputs(db, date, cutoff);
   const codes = source.population.map((row) => row.stock_code).filter((code) => /^\d{6}$/.test(code)).sort();
   compareCloseFieldReceipts(coverage, inputs, codes, sourceEvent);
-  const sha256 = createHash("sha256").update(JSON.stringify({
+  const sha256 = hashInputProof({
     version: 1, date, cutoff, selectorRevision, initialDecisionId, sourceEvent, coverage, inputs, source,
-  }, normalizedInputs), "utf8").digest("hex");
+  });
   return { source, sha256 };
 }
 
@@ -314,10 +328,10 @@ async function candidateSelectorRevision() {
   return `git:${head}:candidate-evidence:${selectorSourceHash}`;
 }
 
-export async function prepareCloseDecision(databasePath, ledgerPath, date, cutoff, eventId) {
+async function prepareDecisionProof(phase, databasePath, ledgerPath, date, cutoff, eventId) {
   if (relative(resolve(projectRoot, "data/stock_monitor.db"), resolve(databasePath)) !== "" ||
       !isTradingBusinessDay(date) || kstDate(cutoff) !== date || !Number.isSafeInteger(eventId) || eventId < 1) {
-    throw new Error("Invalid CLOSE producer proof request");
+    throw new Error(`Invalid ${phase} producer proof request`);
   }
   const selectorRevision = await candidateSelectorRevision();
   const { db } = openCandidateDecisionSnapshot(databasePath);
@@ -325,11 +339,20 @@ export async function prepareCloseDecision(databasePath, ledgerPath, date, cutof
     const sourceEvent = db.prepare(`
       SELECT id, event_time, component, event_type, status, business_date, detail
       FROM operation_events
-      WHERE id = ? AND business_date = ? AND component = 'toss-market-context'
-        AND event_type = 'capture' AND status IN ('completed', 'partial')
+      WHERE id = ? AND business_date = ?
     `).get(eventId, date);
     if (!sourceEvent || kstDate(sourceEvent.event_time) !== date ||
-        instantMicros(sourceEvent.event_time, "Toss capture event") > instantMicros(cutoff, "CLOSE cutoff")) {
+        instantMicros(sourceEvent.event_time, "producer event") > instantMicros(cutoff, `${phase} cutoff`)) {
+      throw new Error(`Missing committed producer event before the ${phase} cutoff`);
+    }
+    if (phase === "INITIAL") {
+      if (sourceEvent.component !== "poll" || sourceEvent.event_type !== "manual-poll" || sourceEvent.status !== "success") {
+        throw new Error("Missing committed Poll before the INITIAL cutoff");
+      }
+      return { sha256: readInitialInputs(db, date, cutoff, sourceEvent, selectorRevision).sha256 };
+    }
+    if (sourceEvent.component !== "toss-market-context" || sourceEvent.event_type !== "capture" ||
+        !["completed", "partial"].includes(sourceEvent.status)) {
       throw new Error("Missing committed Toss capture before the CLOSE cutoff");
     }
     const initialDecisionId = readCloseInitial(ledgerPath, date, cutoff)?.decision_id ?? null;
@@ -444,6 +467,7 @@ function captureAttemptPath(ledgerPath, date, phase, eventId) {
 export function writeCaptureAttempt(ledgerPath, date, phase, eventId, status, attemptId, details = {}) {
   const path = captureAttemptPath(ledgerPath, date, phase, eventId);
   let previousStatus = null;
+  let startedAt;
   if (existsSync(path)) {
     const previous = JSON.parse(readFileSync(path, "utf8"));
     if (previous.business_date !== date || previous.phase !== phase || previous.event_id !== eventId ||
@@ -453,7 +477,14 @@ export function writeCaptureAttempt(ledgerPath, date, phase, eventId, status, at
     previousStatus = previous.status === "RUNNING"
       ? previous.attempt_id === attemptId ? previous.previous_status ?? null : "INTERRUPTED"
       : previous.status === "QUEUED" ? "INTERRUPTED" : previous.status;
+    if (previous.attempt_id === attemptId && previous.status === "RUNNING") {
+      startedAt = previous.started_at ?? previous.updated_at;
+    }
   }
+  const updatedAt = new Date().toISOString();
+  const initialTiming = status === "RUNNING"
+    ? { started_at: updatedAt }
+    : { started_at: startedAt, completed_at: updatedAt };
   const state = {
     schema_version: 1,
     business_date: date,
@@ -461,7 +492,8 @@ export function writeCaptureAttempt(ledgerPath, date, phase, eventId, status, at
     event_id: eventId,
     attempt_id: attemptId,
     status,
-    updated_at: new Date().toISOString(),
+    updated_at: updatedAt,
+    ...(phase === "INITIAL" ? initialTiming : {}),
     ...(previousStatus ? { previous_status: previousStatus } : {}),
     ...details,
   };
@@ -571,7 +603,7 @@ export async function captureCandidateDecision(argv) {
       let initial = null;
       let skippedDecision = null;
       let selectorRevision = null;
-      let closeInputHash = null;
+      let captureInputHash = null;
       try {
         if (options.record && kstDate(capturedAt) !== options.date) {
           throw new Error("A CAPTURED decision must use today's KST business date");
@@ -592,28 +624,28 @@ export async function captureCandidateDecision(argv) {
           }
           if (!skippedDecision) {
             if (events) assertSummariesMatchTrigger(db, options.date, events);
-            if (events && options.phase === "CLOSE") {
-              const proof = triggerDetail.close_input_proof;
+            if (events) {
+              const isClose = options.phase === "CLOSE";
+              const proof = isClose ? triggerDetail.close_input_proof : triggerDetail.initial_input_proof;
               if (!proof || !/^[a-f0-9]{64}$/.test(proof.sha256) ||
-                  !(proof.initial_decision_id === null || /^[a-f0-9]{64}$/.test(proof.initial_decision_id))) {
-                throw new Error("CLOSE readiness event lacks a valid producer input proof");
+                  (isClose && !(proof.initial_decision_id === null || /^[a-f0-9]{64}$/.test(proof.initial_decision_id)))) {
+                throw new Error(`${options.phase} readiness event lacks a valid producer input proof`);
               }
               selectorRevision = await candidateSelectorRevision();
-              const frozen = readCloseInputs(db, options.date, decisionAsOf, sourceEvent, selectorRevision, proof.initial_decision_id);
-              if (frozen.sha256 !== proof.sha256) throw new Error("CLOSE inputs differ from the producer readiness proof");
-              closeInputHash = frozen.sha256;
+              const frozen = isClose
+                ? readCloseInputs(db, options.date, decisionAsOf, sourceEvent, selectorRevision, proof.initial_decision_id)
+                : readInitialInputs(db, options.date, decisionAsOf, events.pollEvent, selectorRevision);
+              if (frozen.sha256 !== proof.sha256) throw new Error(`${options.phase} inputs differ from the producer readiness proof`);
+              captureInputHash = frozen.sha256;
               source = frozen.source;
-              if (proof.initial_decision_id !== null) {
+              if (isClose && proof.initial_decision_id !== null) {
                 initial = readCloseInitial(ledgerPath, options.date, decisionAsOf);
                 if (initial?.decision_id !== proof.initial_decision_id) {
                   throw new Error("CLOSE cannot recover the INITIAL decision referenced by producer readiness");
                 }
               }
             } else {
-              const sourceNow = decisionAsOf ? new Date(decisionAsOf) : new Date(capturedAt);
-              source = decisionAsOf
-                ? buildCandidateDecisionSourceFromDatabase(db, options.date, sourceNow, decisionAsOf)
-                : buildCandidateDecisionSourceFromDatabase(db, options.date, sourceNow);
+              source = buildCandidateDecisionSourceFromDatabase(db, options.date, new Date(capturedAt));
             }
             if (events) source = validateCapturedCandidateSource(source, options.phase, events, initial);
           }
@@ -641,7 +673,6 @@ export async function captureCandidateDecision(argv) {
           capture_outcome: skippedDecision.capture_outcome ?? null,
         };
       }
-      if (options.record && !selectorRevision) selectorRevision = await candidateSelectorRevision();
       const emptyInitial = triggerDetail?.summary_count === 0 ? initial : null;
       const completeness = options.record ? dataCompleteness(source, options.phase, sourceEvent, triggerDetail, emptyInitial) : null;
       const captureOutcome = options.record && (sourceEvent?.status === "partial" ||
@@ -654,7 +685,7 @@ export async function captureCandidateDecision(argv) {
         business_date: options.date,
         phase: options.phase,
         origin: options.record ? "CAPTURED" : "RECONSTRUCTED",
-        captured_at: closeInputHash ? decisionAsOf : capturedAt,
+        captured_at: decisionAsOf ?? capturedAt,
         decision_as_of: decisionAsOf,
         policy_version: CANDIDATE_SELECTION_POLICY_VERSION,
         selector_revision: options.record ? selectorRevision : null,
@@ -678,7 +709,9 @@ export async function captureCandidateDecision(argv) {
           },
         } : {}),
         ...comparison,
-        ...(closeInputHash ? { close_input_sha256: closeInputHash } : {}),
+        ...(captureInputHash ? {
+          [options.phase === "CLOSE" ? "close_input_sha256" : "initial_input_sha256"]: captureInputHash,
+        } : {}),
       });
       const write = writeCandidateDecision(ledgerPath, sealed);
       published = true;
@@ -718,12 +751,13 @@ export async function captureCandidateDecision(argv) {
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
   try {
-    if (process.argv[2] === "--prepare-close") {
+    if (["--prepare-initial", "--prepare-close"].includes(process.argv[2])) {
+      const phase = process.argv[2] === "--prepare-close" ? "CLOSE" : "INITIAL";
       const [database, ledger, date, cutoff, eventId, ...extra] = process.argv.slice(3);
       if (!database || !ledger || !date || !cutoff || !/^\d+$/.test(eventId ?? "") || extra.length) {
-        throw new Error("Usage: --prepare-close DATABASE LEDGER DATE CUTOFF SOURCE_EVENT_ID");
+        throw new Error(`Usage: ${process.argv[2]} DATABASE LEDGER DATE CUTOFF SOURCE_EVENT_ID`);
       }
-      process.stdout.write(`${JSON.stringify(await prepareCloseDecision(database, ledger, date, cutoff, Number(eventId)))}\n`);
+      process.stdout.write(`${JSON.stringify(await prepareDecisionProof(phase, database, ledger, date, cutoff, Number(eventId)))}\n`);
     } else {
       if (process.argv.includes("--require-event")) process.stderr.write(`Candidate capture worker started (pid=${process.pid}).\n`);
       const result = await captureCandidateDecision(process.argv.slice(2));
