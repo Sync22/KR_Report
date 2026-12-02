@@ -16,7 +16,7 @@ const MARKET_HISTORY_SOURCE = "krx";
 const DEFAULT_HOLIDAYS = new Set([
   "2024-01-01", "2024-02-09", "2024-02-12", "2024-03-01", "2024-04-10", "2024-05-01",
   "2024-05-06", "2024-05-15", "2024-06-06", "2024-08-15", "2024-09-16", "2024-09-17",
-  "2024-09-18", "2024-10-03", "2024-10-09", "2024-12-25", "2024-12-31",
+  "2024-09-18", "2024-10-01", "2024-10-03", "2024-10-09", "2024-12-25", "2024-12-31",
   "2025-01-01", "2025-01-27", "2025-01-28", "2025-01-29", "2025-01-30", "2025-03-03",
   "2025-05-01", "2025-05-05", "2025-05-06", "2025-06-03", "2025-06-06", "2025-08-15",
   "2025-10-03", "2025-10-06", "2025-10-07", "2025-10-08", "2025-10-09", "2025-12-25",
@@ -169,6 +169,12 @@ type NewsInputs = {
   poll_attempts: CandidateNewsAttempt[];
 };
 
+type CandidateDecisionInputRows = {
+  marketRefs: Map<string, StockMarketRow>;
+  tossBaselines: Map<string, TossBaselineRow>;
+  flowRows: { sameDay: Map<string, StockFlowRow[]>; history: Map<string, StockFlowRow[]> };
+} & Record<string, unknown>;
+
 function queryDate(value: string, days: number): string {
   const date = new Date(value + "T00:00:00.000Z");
   date.setUTCDate(date.getUTCDate() + days);
@@ -224,6 +230,17 @@ function cutoffParameters(cutoff: string | null): string[] {
 
 function publicationTimePrecision(value: string): "DATE_ONLY" | "SOURCE_TIMESTAMP" {
   return /T00:00:00(?:\.0{1,6})?(?:Z|[+-]\d{2}:\d{2})$/.test(value) ? "DATE_ONLY" : "SOURCE_TIMESTAMP";
+}
+
+function receiptTiming(receivedAt: string | null, publishedAt?: string): Pick<
+  CandidateEvidenceReceipt, "received_at" | "published_at" | "publication_time_precision"
+> {
+  return {
+    received_at: timestampMicros(receivedAt) === null ? null : receivedAt,
+    ...(publishedAt && timestampMicros(publishedAt) !== null
+      ? { published_at: publishedAt, publication_time_precision: publicationTimePrecision(publishedAt) }
+      : {}),
+  };
 }
 
 function uniqueStockCodes(summaries: SummaryRow[]): string[] {
@@ -1214,6 +1231,7 @@ function buildCandidateEvidenceSnapshot(
   holidays: Set<string>,
   captureDecisionSource?: (source: CandidateDecisionSource) => void,
   receiptCutoff: string | null = null,
+  captureInputRows?: (inputs: CandidateDecisionInputRows) => void,
 ): CandidateEvidenceResponse {
   if (!isBusinessDate(businessDate)) throw new RangeError("Invalid candidate evidence date");
   if (!Number.isInteger(limit) || limit < 1 || limit > MAX_LIMIT) throw new RangeError("Invalid candidate evidence limit");
@@ -1330,6 +1348,11 @@ function buildCandidateEvidenceSnapshot(
       SELECT COUNT(*) AS count FROM daily_stock_summaries
       WHERE business_date = ? AND (stock_code IS NULL OR TRIM(stock_code) = '')${cutoffFilter("generated_at", receiptCutoff)}
     `).get(businessDate, ...cutoffParameters(receiptCutoff))?.count ?? 0);
+    captureInputRows?.({
+      timezone, recentDates, storedSummaries, reports, marketRefs, marketFlows, reportContext,
+      flowRows, marketHistory, marketIndexes, tossBaselines, newsInputs, regularDecision,
+      previousTargetReportsByCode, missingCodeCount,
+    });
     const population: CandidateDecisionRow[] = rows
       .filter((row) => String(row.stock_code ?? "").trim().length > 0)
       .map((row) => {
@@ -1344,10 +1367,7 @@ function buildCandidateEvidenceSnapshot(
           const key = kind + ":" + reference;
           if (receiptRefs.has(key)) return;
           receiptRefs.add(key);
-          receipts.push({
-            kind, reference, received_at: receivedAt,
-            ...(publishedAt ? { published_at: publishedAt, publication_time_precision: publicationTimePrecision(publishedAt) } : {}),
-          });
+          receipts.push({ kind, reference, ...receiptTiming(receivedAt, publishedAt) });
         };
         const brokerTargets: CandidateDecisionRow["broker_targets"] = [];
         for (const report of sourceReports) {
@@ -1358,10 +1378,8 @@ function buildCandidateEvidenceSnapshot(
               broker: report.broker_name.trim(),
               target: report.target_price_value,
               reference,
-              received_at: report.collected_at ?? null,
               business_date: report.business_date,
-              published_at: report.published_at,
-              publication_time_precision: publicationTimePrecision(report.published_at),
+              ...receiptTiming(report.collected_at ?? null, report.published_at),
             });
           }
         }
@@ -1508,13 +1526,14 @@ export function buildCandidateDecisionSourceFromDatabase(
   businessDate: string,
   now = new Date(),
   receiptCutoff?: Date | string,
+  captureInputRows?: (inputs: CandidateDecisionInputRows) => void,
 ): CandidateDecisionSource {
   const cutoff = receiptCutoff instanceof Date ? receiptCutoff.toISOString() : receiptCutoff ?? null;
   if (cutoff && timestampMicros(cutoff) === null) throw new RangeError("Invalid candidate decision receipt cutoff");
   let source: CandidateDecisionSource | null = null;
   const timezone = process.env.STOCK_MONITOR_TIMEZONE?.trim() || "Asia/Seoul";
   buildCandidateEvidenceSnapshot(database, businessDate, 1, now, timezone, holidayOverrides(),
-    (value) => { source = value; }, cutoff);
+    (value) => { source = value; }, cutoff, captureInputRows);
   if (!source) throw new Error("Candidate decision source was not captured");
   return source;
 }

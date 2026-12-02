@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
 import { mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import os from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
@@ -180,6 +182,71 @@ test("ledger writes content-addressed immutable files and repeated captures are 
     assert.deepEqual(readFileSync(decisionPath), originalBytes);
     assert.equal(statSync(decisionPath).mtimeMs, originalStat.mtimeMs);
     assert.deepEqual(readCandidateDecision(ledgerDirectory, "2026-12-01", "INITIAL"), decision);
+  });
+});
+
+test("published ledger content stays successful when temporary-link cleanup fails", () => {
+  temporaryLedger((ledgerDirectory) => {
+    const decision = sealCandidateDecision(input());
+    const originalUnlink = fs.unlinkSync;
+    let cleanupFailed = false;
+    fs.unlinkSync = (path, ...args) => {
+      if (String(path).endsWith(".tmp")) {
+        cleanupFailed = true;
+        const error = new Error("simulated EPERM after publication");
+        error.code = "EPERM";
+        throw error;
+      }
+      return originalUnlink(path, ...args);
+    };
+    syncBuiltinESMExports();
+    let written;
+    try {
+      written = writeCandidateDecision(ledgerDirectory, decision);
+    } finally {
+      fs.unlinkSync = originalUnlink;
+      syncBuiltinESMExports();
+    }
+
+    assert.equal(cleanupFailed, true);
+    assert.equal(written.status, "written");
+    assert.match(written.cleanup_error, /EPERM/);
+    assert.equal(readCandidateDecision(ledgerDirectory, "2026-12-01", "INITIAL")?.decision_id, decision.decision_id);
+    assert.equal(writeCandidateDecision(ledgerDirectory, decision).status, "existing");
+  });
+});
+
+test("temporary cleanup failure preserves the original prepublication error", () => {
+  temporaryLedger((ledgerDirectory) => {
+    const decision = sealCandidateDecision(input());
+    const originalLink = fs.linkSync;
+    const originalUnlink = fs.unlinkSync;
+    fs.linkSync = () => {
+      const error = new Error("simulated link failure");
+      error.code = "EIO";
+      throw error;
+    };
+    fs.unlinkSync = (path, ...args) => {
+      if (String(path).endsWith(".tmp")) {
+        const error = new Error("simulated EPERM during cleanup");
+        error.code = "EPERM";
+        throw error;
+      }
+      return originalUnlink(path, ...args);
+    };
+    syncBuiltinESMExports();
+    try {
+      assert.throws(
+        () => writeCandidateDecision(ledgerDirectory, decision),
+        (error) => error.code === "EIO" && error.message === "simulated link failure",
+      );
+    } finally {
+      fs.linkSync = originalLink;
+      fs.unlinkSync = originalUnlink;
+      syncBuiltinESMExports();
+    }
+
+    assert.equal(readCandidateDecision(ledgerDirectory, "2026-12-01", "INITIAL"), null);
   });
 });
 

@@ -61,7 +61,7 @@ type CandidateRow = { stock_code: string | null; selected?: boolean };
 const DEFAULT_HOLIDAYS = new Set([
   "2024-01-01", "2024-02-09", "2024-02-12", "2024-03-01", "2024-04-10", "2024-05-01",
   "2024-05-06", "2024-05-15", "2024-06-06", "2024-08-15", "2024-09-16", "2024-09-17",
-  "2024-09-18", "2024-10-03", "2024-10-09", "2024-12-25", "2024-12-31",
+  "2024-09-18", "2024-10-01", "2024-10-03", "2024-10-09", "2024-12-25", "2024-12-31",
   "2025-01-01", "2025-01-27", "2025-01-28", "2025-01-29", "2025-01-30", "2025-03-03",
   "2025-05-01", "2025-05-05", "2025-05-06", "2025-06-03", "2025-06-06", "2025-08-15",
   "2025-10-03", "2025-10-06", "2025-10-07", "2025-10-08", "2025-10-09", "2025-12-25",
@@ -100,8 +100,14 @@ export function isVerifiedTradingBusinessDay(value: string): boolean {
   return isSessionDate(value, DEFAULT_HOLIDAYS);
 }
 
-function isSessionDate(value: string, holidays: Set<string>): boolean {
+export function isTradingCalendarDateSupported(value: string): boolean {
   if (!isBusinessDate(value)) return false;
+  const year = Number(value.slice(0, 4));
+  return year >= 2024 && year <= 2026;
+}
+
+function isSessionDate(value: string, holidays: Set<string>): boolean {
+  if (!isTradingCalendarDateSupported(value)) return false;
   const day = new Date(`${value}T00:00:00.000Z`).getUTCDay();
   return day !== 0 && day !== 6 && !holidays.has(value);
 }

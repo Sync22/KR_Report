@@ -127,6 +127,14 @@ function assertDecisionInput(input: CandidateDecisionInput): void {
   if (input.origin === "CAPTURED" && (typeof input.selector_revision !== "string" || !input.selector_revision.trim())) {
     throw new TypeError("Captured decisions require a selector revision");
   }
+  if (input.initial_input_sha256 !== undefined && (input.origin !== "CAPTURED" || input.phase !== "INITIAL" ||
+      !input.capture_trigger_event_reference || !/^[a-f0-9]{64}$/.test(input.initial_input_sha256))) {
+    throw new TypeError("INITIAL input proof is invalid");
+  }
+  if (input.close_input_sha256 !== undefined && (input.origin !== "CAPTURED" || input.phase !== "CLOSE" ||
+      !input.capture_trigger_event_reference || !/^[a-f0-9]{64}$/.test(input.close_input_sha256))) {
+    throw new TypeError("CLOSE input proof is invalid");
+  }
   if (input.capture_outcome !== undefined || input.data_completeness !== undefined ||
       input.capture_event_reference !== undefined || input.capture_trigger_event_reference !== undefined || input.initial_comparison !== undefined) {
     const statuses: CandidateDataCompletenessStatus[] = ["COMPLETE", "PARTIAL", "NOT_RECORDED"];
@@ -364,34 +372,64 @@ function writeImmutableRecord(
   id: string,
   content: string,
   validateExisting: (path: string) => void,
-): { status: "written" | "existing"; path: string } {
+): { status: "written" | "existing"; path: string; cleanup_error?: string } {
   mkdirSync(folder, { recursive: true, mode: 0o700 });
   const path = join(folder, `${id}.json`);
-  let temporary = "";
+  let temporary: string | undefined;
   let handle: number | undefined;
+  let result: { status: "written" | "existing"; path: string; cleanup_error?: string } | undefined;
+  let failure: unknown;
+  let failed = false;
   try {
     if (existsSync(path)) {
       validateExisting(path);
-      return { status: "existing", path };
+      result = { status: "existing", path };
+    } else {
+      temporary = join(folder, `.${id}.${process.pid}.${randomUUID()}.tmp`);
+      handle = openSync(temporary, "wx", 0o600);
+      writeFileSync(handle, content, "utf8");
+      fsyncSync(handle);
+      closeSync(handle);
+      handle = undefined;
+      try {
+        linkSync(temporary, path);
+        result = { status: "written", path };
+      } catch (error) {
+        if (!error || typeof error !== "object" || !("code" in error) || error.code !== "EEXIST") throw error;
+        validateExisting(path);
+        result = { status: "existing", path };
+      }
     }
-    temporary = join(folder, `.${id}.${process.pid}.${randomUUID()}.tmp`);
-    handle = openSync(temporary, "wx", 0o600);
-    writeFileSync(handle, content, "utf8");
-    fsyncSync(handle);
-    closeSync(handle);
-    handle = undefined;
-    try {
-      linkSync(temporary, path);
-      return { status: "written", path };
-    } catch (error) {
-      if (!error || typeof error !== "object" || !("code" in error) || error.code !== "EEXIST") throw error;
-      validateExisting(path);
-      return { status: "existing", path };
-    }
-  } finally {
-    if (handle !== undefined) closeSync(handle);
-    if (temporary && existsSync(temporary)) unlinkSync(temporary);
+  } catch (error) {
+    failure = error;
+    failed = true;
   }
+  if (handle !== undefined) {
+    try {
+      closeSync(handle);
+    } catch (error) {
+      if (!failed) {
+        failure = error;
+        failed = true;
+      }
+    }
+  }
+  if (temporary && existsSync(temporary)) {
+    try {
+      unlinkSync(temporary);
+    } catch (error) {
+      if (result) {
+        result.cleanup_error = error && typeof error === "object" && "code" in error
+          ? String(error.code)
+          : error instanceof Error ? error.message : String(error);
+      } else if (!failed) {
+        failure = error;
+        failed = true;
+      }
+    }
+  }
+  if (failed) throw failure;
+  return result!;
 }
 
 function decisionDates(ledgerDirectory: string, throughDate?: string): string[] {
@@ -425,7 +463,11 @@ function allLedgerDates(ledgerDirectory: string, throughDate?: string): string[]
   return [...new Set([...decisionDates(ledgerDirectory, throughDate), ...closureDates(ledgerDirectory, throughDate)])].sort();
 }
 
-export function writeCandidateDecision(ledgerDirectory: string, decisionValue: CandidateDecision): { status: "written" | "existing"; path: string } {
+export function writeCandidateDecision(ledgerDirectory: string, decisionValue: CandidateDecision): {
+  status: "written" | "existing";
+  path: string;
+  cleanup_error?: string;
+} {
   const decision = validateSealedDecision(decisionValue, decisionValue.business_date, decisionValue.phase);
   const folder = decisionDirectory(ledgerDirectory, decision.business_date, decision.phase);
   const content = `${canonical(decision)}\n`;
@@ -461,7 +503,7 @@ function validateObservationClosure(value: unknown, date: string): CandidateObse
 export function writeCandidateObservationClosure(
   ledgerDirectory: string,
   closure: CandidateObservationClosure,
-): { status: "written" | "existing"; path: string } {
+): { status: "written" | "existing"; path: string; cleanup_error?: string } {
   const sealed = sealObservationClosure(closure);
   const folder = resolve(ledgerDirectory, "observation-closures", sealed.business_date);
   return writeImmutableRecord(folder, sealed.closure_id, `${canonical(sealed)}\n`, (path) => {
@@ -582,6 +624,65 @@ export function readCandidateDecisionTimeline(ledgerDirectory: string, throughDa
     if (initial || close || closures.length) timeline.push({ business_date, initial, close, closures });
   }
   return timeline;
+}
+
+export function candidateDecisionLedgerSnapshotKey(ledgerDirectory: string, throughDate: string): string {
+  if (!isBusinessDate(throughDate)) throw new TypeError("Candidate timeline date is invalid");
+  const root = resolve(ledgerDirectory);
+  assertLedgerRoot(root);
+  const entries: string[][] = [];
+  const capture = (path: string, relativePath: string, directory?: boolean): void => {
+    const status = lstatSync(path, { bigint: true });
+    if (directory !== undefined && status.isDirectory() !== directory) {
+      throw new Error("Decision ledger path has an invalid type");
+    }
+    const metadata = [status.dev, status.ino, status.mode, status.size, status.mtimeNs, status.ctimeNs].map(String);
+    if (relativePath === "." && status.isSymbolicLink()) {
+      const target = statSync(path, { bigint: true });
+      metadata.push(target.dev.toString(), target.ino.toString(), target.size.toString(), target.mtimeNs.toString(), target.ctimeNs.toString());
+    }
+    entries.push([relativePath, ...metadata]);
+  };
+  const captureOptionalDirectory = (path: string, relativePath: string): boolean => {
+    try {
+      capture(path, relativePath, true);
+      return true;
+    } catch (error) {
+      if (error && typeof error === "object" && "code" in error && error.code === "ENOENT") {
+        entries.push([relativePath, "missing"]);
+        return false;
+      }
+      throw error;
+    }
+  };
+  const captureRecords = (path: string, relativePath: string): void => {
+    for (const filename of readdirSync(path).filter((name) => name.endsWith(".json")).sort()) {
+      capture(join(path, filename), relativePath + "/" + filename);
+    }
+  };
+
+  capture(root, ".");
+  for (const name of readdirSync(root).filter((entry) => /^\d{4}-\d{2}-\d{2}$/.test(entry)).sort()) {
+    if (!isBusinessDate(name)) throw new Error("Decision ledger contains an invalid date directory");
+    const datePath = join(root, name);
+    capture(datePath, name, true);
+    if (name > throughDate) continue;
+    for (const phase of ["INITIAL", "CLOSE"] as const) {
+      const phasePath = join(datePath, phase);
+      if (captureOptionalDirectory(phasePath, name + "/" + phase)) captureRecords(phasePath, name + "/" + phase);
+    }
+  }
+
+  const closureRoot = join(root, "observation-closures");
+  if (captureOptionalDirectory(closureRoot, "observation-closures")) {
+    for (const name of readdirSync(closureRoot).filter((entry) => /^\d{4}-\d{2}-\d{2}$/.test(entry)).sort()) {
+      if (!isBusinessDate(name)) throw new Error("Observation closure ledger contains an invalid date directory");
+      const datePath = join(closureRoot, name);
+      capture(datePath, "observation-closures/" + name, true);
+      if (name <= throughDate) captureRecords(datePath, "observation-closures/" + name);
+    }
+  }
+  return createHash("sha256").update(JSON.stringify(entries), "utf8").digest("hex");
 }
 
 export function listCandidateDecisionDates(ledgerDirectory: string): string[] {

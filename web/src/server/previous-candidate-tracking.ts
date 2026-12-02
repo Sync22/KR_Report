@@ -9,7 +9,7 @@ import { buildCandidateObservationTimeline, type CandidateObservation } from "..
 import { CANDIDATE_SELECTION_POLICY_VERSION, type CandidateDecision } from "../domain/candidate-decision.ts";
 import { isBusinessDate } from "../domain/daily.ts";
 import { buildCandidateDecisionSourceFromDatabase } from "./candidate-evidence.ts";
-import { readCandidateDecisionTimeline, sealCandidateDecision } from "./candidate-decision-ledger.ts";
+import { candidateDecisionLedgerSnapshotKey, readCandidateDecisionTimeline, sealCandidateDecision } from "./candidate-decision-ledger.ts";
 import { isChartLabLocalHost } from "./chart-lab-local.ts";
 import { isVerifiedTradingBusinessDay } from "./observation-summary.ts";
 import { withReadOnlyDatabase } from "./sqlite.ts";
@@ -25,7 +25,7 @@ export type CandidateTrackingPreview = {
   unavailable_reason: "CALENDAR_UNSUPPORTED" | "MISSING_PRIOR_DECISION" | "MISSING_CURRENT_DECISION" | "READ_FAILED" | null;
 };
 
-const previewCache = new Map<string, CandidateTrackingPreview>();
+const previewCache = new Map<string, { preview: CandidateTrackingPreview; expiresAt: number | null }>();
 
 export function isPreviousCandidateTrackingPreviewEnabled(host: string | null, forwardedHost: string | null): boolean {
   if (process.env.STOCK_MONITOR_CANDIDATE_TRACKING_PREVIEW !== "1") return false;
@@ -78,20 +78,26 @@ export function verifiedTradingDatesThrough(date: string): string[] {
   return dates;
 }
 
-export function buildPreviousCandidateTrackingPreviewFromDatabase(
+function buildPreviousCandidateTrackingPreviewWithExpiry(
   database: DatabaseSync,
   date: string,
   ledgerRoot: string | undefined,
   now = new Date(),
-): CandidateTrackingPreview {
+): { preview: CandidateTrackingPreview; expiresAt: number | null } {
   const previousDate = previousCandidateTradingDate(date);
-  if (!previousDate) return unavailable(date, null, "CALENDAR_UNSUPPORTED");
+  if (!previousDate) return { preview: unavailable(date, null, "CALENDAR_UNSUPPORTED"), expiresAt: null };
   const ledgerDays = ledgerRoot ? readCandidateDecisionTimeline(ledgerRoot, date) : [];
   const ledgerByDate = new Map(ledgerDays.map((item) => [item.business_date, item]));
+  let expiresAt: number | null = null;
   const days = verifiedTradingDatesThrough(date).map((business_date) => {
       const ledger = ledgerByDate.get(business_date);
       const initial = ledger?.initial ?? resolveDecision(database, business_date, now);
-      const closures = ledger?.closures.filter((item) => Date.parse(item.received_at) <= now.getTime()) ?? [];
+      const closures = ledger?.closures.filter((item) => {
+        const receivedAt = Date.parse(item.received_at);
+        if (receivedAt <= now.getTime()) return true;
+        if (Number.isFinite(receivedAt)) expiresAt = expiresAt === null ? receivedAt : Math.min(expiresAt, receivedAt);
+        return false;
+      }) ?? [];
       return {
         business_date,
         initial,
@@ -105,15 +111,27 @@ export function buildPreviousCandidateTrackingPreviewFromDatabase(
   const closures = days.find((item) => item.business_date === date)?.closures ?? [];
   const candidates = new Map(current?.population.map((row) => [row.stock_code, row.stock_name]) ?? []);
   return {
-    date,
-    previous_date: previousDate,
-    current_origin: current?.origin ?? null,
-    previous_origin: previous?.origin ?? null,
-    today_top2: current?.top2.map((stock_code) => ({ stock_code, stock_name: candidates.get(stock_code) ?? stock_code })) ?? [],
-    changes: comparePreviousCandidates(previous, current, date, closures),
-    observations: buildCandidateObservationTimeline(days),
-    unavailable_reason: !previous ? "MISSING_PRIOR_DECISION" : !current ? "MISSING_CURRENT_DECISION" : null,
+    preview: {
+      date,
+      previous_date: previousDate,
+      current_origin: current?.origin ?? null,
+      previous_origin: previous?.origin ?? null,
+      today_top2: current?.top2.map((stock_code) => ({ stock_code, stock_name: candidates.get(stock_code) ?? stock_code })) ?? [],
+      changes: comparePreviousCandidates(previous, current, date, closures),
+      observations: buildCandidateObservationTimeline(days),
+      unavailable_reason: !previous ? "MISSING_PRIOR_DECISION" : !current ? "MISSING_CURRENT_DECISION" : null,
+    },
+    expiresAt,
   };
+}
+
+export function buildPreviousCandidateTrackingPreviewFromDatabase(
+  database: DatabaseSync,
+  date: string,
+  ledgerRoot: string | undefined,
+  now = new Date(),
+): CandidateTrackingPreview {
+  return buildPreviousCandidateTrackingPreviewWithExpiry(database, date, ledgerRoot, now).preview;
 }
 
 function unavailable(date: string, previousDate: string | null, reason: CandidateTrackingPreview["unavailable_reason"]): CandidateTrackingPreview {
@@ -127,10 +145,10 @@ function databaseSnapshotKey(): string | null {
   const root = resolve(process.cwd(), "..");
   const database = resolve(root, process.env.STOCK_MONITOR_DB_PATH?.trim() || "data/stock_monitor.db");
   try {
-    return [database, database + "-wal", database + "-shm"].map((path) => {
+    return [database, database + "-wal"].map((path) => {
       try {
         const status = statSync(path, { bigint: true });
-        return path + ":" + status.size + ":" + status.mtimeNs;
+        return path + ":" + status.dev + ":" + status.ino + ":" + status.size + ":" + status.mtimeNs + ":" + status.ctimeNs;
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code === "ENOENT") return path + ":missing";
         throw error;
@@ -142,17 +160,24 @@ function databaseSnapshotKey(): string | null {
 }
 
 export function getPreviousCandidateTrackingPreview(date: string): CandidateTrackingPreview {
+  const previousDate = previousCandidateTradingDate(date);
+  if (!previousDate) return unavailable(date, null, "CALENDAR_UNSUPPORTED");
   try {
     const ledgerRoot = process.env.STOCK_MONITOR_CANDIDATE_TRACKING_LEDGER?.trim() || undefined;
-    const beforeKey = ledgerRoot ? null : databaseSnapshotKey();
-    const cacheKey = beforeKey ? date + "|" + beforeKey : null;
-    if (cacheKey && previewCache.has(cacheKey)) return previewCache.get(cacheKey)!;
+    const beforeDatabaseKey = databaseSnapshotKey();
+    const beforeLedgerKey = ledgerRoot ? candidateDecisionLedgerSnapshotKey(ledgerRoot, date) : "";
+    const cacheKey = beforeDatabaseKey ? [date, beforeDatabaseKey, ledgerRoot ?? "", beforeLedgerKey].join("|") : null;
+    const cached = cacheKey ? previewCache.get(cacheKey) : undefined;
+    if (cached && (cached.expiresAt === null || cached.expiresAt > Date.now())) return cached.preview;
+    if (cacheKey && cached) previewCache.delete(cacheKey);
     return withReadOnlyDatabase((database) => {
       database.exec("BEGIN");
       try {
-        const preview = buildPreviousCandidateTrackingPreviewFromDatabase(database, date, ledgerRoot);
-        if (cacheKey && beforeKey === databaseSnapshotKey()) {
-          previewCache.set(cacheKey, preview);
+        const { preview, expiresAt } = buildPreviousCandidateTrackingPreviewWithExpiry(database, date, ledgerRoot);
+        const afterLedgerKey = ledgerRoot ? candidateDecisionLedgerSnapshotKey(ledgerRoot, date) : "";
+        if (cacheKey && beforeDatabaseKey === databaseSnapshotKey() && beforeLedgerKey === afterLedgerKey) {
+          for (const key of previewCache.keys()) if (key.startsWith(date + "|")) previewCache.delete(key);
+          previewCache.set(cacheKey, { preview, expiresAt });
           if (previewCache.size > 12) previewCache.delete(previewCache.keys().next().value!);
         }
         return preview;
@@ -161,6 +186,6 @@ export function getPreviousCandidateTrackingPreview(date: string): CandidateTrac
       }
     });
   } catch {
-    return unavailable(date, previousCandidateTradingDate(date), "READ_FAILED");
+    return unavailable(date, previousDate, "READ_FAILED");
   }
 }

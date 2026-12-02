@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 import test from "node:test";
 
 import { isCandidateEvidenceSnapshot } from "../src/domain/candidate-evidence.ts";
+import { sealCandidateDecision } from "../src/server/candidate-decision-ledger.ts";
 
 test("candidate evidence preserves stored cohort order and drives latest-date-only Top2 quotes", async (t) => {
   const service = await import("../src/server/candidate-evidence.ts");
@@ -63,6 +64,8 @@ test("candidate evidence preserves stored cohort order and drives latest-date-on
     addReportRow("2026-10-12", "000003", "NAVER", "NAVER 사업 실적 전망", "증권사 B", null, "c-2");
     addReportRow("2026-10-12", "000003", "NAVER", "NAVER 시장 분석", "증권사 A", null, "c-3");
     addReportRow("2026-10-12", "000004", "테스트종목", "자료 확인 대상", "증권사 A", null, "d-1");
+    addSummaryRow("2024-10-02", "000001", "삼성전자", 1, "증권사 A (1)");
+    addReportRow("2024-10-02", "000001", "삼성전자", "2024 report", "증권사 A", 100000, "historical-2024");
 
     const addMarket = database.prepare("INSERT INTO stock_market_daily VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
     addMarket.run("2026-10-12", "000001", "삼성전자", "KOSPI", null, 125000, null, 1.2, null, null, null, 1000, 50000000, null, null, "2026-10-12T20:00:00+09:00", "toss_openapi");
@@ -155,6 +158,8 @@ test("candidate evidence preserves stored cohort order and drives latest-date-on
     assert.equal(inconsistentSummary.population.some((row) => row.stock_code === "000002"), false);
     database.exec("ROLLBACK TO inconsistent_summary_cohort; RELEASE inconsistent_summary_cohort");
     const adverseDecision = service.buildCandidateDecisionSourceFromDatabase(database, "2026-10-12", decisionAsOf, decisionAsOf);
+    const receipts = adverseDecision.population.find((row) => row.stock_code === "000001").receipts;
+    assert.equal(receipts.some(({ reference }) => /^toss-(price|baseline|flow):/.test(reference)), false);
     assert.equal(adverseDecision.population.find((row) => row.stock_code === "000002").broker_count, 1);
     assert.deepEqual(adverseDecision.population.find((row) => row.stock_code === "000002").adverse_news, [
       {
@@ -171,6 +176,22 @@ test("candidate evidence preserves stored cohort order and drives latest-date-on
     assert.equal(adverseDecision.population.find((row) => row.stock_code === "000003").news_collection_status, "FAILED", JSON.stringify(adverseDecision.population.find((row) => row.stock_code === "000003")));
     assert.equal(adverseDecision.population.find((row) => row.stock_code === "000004").news_collection_status, "NOT_RECORDED");
     database.exec("ROLLBACK TO tracking_adverse; RELEASE tracking_adverse");
+    database.exec("SAVEPOINT legacy_report_times");
+    database.prepare("UPDATE reports SET published_at = ?, collected_at = ? WHERE source_id = ?")
+      .run("2026-10-12T09:00:00", "2026-10-12T09:05:00", "a-1");
+    const legacySource = service.buildCandidateDecisionSourceFromDatabase(database, "2026-10-12", decisionAsOf);
+    const legacy = sealCandidateDecision({
+      ...legacySource, business_date: "2026-10-12", phase: "INITIAL", origin: "RECONSTRUCTED",
+      captured_at: decisionAsOf.toISOString(), decision_as_of: null, policy_version: "fixture",
+      selector_revision: null, closed_observations: [],
+    });
+    const legacyTarget = legacy.population.find((row) => row.stock_code === "000001").broker_targets
+      .find((item) => item.target === 120000);
+    assert.equal(legacyTarget.received_at, null);
+    assert.equal(legacyTarget.published_at, undefined);
+    const strict = service.buildCandidateDecisionSourceFromDatabase(database, "2026-10-12", decisionAsOf, decisionAsOf);
+    assert.equal(strict.population.some((row) => row.stock_code === "000001"), false);
+    database.exec("ROLLBACK TO legacy_report_times; RELEASE legacy_report_times");
     database.exec("SAVEPOINT tracking_broker_baseline");
     addReportRow("2026-10-06", "000001", "삼성전자", "오래된 C 증권 목표가", "C 증권", 95000, "c-broker-old");
     addReportRow("2026-10-12", "000001", "삼성전자", "새 C 증권 목표가", "C 증권", 115000, "c-broker-latest");
@@ -189,6 +210,10 @@ test("candidate evidence preserves stored cohort order and drives latest-date-on
     const now = new Date("2026-10-12T10:00:00+09:00");
     const beforeRead = statSync(databasePath);
     const directRegular = service.getCandidateEvidenceSnapshot("2026-10-12", 8, now);
+    const historical = service.getCandidateEvidenceSnapshot("2024-10-02", 8, now);
+    assert.deepEqual(historical.rows[0].report_intensity.window_business_dates, [
+      "2024-10-02", "2024-09-30", "2024-09-27", "2024-09-26", "2024-09-25",
+    ]);
     const decisionDatabase = new DatabaseSync(databasePath, { readOnly: true });
     let capturedRegular;
     let capturedFallback;
