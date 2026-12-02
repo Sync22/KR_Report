@@ -1401,6 +1401,21 @@ def test_close_candidate_capture_receipt_binds_the_current_toss_attempt(tmp_path
             "SELECT id FROM operation_events WHERE detail LIKE ?", (f"%{token}%",),
         ).fetchone()
 
+    def prepare_close(command, **kwargs):
+        assert command[-6] == "--prepare-close"
+        assert command[-1] == str(expected["id"])
+        assert kwargs["timeout"] == 15
+        with sqlite3.connect(config.db_path, timeout=0) as contender:
+            with pytest.raises(sqlite3.OperationalError, match="locked"):
+                contender.execute("BEGIN IMMEDIATE")
+            assert contender.execute(
+                "SELECT COUNT(*) FROM operation_events WHERE event_type = 'capture-ready'"
+            ).fetchone()[0] == 0
+        return cli_module.subprocess.CompletedProcess(
+            command, 0, json.dumps({"sha256": "a" * 64, "initial_decision_id": None}), ""
+        )
+
+    monkeypatch.setattr(cli_module.subprocess, "run", prepare_close)
     ready = cli_module._record_candidate_decision_ready(
         config, repository, business_date=business_date, phase="CLOSE", not_before=start, source_event_token=token,
     )
@@ -1416,6 +1431,8 @@ def test_close_candidate_capture_receipt_binds_the_current_toss_attempt(tmp_path
     assert detail["after_close_news_status"] == "failed"
     assert detail["summary_count"] == 1
     assert detail["capture_token"]
+    assert detail["close_input_proof"] == {"sha256": "a" * 64, "initial_decision_id": None}
+    assert repository.list_operation_events(component="candidate-decision", event_type="capture-ready", business_date=business_date)[0].status == "success"
 
 
 def test_manual_poll_records_only_a_valid_empty_api_page_as_an_empty_source_receipt(tmp_path, monkeypatch) -> None:
@@ -1663,6 +1680,9 @@ def test_close_empty_candidate_readiness_requires_raw_capture_counts(tmp_path, m
         detail="no candidates",
     ))
 
+    monkeypatch.setattr(cli_module.subprocess, "run", lambda command, **_kwargs: cli_module.subprocess.CompletedProcess(
+        command, 0, json.dumps({"sha256": "a" * 64, "initial_decision_id": None}), ""
+    ))
     ready = cli_module._record_candidate_decision_ready(
         config, repository, business_date=business_date, phase="CLOSE", not_before=started_at,
         source_event_token=token,

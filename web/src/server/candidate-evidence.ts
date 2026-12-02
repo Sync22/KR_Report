@@ -169,6 +169,12 @@ type NewsInputs = {
   poll_attempts: CandidateNewsAttempt[];
 };
 
+type CandidateDecisionInputRows = {
+  marketRefs: Map<string, StockMarketRow>;
+  tossBaselines: Map<string, TossBaselineRow>;
+  flowRows: { sameDay: Map<string, StockFlowRow[]>; history: Map<string, StockFlowRow[]> };
+} & Record<string, unknown>;
+
 function queryDate(value: string, days: number): string {
   const date = new Date(value + "T00:00:00.000Z");
   date.setUTCDate(date.getUTCDate() + days);
@@ -1225,6 +1231,7 @@ function buildCandidateEvidenceSnapshot(
   holidays: Set<string>,
   captureDecisionSource?: (source: CandidateDecisionSource) => void,
   receiptCutoff: string | null = null,
+  captureInputRows?: (inputs: CandidateDecisionInputRows) => void,
 ): CandidateEvidenceResponse {
   if (!isBusinessDate(businessDate)) throw new RangeError("Invalid candidate evidence date");
   if (!Number.isInteger(limit) || limit < 1 || limit > MAX_LIMIT) throw new RangeError("Invalid candidate evidence limit");
@@ -1341,6 +1348,11 @@ function buildCandidateEvidenceSnapshot(
       SELECT COUNT(*) AS count FROM daily_stock_summaries
       WHERE business_date = ? AND (stock_code IS NULL OR TRIM(stock_code) = '')${cutoffFilter("generated_at", receiptCutoff)}
     `).get(businessDate, ...cutoffParameters(receiptCutoff))?.count ?? 0);
+    captureInputRows?.({
+      timezone, recentDates, storedSummaries, reports, marketRefs, marketFlows, reportContext,
+      flowRows, marketHistory, marketIndexes, tossBaselines, newsInputs, regularDecision,
+      previousTargetReportsByCode, missingCodeCount,
+    });
     const population: CandidateDecisionRow[] = rows
       .filter((row) => String(row.stock_code ?? "").trim().length > 0)
       .map((row) => {
@@ -1514,13 +1526,14 @@ export function buildCandidateDecisionSourceFromDatabase(
   businessDate: string,
   now = new Date(),
   receiptCutoff?: Date | string,
+  captureInputRows?: (inputs: CandidateDecisionInputRows) => void,
 ): CandidateDecisionSource {
   const cutoff = receiptCutoff instanceof Date ? receiptCutoff.toISOString() : receiptCutoff ?? null;
   if (cutoff && timestampMicros(cutoff) === null) throw new RangeError("Invalid candidate decision receipt cutoff");
   let source: CandidateDecisionSource | null = null;
   const timezone = process.env.STOCK_MONITOR_TIMEZONE?.trim() || "Asia/Seoul";
   buildCandidateEvidenceSnapshot(database, businessDate, 1, now, timezone, holidayOverrides(),
-    (value) => { source = value; }, cutoff);
+    (value) => { source = value; }, cutoff, captureInputRows);
   if (!source) throw new Error("Candidate decision source was not captured");
   return source;
 }

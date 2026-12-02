@@ -8236,45 +8236,57 @@ def _run_toss_priority_baseline_collect(
             "Set STOCK_MONITOR_TOSS_OPENAPI_CLIENT_ID and "
             "STOCK_MONITOR_TOSS_OPENAPI_CLIENT_SECRET before using --live."
         )
-    toss_payloads = [
-        run_toss_readonly_probe(
+    toss_batches = []
+    for offset in range(0, len(symbols_to_fetch), 2):
+        requested_symbols = symbols_to_fetch[offset : offset + 2]
+        toss_payload = run_toss_readonly_probe(
             base_url=toss_config.base_url,
             client_id=toss_config.client_id,
             client_secret=toss_config.client_secret,
             endpoint_selector="prices",
-            symbols=symbols_to_fetch[offset : offset + 2],
+            symbols=requested_symbols,
             query_date=None,
             timeout_seconds=toss_config.timeout_seconds,
             live_enabled=toss_config.live_enabled,
             confirm_token_reissue=confirm_token_reissue,
         )
-        for offset in range(0, len(symbols_to_fetch), 2)
-    ]
-    received_at = datetime.now(ZoneInfo(config.timezone))
+        toss_batches.append((toss_payload, requested_symbols, datetime.now(ZoneInfo(config.timezone))))
     quote_items = [
         item
-        for toss_payload in toss_payloads
+        for toss_payload, requested_symbols, _received_at in toss_batches
         for item in toss_payload.get("result") or []
-        if isinstance(item, dict)
+        if isinstance(item, dict) and str(item.get("symbol") or "").strip() in requested_symbols
     ]
+    baseline_field_receipts: dict[str, dict[str, object] | None] = {
+        symbol: None for symbol in symbols_to_fetch
+    }
     rows: list[TossPriorityQuoteBaseline] = []
-    for item in quote_items:
-        symbol = str(item.get("symbol") or "").strip()
-        last_price = _safe_optional_int(item.get("lastPrice"))
-        if symbol not in symbols_to_fetch or last_price is None:
-            continue
-        rows.append(
-            TossPriorityQuoteBaseline(
-                business_date=business_date,
-                stock_code=symbol,
-                stock_name=stock_names_by_code.get(symbol),
-                baseline_time=normalized_baseline_time,
-                last_price=last_price,
-                currency=str(item.get("currency") or "").strip() or None,
-                source="toss_openapi",
-                fetched_at=received_at,
+    for toss_payload, requested_symbols, received_at in toss_batches:
+        for item in toss_payload.get("result") or []:
+            if not isinstance(item, dict):
+                continue
+            symbol = str(item.get("symbol") or "").strip()
+            last_price = _safe_optional_int(item.get("lastPrice"))
+            if symbol not in requested_symbols or symbol not in symbols_to_fetch or last_price is None:
+                continue
+            rows.append(
+                TossPriorityQuoteBaseline(
+                    business_date=business_date,
+                    stock_code=symbol,
+                    stock_name=stock_names_by_code.get(symbol),
+                    baseline_time=normalized_baseline_time,
+                    last_price=last_price,
+                    currency=str(item.get("currency") or "").strip() or None,
+                    source="toss_openapi",
+                    fetched_at=received_at,
+                )
             )
-        )
+            baseline_field_receipts[symbol] = {
+                "value": last_price,
+                "source": "toss_openapi",
+                "received_at": received_at.isoformat(),
+                "source_observed_at": _toss_source_timestamp(item.get("timestamp")),
+            }
     repository.save_toss_priority_quote_baselines(rows)
     payload = {
         **plan,
@@ -8287,24 +8299,24 @@ def _run_toss_priority_baseline_collect(
         "quote_count": len(quote_items),
         "saved_count": len(rows),
         "missing_count": len(symbols_to_fetch) - len({row.stock_code for row in rows}),
-        "rate_limit": toss_payloads[-1].get("rate_limit") if toss_payloads else None,
-        "token_expires_in": toss_payloads[-1].get("token_expires_in") if toss_payloads else None,
+        "rate_limit": toss_batches[-1][0].get("rate_limit") if toss_batches else None,
+        "token_expires_in": toss_batches[-1][0].get("token_expires_in") if toss_batches else None,
     }
-    if scheduled:
-        repository.record_operation_event(
-            _operation_event(
-                config,
-                component="toss-priority-baseline",
-                event_type="collect",
-                status="completed" if len(rows) == len(symbols_to_fetch) else "partial" if rows else "empty",
-                business_date=business_date,
-                detail=(
-                    f"baseline_time={normalized_baseline_time}; targets={len(symbols_to_fetch)}; "
-                    f"existing_count={len(existing_rows)}; quote_count={payload['quote_count']}; "
-                    f"saved_count={len(rows)}"
-                ),
-            )
+    repository.record_operation_event(
+        _operation_event(
+            config,
+            component="toss-priority-baseline",
+            event_type="collect" if scheduled else "manual-collect",
+            status="completed" if len(rows) == len(symbols_to_fetch) else "partial" if rows else "empty",
+            business_date=business_date,
+            detail=(
+                f"baseline_time={normalized_baseline_time}; targets={len(symbols_to_fetch)}; "
+                f"existing_count={len(existing_rows)}; quote_count={payload['quote_count']}; "
+                f"saved_count={len(rows)}; "
+                f"baseline_field_receipts={json.dumps(baseline_field_receipts, separators=(',', ':'))}"
+            ),
         )
+    )
     _print_toss_priority_baseline_collect_payload(payload, as_json=as_json)
     return 0
 
@@ -8375,6 +8387,27 @@ def _run_toss_market_context_capture(
     if not live:
         _print_toss_market_context_capture_payload(plan, as_json=as_json)
         return 0
+
+    def response_receipt(value: object, fallback: datetime) -> datetime:
+        validated = _toss_source_timestamp(value)
+        if validated is None:
+            return fallback
+        try:
+            parsed = datetime.fromisoformat(validated.replace("Z", "+00:00"))
+        except ValueError:
+            return fallback
+        return parsed if parsed.tzinfo is not None and parsed.utcoffset() is not None else fallback
+
+    def field_receipt(value: int | None, received_at: datetime, observed_at: str | None) -> dict[str, object] | None:
+        if value is None:
+            return None
+        return {
+            "value": value,
+            "source": "toss_openapi",
+            "received_at": received_at.isoformat(),
+            "source_observed_at": observed_at,
+        }
+
     if scheduled:
         current = datetime.now(ZoneInfo(config.timezone))
         skip_reason = _scheduled_skip_reason(config, business_date, repository)
@@ -8452,8 +8485,18 @@ def _run_toss_market_context_capture(
     market_context = provider.get_market_context(
         reference_date=business_date,
         priority_symbols=candidate_symbols[:2],
+        capture_receipts=True,
     )
     market_received_at = datetime.now(ZoneInfo(config.timezone))
+    market_context_receipts = (
+        market_context.get("_capture_receipts")
+        if isinstance(market_context.get("_capture_receipts"), dict)
+        else {}
+    )
+    market_ranking_received_at = response_receipt(
+        market_context_receipts.get("ranking_received_at"), market_received_at,
+    )
+    ranked_source_observed_at = _toss_source_timestamp(market_context.get("ranked_at"))
     stock_universe_error: str | None = None
     try:
         stock_universe_payload = provider.get_stock_universe()
@@ -8625,7 +8668,7 @@ def _run_toss_market_context_capture(
         if is_etf:
             etf_rows.append(
                 EtfDailySnapshot(
-                    business_date, stock_code, stock_name, checked_at, source="toss_openapi",
+                    business_date, stock_code, stock_name, market_ranking_received_at, source="toss_openapi",
                     close_price=last_price, change_amount=change_amount, change_percent=change_percent,
                     volume=_safe_optional_int(item.get("tradingVolume")),
                     turnover=_safe_optional_int(item.get("tradingAmount")),
@@ -8634,7 +8677,7 @@ def _run_toss_market_context_capture(
         else:
             stock_rows.append(
                 StockMarketDailySnapshot(
-                    business_date, stock_code, stock_name, market, market_received_at, source="toss_openapi",
+                    business_date, stock_code, stock_name, market, market_ranking_received_at, source="toss_openapi",
                     close_price=last_price, change_amount=change_amount, change_percent=change_percent,
                     volume=_safe_optional_int(item.get("tradingVolume")),
                     turnover=_safe_optional_int(item.get("tradingAmount")),
@@ -8696,36 +8739,69 @@ def _run_toss_market_context_capture(
                 complete_market_flow_groups.add((market, label))
     repository.upsert_market_investor_flow_daily(market_flow_rows)
 
-    quote_payloads = [
-        provider.get_quotes(
+    quote_batches = []
+    for offset in range(0, len(candidate_symbols), 2):
+        requested_symbols = candidate_symbols[offset : offset + 2]
+        quote_payload = provider.get_quotes(
             priority_date=business_date,
-            symbols=candidate_symbols[offset : offset + 2],
+            symbols=requested_symbols,
             include_investor_trading=True,
+            capture_receipts=True,
         )
-        for offset in range(0, len(candidate_symbols), 2)
-    ]
-    quote_received_at = datetime.now(ZoneInfo(config.timezone))
-    quote_rows = [
-        item
-        for quote_payload in quote_payloads
-        for item in quote_payload.get("quotes") or []
-        if isinstance(item, dict)
-    ]
-    baseline_rows = [
-        TossPriorityQuoteBaseline(
-            business_date=business_date,
-            stock_code=str(item.get("symbol") or "").strip(),
-            stock_name=candidate_names.get(str(item.get("symbol") or "").strip()),
-            baseline_time="20:00",
-            last_price=_safe_optional_int(item.get("lastPrice")),
-            currency=str(item.get("currency") or "").strip() or None,
-            source="toss_openapi",
-            fetched_at=quote_received_at,
+        response_received_at = datetime.now(ZoneInfo(config.timezone))
+        provider_receipts = (
+            quote_payload.get("_capture_receipts")
+            if isinstance(quote_payload.get("_capture_receipts"), dict)
+            else {}
         )
-        for item in quote_rows
-        if str(item.get("symbol") or "").strip() in candidate_symbols
-        and _safe_optional_int(item.get("lastPrice")) is not None
+        quote_received_at = response_receipt(provider_receipts.get("price_received_at"), response_received_at)
+        investor_received_by_code = (
+            provider_receipts.get("investor_received_at_by_symbol")
+            if isinstance(provider_receipts.get("investor_received_at_by_symbol"), dict)
+            else {}
+        )
+        quote_batches.append((quote_payload, requested_symbols, response_received_at, quote_received_at, investor_received_by_code))
+    quote_rows_with_receipts: list[tuple[dict[str, object], datetime, str | None]] = []
+    investor_items_with_receipts: list[tuple[dict[str, object], datetime, str | None]] = []
+    for quote_payload, requested_symbols, response_received_at, quote_received_at, investor_received_by_code in quote_batches:
+        for item in quote_payload.get("quotes") or []:
+            if not isinstance(item, dict):
+                continue
+            stock_code = str(item.get("symbol") or "").strip()
+            if stock_code not in requested_symbols or stock_code not in candidate_symbols:
+                continue
+            quote_rows_with_receipts.append((item, quote_received_at, _toss_source_timestamp(item.get("timestamp"))))
+        investor_trading = quote_payload.get("investor_trading")
+        flow_items = investor_trading.get("items", []) if isinstance(investor_trading, dict) else []
+        for item in flow_items:
+            if not isinstance(item, dict):
+                continue
+            stock_code = str(item.get("symbol") or "").strip()
+            if stock_code not in requested_symbols or stock_code not in candidate_symbols:
+                continue
+            receipt = response_received_at
+            provider_receipt = investor_received_by_code.get(stock_code)
+            if provider_receipt is not None:
+                receipt = response_receipt(provider_receipt, response_received_at)
+            investor_items_with_receipts.append((item, receipt, _toss_source_timestamp(item.get("updated_at"))))
+    baseline_rows_with_receipts = [
+        (
+            TossPriorityQuoteBaseline(
+                business_date=business_date,
+                stock_code=str(item.get("symbol") or "").strip(),
+                stock_name=candidate_names.get(str(item.get("symbol") or "").strip()),
+                baseline_time="20:00",
+                last_price=_safe_optional_int(item.get("lastPrice")),
+                currency=str(item.get("currency") or "").strip() or None,
+                source="toss_openapi",
+                fetched_at=received_at,
+            ),
+            source_observed_at,
+        )
+        for item, received_at, source_observed_at in quote_rows_with_receipts
+        if _safe_optional_int(item.get("lastPrice")) is not None
     ]
+    baseline_rows = [row for row, _source_observed_at in baseline_rows_with_receipts]
     repository.save_toss_priority_quote_baselines(baseline_rows)
     existing_candidate_rows = repository.list_stock_market_daily_for_codes(
         business_date,
@@ -8743,51 +8819,88 @@ def _run_toss_market_context_capture(
             )
         )
     }
-    candidate_stock_rows = [
-        StockMarketDailySnapshot(
-            business_date=business_date,
-            stock_code=str(item.get("symbol") or "").strip(),
-            stock_name=candidate_names.get(str(item.get("symbol") or "").strip()) or str(item.get("symbol") or "").strip(),
-            market="KR",
-            fetched_at=quote_received_at,
-            source="toss_openapi",
-            close_price=_safe_optional_int(item.get("lastPrice")),
-        )
-        for item in quote_rows
-        if str(item.get("symbol") or "").strip() in candidate_symbols
-        and str(item.get("symbol") or "").strip() not in enriched_stock_codes
-    ]
-    repository.upsert_stock_market_daily(candidate_stock_rows)
-    priority_flow_rows: list[StockInvestorFlowDaily] = []
-    investor_items = [
-        item
-        for quote_payload in quote_payloads
-        if isinstance(quote_payload.get("investor_trading"), dict)
-        for item in quote_payload["investor_trading"].get("items", [])
-    ]
-    for item in investor_items:
-        if not isinstance(item, dict):
-            continue
+    candidate_stock_rows_with_receipts = []
+    for item, received_at, source_observed_at in quote_rows_with_receipts:
         stock_code = str(item.get("symbol") or "").strip()
-        if stock_code not in candidate_symbols:
+        if stock_code in enriched_stock_codes:
             continue
+        candidate_stock_rows_with_receipts.append((
+            StockMarketDailySnapshot(
+                business_date=business_date,
+                stock_code=stock_code,
+                stock_name=candidate_names.get(stock_code) or stock_code,
+                market="KR",
+                fetched_at=received_at,
+                source="toss_openapi",
+                close_price=_safe_optional_int(item.get("lastPrice")),
+            ),
+            source_observed_at,
+        ))
+    candidate_stock_rows = [row for row, _source_observed_at in candidate_stock_rows_with_receipts]
+    repository.upsert_stock_market_daily(candidate_stock_rows)
+    priority_flow_rows_with_receipts = []
+    for item, received_at, source_observed_at in investor_items_with_receipts:
+        stock_code = str(item.get("symbol") or "").strip()
         for label, field_name in (("외국인", "foreigner_net_buy_volume"), ("기관", "institution_net_buy_volume")):
             net_buy_volume = _safe_optional_int(item.get(field_name))
             if net_buy_volume is None:
                 continue
-            priority_flow_rows.append(
+            priority_flow_rows_with_receipts.append((
                 StockInvestorFlowDaily(
                     business_date=business_date,
                     stock_code=stock_code,
                     stock_name=candidate_names.get(stock_code),
                     investor_type=label,
-                    fetched_at=quote_received_at,
+                    fetched_at=received_at,
                     net_buy_volume=net_buy_volume,
                     volume_unit="주",
                     source="toss_openapi",
-                )
-            )
+                ),
+                source_observed_at,
+            ))
+    priority_flow_rows = [row for row, _source_observed_at in priority_flow_rows_with_receipts]
     repository.upsert_stock_investor_flow_daily(priority_flow_rows)
+    candidate_field_receipts: dict[str, dict[str, dict[str, object] | None]] = {
+        stock_code: {
+            "market_price": None,
+            "turnover": None,
+            "baseline": None,
+            "foreigner_flow": None,
+            "institution_flow": None,
+        }
+        for stock_code in candidate_symbols
+    }
+    for row in stock_rows:
+        receipts = candidate_field_receipts.get(row.stock_code)
+        if receipts is None:
+            continue
+        receipts["market_price"] = field_receipt(row.close_price, market_ranking_received_at, ranked_source_observed_at)
+        receipts["turnover"] = field_receipt(row.turnover, market_ranking_received_at, ranked_source_observed_at)
+    for row, source_observed_at in candidate_stock_rows_with_receipts:
+        receipts = candidate_field_receipts.get(row.stock_code)
+        if receipts is not None:
+            receipts["market_price"] = field_receipt(
+                row.close_price,
+                row.fetched_at,
+                source_observed_at,
+            )
+    for row, source_observed_at in baseline_rows_with_receipts:
+        receipts = candidate_field_receipts.get(row.stock_code)
+        if receipts is not None:
+            receipts["baseline"] = field_receipt(
+                row.last_price,
+                row.fetched_at,
+                source_observed_at,
+            )
+    for row, source_observed_at in priority_flow_rows_with_receipts:
+        receipts = candidate_field_receipts.get(row.stock_code)
+        if receipts is not None:
+            key = "foreigner_flow" if row.investor_type == "외국인" else "institution_flow"
+            receipts[key] = field_receipt(
+                row.net_buy_volume,
+                row.fetched_at,
+                source_observed_at,
+            )
     baseline_codes = {row.stock_code for row in baseline_rows}
     flow_labels_by_code: dict[str, set[str]] = {}
     for row in priority_flow_rows:
@@ -8919,25 +9032,25 @@ def _run_toss_market_context_capture(
         "observed_at": observed_at.isoformat(),
         "rate_limit": market_context.get("rate_limit"),
     }
-    if scheduled:
-        repository.record_operation_event(
-            _operation_event(
-                config,
-                component="toss-market-context",
-                event_type="capture",
-                status=capture_status,
-                business_date=business_date,
-                detail=(
-                    f"ranking_count={payload['ranking_count']}; saved_count={len(snapshots)}; "
-                    f"candidate_targets={len(candidate_symbols)}; candidate_missing={len(candidate_missing_codes)}; "
-                    f"stock_universe_saved={stock_universe_saved_count}; "
-                    f"stock_universe_markets={','.join(f'{market}:{universe_market_counts.get(market, 0)}' for market in TOSS_KR_STOCK_UNIVERSE_MARKETS)}; "
-                    f"missing_domains={','.join(missing_domains) or '-'}; "
-                    f"stock_universe_diagnostics={json.dumps(universe_diagnostics, separators=(',', ':'))}"
-                    + (f"; candidate_capture_token={candidate_capture_token}" if candidate_capture_token else "")
-                ),
-            )
+    repository.record_operation_event(
+        _operation_event(
+            config,
+            component="toss-market-context",
+            event_type="capture" if scheduled else "manual-capture",
+            status=capture_status,
+            business_date=business_date,
+            detail=(
+                f"ranking_count={payload['ranking_count']}; saved_count={len(snapshots)}; "
+                f"candidate_targets={len(candidate_symbols)}; candidate_missing={len(candidate_missing_codes)}; "
+                f"stock_universe_saved={stock_universe_saved_count}; "
+                f"stock_universe_markets={','.join(f'{market}:{universe_market_counts.get(market, 0)}' for market in TOSS_KR_STOCK_UNIVERSE_MARKETS)}; "
+                f"missing_domains={','.join(missing_domains) or '-'}; "
+                f"stock_universe_diagnostics={json.dumps(universe_diagnostics, separators=(',', ':'))}; "
+                f"candidate_field_receipts={json.dumps(candidate_field_receipts, separators=(',', ':'))}"
+                + (f"; candidate_capture_token={candidate_capture_token}" if candidate_capture_token else "")
+            ),
         )
+    )
     if scheduled:
         payload["after_close_news"] = _collect_after_close_top2_news(
             config, repository, business_date=business_date,
@@ -9008,6 +9121,22 @@ def _print_toss_market_context_capture_payload(payload: dict[str, object], *, as
         print(f"- stock_universe_diagnostics: {json.dumps(market_diagnostics, separators=(',', ':'))}")
     if "saved_count" in payload:
         print(f"- saved_count: {payload['saved_count']}")
+
+
+def _toss_source_timestamp(value: object) -> str | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    raw = value.strip()
+    if not re.fullmatch(
+        r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2})?",
+        raw,
+    ):
+        return None
+    try:
+        datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return raw
 
 
 def _parse_toss_quote_timestamp(value: object, fallback: datetime) -> datetime:
@@ -18538,11 +18667,11 @@ def _record_candidate_decision_ready(
 ) -> dict[str, object] | None:
     if os.getenv("STOCK_MONITOR_CANDIDATE_LIFECYCLE_CAPTURE") != "1":
         return None
-    summaries = repository.list_daily_summaries(business_date)
-    coded_summary_count = sum(1 for row in summaries if re.fullmatch(r"\d{6}", str(row.stock_code or "")))
     if phase == "INITIAL":
         if not not_before or not source_event_token:
             return None
+        summaries = repository.list_daily_summaries(business_date)
+        coded_summary_count = sum(1 for row in summaries if re.fullmatch(r"\d{6}", str(row.stock_code or "")))
         with repository.connect() as connection:
             poll_event = connection.execute(
                 """
@@ -18612,7 +18741,8 @@ def _record_candidate_decision_ready(
         component = "candidate-decision"
         event_type = "capture-ready"
         status = "success"
-        with repository.connect() as connection:
+        with repository.connect() as connection, connection:
+            connection.execute("BEGIN IMMEDIATE")
             toss_event = connection.execute(
                 """
                 SELECT id, event_time, status, detail
@@ -18620,7 +18750,7 @@ def _record_candidate_decision_ready(
                 WHERE component = 'toss-market-context' AND event_type = 'capture'
                   AND business_date = ? AND status IN ('completed', 'partial')
                   AND (? IS NULL OR event_time >= ?)
-                  AND (? IS NULL OR INSTR(COALESCE(detail, ''), ?) > 0)
+                  AND INSTR(';' || REPLACE(COALESCE(detail, ''), '; ', ';') || ';', ?) > 0
                 ORDER BY event_time DESC, id DESC
                 LIMIT 1
                 """,
@@ -18628,8 +18758,7 @@ def _record_candidate_decision_ready(
                     business_date.isoformat(),
                     not_before.isoformat() if not_before else None,
                     not_before.isoformat() if not_before else None,
-                    source_event_token,
-                    source_event_token,
+                    f";candidate_capture_token={source_event_token};",
                 ),
             ).fetchone()
             after_close_news = connection.execute(
@@ -18647,27 +18776,60 @@ def _record_candidate_decision_ready(
                     not_before.isoformat() if not_before else None,
                 ),
             ).fetchone()
-        if not toss_event:
-            return None
-        try:
-            candidate_targets = int(_extract_detail_field(toss_event["detail"], "candidate_targets") or "")
-            candidate_missing = int(_extract_detail_field(toss_event["detail"], "candidate_missing") or "")
-        except ValueError:
-            return None
-        empty_candidate_targets = candidate_targets == 0 and candidate_missing == 0
-        if not summaries and not empty_candidate_targets:
-            return None
-        detail = json.dumps({
-            "source_event_id": int(toss_event["id"]),
-            "source_event_time": str(toss_event["event_time"]),
-            "source_status": str(toss_event["status"]),
-            "candidate_targets": candidate_targets,
-            "candidate_missing": candidate_missing,
-            "empty_candidate_targets_confirmed": empty_candidate_targets,
-            "after_close_news_status": str(after_close_news["status"]) if after_close_news else "NOT_RECORDED",
-            "summary_count": len(summaries),
-            "coded_summary_count": coded_summary_count,
-        }, separators=(",", ":"))
+            if not toss_event or _extract_detail_field(toss_event["detail"], "candidate_capture_token") != source_event_token:
+                return None
+            try:
+                candidate_targets = int(_extract_detail_field(toss_event["detail"], "candidate_targets") or "")
+                candidate_missing = int(_extract_detail_field(toss_event["detail"], "candidate_missing") or "")
+            except ValueError:
+                return None
+            summaries = connection.execute(
+                "SELECT stock_code FROM daily_stock_summaries WHERE business_date = ?",
+                (business_date.isoformat(),),
+            ).fetchall()
+            empty_candidate_targets = candidate_targets == 0 and candidate_missing == 0
+            if not summaries and not empty_candidate_targets:
+                return None
+
+            # Keep writers out between the selector snapshot and the readiness commit.
+            cutoff = datetime.now(ZoneInfo(config.timezone)).isoformat()
+            ledger = os.getenv("STOCK_MONITOR_CANDIDATE_TRACKING_LEDGER", "").strip() or "data/candidate-decisions"
+            proof = subprocess.run(
+                [
+                    "node", "--conditions=react-server", "--experimental-strip-types",
+                    str(config.root_dir / "web" / "scripts" / "capture-candidate-decision.mjs"),
+                    "--prepare-close", str(repository.db_path.resolve()), str((config.root_dir / ledger).resolve()),
+                    business_date.isoformat(), cutoff, str(toss_event["id"]),
+                ],
+                cwd=config.root_dir, capture_output=True, text=True, encoding="utf-8", timeout=15, check=False,
+                env=_candidate_capture_environment(config),
+            )
+            if proof.returncode:
+                raise RuntimeError(f"CLOSE readiness proof failed: {proof.stderr.strip()}")
+            close_input_proof = json.loads(proof.stdout)
+            if not isinstance(close_input_proof, dict) or not re.fullmatch(r"[a-f0-9]{64}", str(close_input_proof.get("sha256", ""))):
+                raise ValueError("CLOSE readiness proof has no valid digest")
+            detail = json.dumps({
+                "source_event_id": int(toss_event["id"]),
+                "source_event_time": str(toss_event["event_time"]),
+                "source_status": str(toss_event["status"]),
+                "candidate_targets": candidate_targets,
+                "candidate_missing": candidate_missing,
+                "empty_candidate_targets_confirmed": empty_candidate_targets,
+                "after_close_news_status": str(after_close_news["status"]) if after_close_news else "NOT_RECORDED",
+                "summary_count": len(summaries),
+                "coded_summary_count": sum(bool(re.fullmatch(r"\d{6}", row["stock_code"] or "")) for row in summaries),
+                "capture_token": secrets.token_hex(16),
+                "close_input_proof": close_input_proof,
+            }, separators=(",", ":"))
+            cursor = connection.execute(
+                "INSERT INTO operation_events (event_time, component, event_type, status, business_date, detail) VALUES (?, ?, ?, ?, ?, ?)",
+                (cutoff, component, event_type, status, business_date.isoformat(), detail),
+            )
+            return {
+                "id": cursor.lastrowid, "event_time": cutoff, "component": component, "event_type": event_type,
+                "status": status, "business_date": business_date.isoformat(), "detail": detail,
+            }
     else:
         raise ValueError("Candidate decision capture phase must be INITIAL or CLOSE")
 
@@ -18695,6 +18857,14 @@ def _record_candidate_decision_ready(
     if row is None:
         return None
     return dict(row)
+
+
+def _candidate_capture_environment(config: RuntimeConfig) -> dict[str, str]:
+    return {
+        **os.environ,
+        "STOCK_MONITOR_TIMEZONE": config.timezone,
+        "STOCK_MONITOR_HOLIDAYS": ",".join(item.isoformat() for item in sorted(config.holiday_overrides)),
+    }
 
 
 def _launch_candidate_decision_capture(
@@ -18763,9 +18933,7 @@ def _launch_candidate_decision_capture(
                 stderr=subprocess.STDOUT,
                 close_fds=True,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0,
-                env={**os.environ, "STOCK_MONITOR_HOLIDAYS": ",".join(
-                    item.isoformat() for item in sorted(config.holiday_overrides)
-                )},
+                env=_candidate_capture_environment(config),
             )
     except OSError as exc:
         try:

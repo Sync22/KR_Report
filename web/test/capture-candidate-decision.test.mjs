@@ -280,14 +280,16 @@ test("real Node workers persist success, failure and independent phase outcomes"
   const date = "2026-12-02";
   const script = join(root, "web", "scripts", "capture-candidate-decision.mjs");
   const dbPath = join(root, "data", "stock_monitor.db");
-  const frozenTime = "data:text/javascript," + encodeURIComponent(`
+  const workerPreload = (time, code = "") => "data:text/javascript," + encodeURIComponent(`
     import { mock } from "node:test";
-    mock.timers.enable({ apis: ["Date"], now: new Date("2026-12-02T21:00:00+09:00") });
+    mock.timers.enable({ apis: ["Date"], now: new Date(${JSON.stringify(time)}) });
+    ${code}
   `);
-  const runWorker = async (phase, eventId) => {
+  const frozenTime = workerPreload(date + "T21:00:00+09:00");
+  const runWorker = async (phase, eventId, ledgerPath = ledger, preload = frozenTime) => {
     const child = spawn(process.execPath, [
-      "--conditions=react-server", "--experimental-strip-types", "--import", frozenTime, script,
-      "--db", dbPath, "--ledger", ledger, "--date", date, "--phase", phase, "--record", "--require-event", "--event-id", String(eventId),
+      "--conditions=react-server", "--experimental-strip-types", "--import", preload, script,
+      "--db", dbPath, "--ledger", ledgerPath, "--date", date, "--phase", phase, "--record", "--require-event", "--event-id", String(eventId),
     ], { cwd: root, stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, STOCK_MONITOR_HOLIDAYS: "" } });
     let output = "";
     let errors = "";
@@ -297,7 +299,37 @@ test("real Node workers persist success, failure and independent phase outcomes"
     assert.match(errors, /capture worker started/);
     return { exitCode, errors, result: output ? JSON.parse(output) : null };
   };
-  const receipt = (phase, id) => JSON.parse(readFileSync(join(ledger, ".attempts", date, phase, `${id}.json`), "utf8"));
+  const receipt = (phase, id, ledgerPath = ledger) => JSON.parse(readFileSync(join(ledgerPath, ".attempts", date, phase, `${id}.json`), "utf8"));
+  const recordCloseReady = (ledgerPath, token) => {
+    const python = spawnSync("python", ["-c", `
+from datetime import date, datetime
+from pathlib import Path
+from unittest.mock import patch
+import json, sys
+from stock_monitor import cli
+from stock_monitor.config import RuntimeConfig
+from stock_monitor.db.repository import StockMonitorRepository
+class FrozenTime(datetime):
+    @classmethod
+    def now(cls, tz=None):
+        return datetime.fromisoformat("2026-12-02T20:06:01+09:00")
+root = Path(sys.argv[1])
+config = RuntimeConfig.from_env(root_dir=root, db_path=root / "data/stock_monitor.db")
+repository = StockMonitorRepository(config.db_path)
+with patch.object(cli, "datetime", FrozenTime):
+    print(json.dumps(cli._record_candidate_decision_ready(
+        config, repository, business_date=date(2026, 12, 2), phase="CLOSE", source_event_token=sys.argv[2],
+    )))
+`, root, token], {
+      env: { ...process.env, PYTHONPATH: resolve(webRoot, "..", "src"), STOCK_MONITOR_HOLIDAYS: "",
+        STOCK_MONITOR_CANDIDATE_TRACKING_LEDGER: ledgerPath, STOCK_MONITOR_CANDIDATE_LIFECYCLE_CAPTURE: "1" },
+      encoding: "utf8",
+    });
+    if (python.status !== 0) throw new Error(python.error?.message ?? python.stderr);
+    const ready = JSON.parse(python.stdout);
+    assert.match(JSON.parse(ready.detail).close_input_proof.sha256, /^[a-f0-9]{64}$/);
+    return ready.id;
+  };
   try {
     mkdirSync(resolve(script, ".."), { recursive: true });
     cpSync(join(webRoot, "scripts", "capture-candidate-decision.mjs"), script);
@@ -322,12 +354,10 @@ repository.enable_wal_mode()
         source_event_id: 1, source_event_time: pollAt, source_status: "success", source_capture_token: token,
         api_item_parse_errors: 0, summary_count: 0, empty_population_confirmed: true, api_response_unverified: false,
       }));
-      insert.run(3, closeAt, "toss-market-context", "capture", "partial", date, "candidate_targets=0; candidate_missing=0");
-      for (const eventId of [4, 5]) {
-        insert.run(eventId, date + "T20:06:01+09:00", "candidate-decision", "capture-ready", "success", date, JSON.stringify({
-          source_event_id: 3, source_event_time: closeAt, source_status: "partial", summary_count: 0,
-        }));
-      }
+      insert.run(3, closeAt, "toss-market-context", "capture", "partial", date,
+        "candidate_capture_token=empty-capture; candidate_targets=0; candidate_missing=0; candidate_field_receipts={}");
+      insert.run(4, closeAt, "toss-market-context", "capture", "partial", date,
+        "candidate_capture_token=empty-capture-2; candidate_targets=0; candidate_missing=0; candidate_field_receipts={}");
       const missing = await runWorker("INITIAL", 99);
       assert.equal(missing.exitCode, 1);
       assert.match(receipt("INITIAL", 99).error, /readiness event is missing/);
@@ -340,10 +370,11 @@ repository.enable_wal_mode()
       assert.deepEqual(readCandidateDecision(ledger, date, "INITIAL").top2, []);
       assert.equal(readdirSync(join(ledger, date, "INITIAL")).length, 1);
 
-      const different = await Promise.all([runWorker("CLOSE", 4), runWorker("CLOSE", 5)]);
+      const emptyIds = [recordCloseReady(ledger, "empty-capture"), recordCloseReady(ledger, "empty-capture-2")];
+      const different = await Promise.all(emptyIds.map((id) => runWorker("CLOSE", id)));
       for (const worker of different) assert.equal(worker.exitCode, 0, worker.errors);
       assert.deepEqual(different.map(({ result }) => result.status).sort(), ["skipped", "written"]);
-      assert.deepEqual([receipt("CLOSE", 4).status, receipt("CLOSE", 5).status].sort(), ["PARTIAL", "SKIPPED_ALREADY_CAPTURED"]);
+      assert.deepEqual(emptyIds.map((id) => receipt("CLOSE", id).status).sort(), ["PARTIAL", "SKIPPED_ALREADY_CAPTURED"]);
       assert.deepEqual(readCandidateDecision(ledger, date, "CLOSE").close_top2, []);
       assert.equal(readdirSync(join(ledger, date, "CLOSE")).length, 1);
 
@@ -363,6 +394,167 @@ repository.enable_wal_mode()
       } finally {
         restored.db.close();
       }
+
+      const codes = ["000001", "000002", "000003"];
+      const receiptTime = date + "T20:05:00+09:00";
+      const field = (value) => ({ value, received_at: receiptTime, source: "toss_openapi", source_observed_at: null });
+      const manifest = {};
+      for (const [index, code] of codes.entries()) {
+        producer.prepare(`INSERT INTO daily_stock_summaries
+          (business_date, stock_name, stock_code, mention_count, broker_display, target_price_min, target_price_max, dominant_opinion, generated_at)
+          VALUES (?, ?, ?, 2, 'A, B', 120, 120, 'N/A', ?)`).run(date, code, code, receiptTime);
+        for (const broker of ["A", "B"]) {
+          producer.prepare(`INSERT INTO reports
+            (business_date, identity_key, stock_name, stock_code, title, broker_name, published_at, collected_at, opinion_normalized, target_price_value)
+            VALUES (?, ?, ?, ?, 'Stored report', ?, ?, ?, 'N/A', 120)`).run(date, code + broker, code, code, broker, pollAt, pollAt);
+        }
+        producer.prepare(`INSERT INTO stock_market_daily
+          (business_date, stock_code, stock_name, market, close_price, turnover, fetched_at, source)
+          VALUES (?, ?, ?, 'KOSPI', 100, ?, ?, 'toss_openapi')`).run(date, code, code, 3000 - index * 1000, receiptTime);
+        producer.prepare(`INSERT INTO toss_priority_quote_baselines
+          (business_date, stock_code, baseline_time, last_price, currency, source, fetched_at)
+          VALUES (?, ?, '20:00', 100, 'KRW', 'toss_openapi', ?)`).run(date, code, receiptTime);
+        for (const investor of ["외국인", "기관"]) {
+          producer.prepare(`INSERT INTO stock_investor_flow_daily
+            (business_date, stock_code, investor_type, net_buy_volume, fetched_at, source)
+            VALUES (?, ?, ?, 10, ?, 'toss_openapi')`).run(date, code, investor, receiptTime);
+        }
+        manifest[code] = {
+          market_price: field(100), turnover: field(3000 - index * 1000), baseline: field(100),
+          foreigner_flow: field(10), institution_flow: field(10),
+        };
+      }
+      const addTossSource = (token, coverage, missing) => insert.run(null, closeAt, "toss-market-context", "capture", "partial", date,
+        `candidate_capture_token=${token}; candidate_targets=3; candidate_missing=${missing}; candidate_field_receipts=${JSON.stringify(coverage)}`);
+      addTossSource("three-candidates", manifest, 0);
+      const original = join(root, "original");
+      const eventId = recordCloseReady(original, "three-candidates");
+      const first = await runWorker("CLOSE", eventId, original);
+      assert.equal(first.exitCode, 0, first.errors);
+      assert.deepEqual(first.result.close_top2, codes.slice(0, 2));
+      const rawDetail = producer.prepare("SELECT detail FROM operation_events WHERE id = ?").get(eventId).detail;
+      const verifiedDetail = JSON.parse(rawDetail);
+      assert.equal(readCandidateDecision(original, date, "CLOSE").close_input_sha256, verifiedDetail.close_input_proof.sha256);
+      const { close_input_proof, ...unboundDetail } = verifiedDetail;
+      const legacyId = Number(insert.run(null, date + "T20:06:01+09:00", "candidate-decision", "capture-ready", "success", date,
+        JSON.stringify(unboundDetail)).lastInsertRowid);
+      const legacyLedger = join(root, "unbound-ready-event");
+      const legacy = await runWorker("CLOSE", legacyId, legacyLedger);
+      assert.equal(legacy.exitCode, 1);
+      assert.match(legacy.errors, /lacks a valid producer input proof/);
+      assert.equal(readCandidateDecision(legacyLedger, date, "CLOSE"), null);
+      const delayedLedger = join(root, "delayed");
+      writeCandidateDecision(delayedLedger, capturedDecision());
+      const delayed = await runWorker("CLOSE", eventId, delayedLedger, workerPreload(date + "T23:50:00+09:00"));
+      assert.equal(delayed.exitCode, 0, delayed.errors);
+      assert.deepEqual(readFileSync(delayed.result.path), readFileSync(first.result.path));
+      assert.equal(readCandidateDecision(delayedLedger, date, "CLOSE").initial_comparison.status, "INITIAL_MISSING");
+
+      const crashLedger = join(root, "crash-after-publication");
+      const crashed = await runWorker("CLOSE", eventId, crashLedger, workerPreload(date + "T21:00:00+09:00", `
+        import fs from "node:fs";
+        import { syncBuiltinESMExports } from "node:module";
+        const link = fs.linkSync;
+        fs.linkSync = (source, target) => {
+          link(source, target);
+          if (target.endsWith(".json")) process.exit(17);
+        };
+        syncBuiltinESMExports();
+      `));
+      assert.equal(crashed.exitCode, 17);
+      assert.equal(receipt("CLOSE", eventId, crashLedger).status, "RUNNING");
+      assert.equal(readCandidateDecisionForTrigger(crashLedger, date, "CLOSE", eventId).decision_id, first.result.decision_id);
+      const recovered = await runWorker("CLOSE", eventId, crashLedger);
+      assert.equal(recovered.result.status, "existing");
+      assert.equal(receipt("CLOSE", eventId, crashLedger).previous_status, "INTERRUPTED");
+
+      const cleanupLedger = join(root, "cleanup-failure");
+      const cleanup = await runWorker("CLOSE", eventId, cleanupLedger, workerPreload(date + "T21:00:00+09:00", `
+        import fs from "node:fs";
+        import { syncBuiltinESMExports } from "node:module";
+        const unlink = fs.unlinkSync;
+        fs.unlinkSync = (path) => {
+          if (path.endsWith(".tmp") && !path.includes(".attempts")) throw Object.assign(new Error("simulated cleanup error"), { code: "EPERM" });
+          unlink(path);
+        };
+        syncBuiltinESMExports();
+      `));
+      assert.equal(cleanup.exitCode, 0, cleanup.errors);
+      assert.equal(cleanup.result.cleanup_error, "EPERM");
+      assert.equal(receipt("CLOSE", eventId, cleanupLedger).status, "PARTIAL");
+      assert.deepEqual(readFileSync(cleanup.result.path), readFileSync(first.result.path));
+
+      const finalLedger = join(root, "final-receipt-failure");
+      const final = await runWorker("CLOSE", eventId, finalLedger, workerPreload(date + "T21:00:00+09:00", `
+        import fs from "node:fs";
+        import { syncBuiltinESMExports } from "node:module";
+        const rename = fs.renameSync;
+        fs.renameSync = (source, destination) => {
+          if (destination.includes(".attempts") && JSON.parse(fs.readFileSync(source, "utf8")).status === "PARTIAL") {
+            throw Object.assign(new Error("simulated final receipt error"), { code: "EPERM" });
+          }
+          rename(source, destination);
+        };
+        syncBuiltinESMExports();
+      `));
+      assert.equal(final.exitCode, 0, final.errors);
+      assert.match(final.result.attempt_error, /simulated final receipt error/);
+      assert.match(final.errors, /is published\. Final attempt receipt failed/);
+      assert.equal(receipt("CLOSE", eventId, finalLedger).status, "RUNNING");
+      assert.deepEqual(readFileSync(final.result.path), readFileSync(first.result.path));
+      const reconciled = await runWorker("CLOSE", eventId, finalLedger);
+      assert.equal(reconciled.result.status, "existing");
+      assert.equal(reconciled.result.decision_id, first.result.decision_id);
+      assert.equal(receipt("CLOSE", eventId, finalLedger).status, "PARTIAL");
+
+      const lateReceipt = date + "T20:08:00+09:00";
+      const mutate = async (label, change, restore) => {
+        const changedLedger = join(root, label);
+        producer.exec(change);
+        try {
+          const changed = await runWorker("CLOSE", eventId, changedLedger);
+          assert.equal(changed.exitCode, 1, JSON.stringify(changed.result));
+          assert.equal(receipt("CLOSE", eventId, changedLedger).status, "FAILED");
+          assert.match(changed.errors, /CLOSE input/);
+          assert.equal(readCandidateDecision(changedLedger, date, "CLOSE"), null);
+          const retry = await runWorker("CLOSE", eventId, original);
+          assert.equal(retry.result.decision_id, first.result.decision_id);
+          assert.equal(retry.result.status, "existing");
+        } finally {
+          producer.exec(restore);
+        }
+      };
+      await mutate("selected-turnover", `UPDATE stock_market_daily SET turnover=9000, fetched_at='${lateReceipt}' WHERE stock_code='000001'`,
+        `UPDATE stock_market_daily SET turnover=3000, fetched_at='${receiptTime}' WHERE stock_code='000001'`);
+      await mutate("unselected-turnover", "UPDATE stock_market_daily SET turnover=9000 WHERE stock_code='000003'",
+        "UPDATE stock_market_daily SET turnover=1000 WHERE stock_code='000003'");
+      await mutate("price", "UPDATE stock_market_daily SET close_price=101 WHERE stock_code='000001'",
+        "UPDATE stock_market_daily SET close_price=100 WHERE stock_code='000001'");
+      await mutate("baseline-price", "UPDATE toss_priority_quote_baselines SET last_price=101 WHERE stock_code='000002'",
+        "UPDATE toss_priority_quote_baselines SET last_price=100 WHERE stock_code='000002'");
+      await mutate("foreign-flow", "UPDATE stock_investor_flow_daily SET net_buy_volume=11 WHERE stock_code='000002' AND investor_type='외국인'",
+        "UPDATE stock_investor_flow_daily SET net_buy_volume=10 WHERE stock_code='000002' AND investor_type='외국인'");
+      await mutate("institution-flow", "UPDATE stock_investor_flow_daily SET net_buy_volume=11 WHERE stock_code='000003' AND investor_type='기관'",
+        "UPDATE stock_investor_flow_daily SET net_buy_volume=10 WHERE stock_code='000003' AND investor_type='기관'");
+      await mutate("other-selector-input", "UPDATE stock_market_daily SET volume=200 WHERE stock_code='000001'",
+        "UPDATE stock_market_daily SET volume=NULL WHERE stock_code='000001'");
+      await mutate("deleted-baseline", "DELETE FROM toss_priority_quote_baselines WHERE stock_code='000003'",
+        `INSERT INTO toss_priority_quote_baselines (business_date, stock_code, baseline_time, last_price, currency, source, fetched_at)
+         VALUES ('${date}', '000003', '20:00', 100, 'KRW', 'toss_openapi', '${receiptTime}')`);
+
+      manifest["000003"].institution_flow = null;
+      addTossSource("partial-capture", manifest, 1);
+      const partialLedger = join(root, "genuine-partial");
+      const readinessCount = () => producer.prepare("SELECT COUNT(*) AS count FROM operation_events WHERE event_type = 'capture-ready'").get().count;
+      const countBefore = readinessCount();
+      assert.throws(() => recordCloseReady(partialLedger, "partial-capture"), /producer receipt for 000003 institution_flow/);
+      assert.equal(readinessCount(), countBefore);
+      producer.exec("DELETE FROM stock_investor_flow_daily WHERE stock_code='000003' AND investor_type='기관'");
+      const partialId = recordCloseReady(partialLedger, "partial-capture");
+      const partial = await runWorker("CLOSE", partialId, partialLedger);
+      assert.equal(partial.exitCode, 0, partial.errors);
+      assert.equal(partial.result.capture_outcome, "PARTIAL");
+      assert.deepEqual(partial.result.close_top2, codes.slice(0, 2));
     } finally {
       producer.close();
     }

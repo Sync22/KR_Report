@@ -70,6 +70,12 @@ def _stock_universe_failure_status(error: Exception) -> str:
     return status
 
 
+def _capture_receipt_payload(payload: dict[str, object], include_receipts: bool) -> dict[str, object]:
+    if include_receipts:
+        return payload
+    return {key: value for key, value in payload.items() if key != "_capture_receipts"}
+
+
 def _project_market_investor_flow_record(record: object) -> dict[str, object] | None:
     if not isinstance(record, dict):
         return None
@@ -174,6 +180,7 @@ class TossPriorityQuoteProvider:
         priority_date: date,
         symbols: tuple[str, ...],
         include_investor_trading: bool = False,
+        capture_receipts: bool = False,
     ) -> dict[str, object]:
         normalized_symbols = tuple(symbol.strip() for symbol in symbols if symbol.strip())
         if not self.configured:
@@ -186,7 +193,7 @@ class TossPriorityQuoteProvider:
         with self._cache_lock:
             cached = self._cache.get(cache_key)
             if cached and now_monotonic - cached[0] <= self._cache_ttl_seconds:
-                return {**cached[1], "cache": "hit"}
+                return _capture_receipt_payload({**cached[1], "cache": "hit"}, capture_receipts)
             inflight = self._inflight.get(cache_key)
             if inflight is None:
                 inflight = threading.Event()
@@ -202,24 +209,30 @@ class TossPriorityQuoteProvider:
             if shared:
                 age = self._clock() - shared[0]
                 if age <= self._cache_ttl_seconds:
-                    return {**shared[1], "cache": "shared"}
+                    return _capture_receipt_payload({**shared[1], "cache": "shared"}, capture_receipts)
                 if age <= self._stale_ttl_seconds:
-                    return {**shared[1], "cache": "stale", "stale_reason": "upstream_unavailable"}
+                    return _capture_receipt_payload(
+                        {**shared[1], "cache": "stale", "stale_reason": "upstream_unavailable"},
+                        capture_receipts,
+                    )
             raise RuntimeError("Toss priority quote request failed.")
 
         started = time.perf_counter()
         try:
             response = self._fetch_with_token_recovery(normalized_symbols)
+            price_received_at = datetime.now().astimezone().isoformat(timespec="microseconds")
             investor_trading = {
                 "reference_date": priority_date.isoformat(),
                 "available": False,
                 "items": [],
             }
+            investor_received_at_by_symbol: dict[str, str] = {}
             if include_investor_trading:
                 try:
                     investor_trading = self._fetch_priority_investor_trading(
                         priority_date=priority_date,
                         symbols=normalized_symbols,
+                        received_at_by_symbol=investor_received_at_by_symbol,
                     )
                 except RuntimeError:
                     pass
@@ -239,16 +252,23 @@ class TossPriorityQuoteProvider:
                 "rate_limit": response.rate_limit,
                 "quotes": response.result,
                 "investor_trading": investor_trading,
+                "_capture_receipts": {
+                    "price_received_at": price_received_at,
+                    "investor_received_at_by_symbol": investor_received_at_by_symbol,
+                },
                 "cache": "miss",
             }
             with self._cache_lock:
                 self._cache[cache_key] = (self._clock(), payload)
-            return payload
+            return _capture_receipt_payload(payload, capture_receipts)
         except RuntimeError:
             with self._cache_lock:
                 stale = self._cache.get(cache_key)
             if stale and self._clock() - stale[0] <= self._stale_ttl_seconds:
-                return {**stale[1], "cache": "stale", "stale_reason": "upstream_unavailable"}
+                return _capture_receipt_payload(
+                    {**stale[1], "cache": "stale", "stale_reason": "upstream_unavailable"},
+                    capture_receipts,
+                )
             raise
         finally:
             with self._cache_lock:
@@ -625,6 +645,7 @@ class TossPriorityQuoteProvider:
         *,
         reference_date: date,
         priority_symbols: tuple[str, ...],
+        capture_receipts: bool = False,
     ) -> dict[str, object]:
         normalized_symbols = tuple(dict.fromkeys(symbol.strip() for symbol in priority_symbols if symbol.strip()))[:2]
         if not self.configured:
@@ -635,7 +656,7 @@ class TossPriorityQuoteProvider:
         with self._cache_lock:
             cached = self._cache.get(cache_key)
             if cached and now_monotonic - cached[0] <= self._cache_ttl_seconds:
-                return {**cached[1], "cache": "hit"}
+                return _capture_receipt_payload({**cached[1], "cache": "hit"}, capture_receipts)
             inflight = self._inflight.get(cache_key)
             if inflight is None:
                 inflight = threading.Event()
@@ -651,9 +672,12 @@ class TossPriorityQuoteProvider:
             if shared:
                 age = self._clock() - shared[0]
                 if age <= self._cache_ttl_seconds:
-                    return {**shared[1], "cache": "shared"}
+                    return _capture_receipt_payload({**shared[1], "cache": "shared"}, capture_receipts)
                 if age <= self._stale_ttl_seconds:
-                    return {**shared[1], "cache": "stale", "stale_reason": "upstream_unavailable"}
+                    return _capture_receipt_payload(
+                        {**shared[1], "cache": "stale", "stale_reason": "upstream_unavailable"},
+                        capture_receipts,
+                    )
             raise RuntimeError("Toss market-context request failed.")
 
         started = time.perf_counter()
@@ -663,6 +687,7 @@ class TossPriorityQuoteProvider:
                 endpoint=ranking_endpoint,
                 params=dict(ranking_endpoint.fixed_params),
             )
+            ranking_received_at = datetime.now().astimezone().isoformat(timespec="microseconds")
             price_endpoint = resolve_toss_market_context_endpoint("market-indicator-prices")
             price_response = self._fetch_endpoint_with_token_recovery(
                 endpoint=price_endpoint,
@@ -774,6 +799,7 @@ class TossPriorityQuoteProvider:
                 "affects_ordering": False,
                 "reference_date": reference_date.isoformat(),
                 "ranked_at": ranking_result.get("rankedAt"),
+                "_capture_receipts": {"ranking_received_at": ranking_received_at},
                 "rankings": rankings,
                 "stock_names": stock_names,
                 "stock_markets": stock_markets,
@@ -796,12 +822,15 @@ class TossPriorityQuoteProvider:
             }
             with self._cache_lock:
                 self._cache[cache_key] = (self._clock(), payload)
-            return payload
+            return _capture_receipt_payload(payload, capture_receipts)
         except RuntimeError:
             with self._cache_lock:
                 stale = self._cache.get(cache_key)
             if stale and self._clock() - stale[0] <= self._stale_ttl_seconds:
-                return {**stale[1], "cache": "stale", "stale_reason": "upstream_unavailable"}
+                return _capture_receipt_payload(
+                    {**stale[1], "cache": "stale", "stale_reason": "upstream_unavailable"},
+                    capture_receipts,
+                )
             raise
         finally:
             with self._cache_lock:
@@ -900,6 +929,7 @@ class TossPriorityQuoteProvider:
         *,
         priority_date: date,
         symbols: tuple[str, ...],
+        received_at_by_symbol: dict[str, str] | None = None,
     ) -> dict[str, object]:
         endpoint = resolve_toss_market_context_endpoint("priority-investor-trading")
         items: list[dict[str, object]] = []
@@ -908,6 +938,8 @@ class TossPriorityQuoteProvider:
                 endpoint=endpoint,
                 params={"symbol": symbol, "count": "1", "until": priority_date.isoformat()},
             )
+            if received_at_by_symbol is not None:
+                received_at_by_symbol[symbol] = datetime.now().astimezone().isoformat(timespec="microseconds")
             result = response.result if isinstance(response.result, dict) else {}
             records = result.get("records") if isinstance(result.get("records"), list) else []
             record = next(

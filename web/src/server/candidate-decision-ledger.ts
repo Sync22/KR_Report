@@ -127,6 +127,10 @@ function assertDecisionInput(input: CandidateDecisionInput): void {
   if (input.origin === "CAPTURED" && (typeof input.selector_revision !== "string" || !input.selector_revision.trim())) {
     throw new TypeError("Captured decisions require a selector revision");
   }
+  if (input.close_input_sha256 !== undefined && (input.origin !== "CAPTURED" || input.phase !== "CLOSE" ||
+      !input.capture_trigger_event_reference || !/^[a-f0-9]{64}$/.test(input.close_input_sha256))) {
+    throw new TypeError("CLOSE input proof is invalid");
+  }
   if (input.capture_outcome !== undefined || input.data_completeness !== undefined ||
       input.capture_event_reference !== undefined || input.capture_trigger_event_reference !== undefined || input.initial_comparison !== undefined) {
     const statuses: CandidateDataCompletenessStatus[] = ["COMPLETE", "PARTIAL", "NOT_RECORDED"];
@@ -364,34 +368,64 @@ function writeImmutableRecord(
   id: string,
   content: string,
   validateExisting: (path: string) => void,
-): { status: "written" | "existing"; path: string } {
+): { status: "written" | "existing"; path: string; cleanup_error?: string } {
   mkdirSync(folder, { recursive: true, mode: 0o700 });
   const path = join(folder, `${id}.json`);
-  let temporary = "";
+  let temporary: string | undefined;
   let handle: number | undefined;
+  let result: { status: "written" | "existing"; path: string; cleanup_error?: string } | undefined;
+  let failure: unknown;
+  let failed = false;
   try {
     if (existsSync(path)) {
       validateExisting(path);
-      return { status: "existing", path };
+      result = { status: "existing", path };
+    } else {
+      temporary = join(folder, `.${id}.${process.pid}.${randomUUID()}.tmp`);
+      handle = openSync(temporary, "wx", 0o600);
+      writeFileSync(handle, content, "utf8");
+      fsyncSync(handle);
+      closeSync(handle);
+      handle = undefined;
+      try {
+        linkSync(temporary, path);
+        result = { status: "written", path };
+      } catch (error) {
+        if (!error || typeof error !== "object" || !("code" in error) || error.code !== "EEXIST") throw error;
+        validateExisting(path);
+        result = { status: "existing", path };
+      }
     }
-    temporary = join(folder, `.${id}.${process.pid}.${randomUUID()}.tmp`);
-    handle = openSync(temporary, "wx", 0o600);
-    writeFileSync(handle, content, "utf8");
-    fsyncSync(handle);
-    closeSync(handle);
-    handle = undefined;
-    try {
-      linkSync(temporary, path);
-      return { status: "written", path };
-    } catch (error) {
-      if (!error || typeof error !== "object" || !("code" in error) || error.code !== "EEXIST") throw error;
-      validateExisting(path);
-      return { status: "existing", path };
-    }
-  } finally {
-    if (handle !== undefined) closeSync(handle);
-    if (temporary && existsSync(temporary)) unlinkSync(temporary);
+  } catch (error) {
+    failure = error;
+    failed = true;
   }
+  if (handle !== undefined) {
+    try {
+      closeSync(handle);
+    } catch (error) {
+      if (!failed) {
+        failure = error;
+        failed = true;
+      }
+    }
+  }
+  if (temporary && existsSync(temporary)) {
+    try {
+      unlinkSync(temporary);
+    } catch (error) {
+      if (result) {
+        result.cleanup_error = error && typeof error === "object" && "code" in error
+          ? String(error.code)
+          : error instanceof Error ? error.message : String(error);
+      } else if (!failed) {
+        failure = error;
+        failed = true;
+      }
+    }
+  }
+  if (failed) throw failure;
+  return result!;
 }
 
 function decisionDates(ledgerDirectory: string, throughDate?: string): string[] {
@@ -425,7 +459,11 @@ function allLedgerDates(ledgerDirectory: string, throughDate?: string): string[]
   return [...new Set([...decisionDates(ledgerDirectory, throughDate), ...closureDates(ledgerDirectory, throughDate)])].sort();
 }
 
-export function writeCandidateDecision(ledgerDirectory: string, decisionValue: CandidateDecision): { status: "written" | "existing"; path: string } {
+export function writeCandidateDecision(ledgerDirectory: string, decisionValue: CandidateDecision): {
+  status: "written" | "existing";
+  path: string;
+  cleanup_error?: string;
+} {
   const decision = validateSealedDecision(decisionValue, decisionValue.business_date, decisionValue.phase);
   const folder = decisionDirectory(ledgerDirectory, decision.business_date, decision.phase);
   const content = `${canonical(decision)}\n`;
@@ -461,7 +499,7 @@ function validateObservationClosure(value: unknown, date: string): CandidateObse
 export function writeCandidateObservationClosure(
   ledgerDirectory: string,
   closure: CandidateObservationClosure,
-): { status: "written" | "existing"; path: string } {
+): { status: "written" | "existing"; path: string; cleanup_error?: string } {
   const sealed = sealObservationClosure(closure);
   const folder = resolve(ledgerDirectory, "observation-closures", sealed.business_date);
   return writeImmutableRecord(folder, sealed.closure_id, `${canonical(sealed)}\n`, (path) => {

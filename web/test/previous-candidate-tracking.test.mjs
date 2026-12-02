@@ -3,7 +3,7 @@ import { DatabaseSync } from "node:sqlite";
 import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import test from "node:test";
+import test, { mock } from "node:test";
 
 import {
   getPreviousCandidateTrackingPreview,
@@ -97,6 +97,7 @@ test("ledger-backed preview cache invalidates after an external closure write", 
   try {
     process.env.STOCK_MONITOR_DB_PATH = databasePath;
     process.env.STOCK_MONITOR_CANDIDATE_TRACKING_LEDGER = ledgerPath;
+    mock.timers.enable({ apis: ["Date"], now: new Date("2026-12-02T09:00:00+09:00") });
     assert.equal(getPreviousCandidateTrackingPreview("2027-01-04").unavailable_reason, "CALENDAR_UNSUPPORTED");
     writeCandidateDecision(ledgerPath, decision);
     const first = getPreviousCandidateTrackingPreview("2026-12-02");
@@ -114,10 +115,14 @@ test("ledger-backed preview cache invalidates after an external closure write", 
       business_date: "2026-12-02",
       stock_code: "000001",
       reason: "external worker closure",
-      received_at: "2026-12-02T09:00:00+09:00",
+      received_at: "2026-12-02T10:00:00+09:00",
     });
+    const beforeClosureTime = getPreviousCandidateTrackingPreview("2026-12-02");
+    assert.notStrictEqual(beforeClosureTime, databaseUpdated);
+    assert.equal(beforeClosureTime.observations[0].lifecycle, "TRACKING");
+    assert.strictEqual(getPreviousCandidateTrackingPreview("2026-12-02"), beforeClosureTime);
+    mock.timers.setTime(new Date("2026-12-02T10:00:00+09:00").getTime());
     const updated = getPreviousCandidateTrackingPreview("2026-12-02");
-    assert.notStrictEqual(updated, databaseUpdated);
     assert.equal(updated.observations[0].lifecycle, "EXPLICITLY_ENDED");
 
     const closureDirectory = join(ledgerPath, "observation-closures", "2026-12-02");
@@ -136,6 +141,7 @@ test("ledger-backed preview cache invalidates after an external closure write", 
     else process.env.STOCK_MONITOR_DB_PATH = previousDatabasePath;
     if (previousLedgerPath === undefined) delete process.env.STOCK_MONITOR_CANDIDATE_TRACKING_LEDGER;
     else process.env.STOCK_MONITOR_CANDIDATE_TRACKING_LEDGER = previousLedgerPath;
+    mock.timers.reset();
     rmSync(root, { recursive: true, force: true });
   }
 });
