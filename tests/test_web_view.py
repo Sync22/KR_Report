@@ -2858,16 +2858,17 @@ def test_candidate_evidence_adds_same_source_market_relative_event_reaction(tmp_
             MarketIndexDailySnapshot(
                 business_date=day,
                 index_series="KOSPI",
-                index_class="대표",
-                index_name="코스피",
+                index_class=index_class,
+                index_name=index_name,
                 fetched_at=fetched_at,
                 close_index=close_index,
                 source="krx",
             )
-            for day, close_index in (
-                (date(2026, 5, 7), 1_000.0),
-                (business_date, 1_050.0),
-                (date(2026, 5, 11), 1_100.0),
+            for day, index_class, index_name, close_index in (
+                (date(2026, 5, 7), "대표", "코스피", 1_000.0),
+                (date(2026, 5, 7), "업종", "반도체", None),
+                (business_date, "업종", "반도체", 1_050.0),
+                (date(2026, 5, 11), "대표", "코스피", 1_100.0),
             )
         ]
     )
@@ -2902,6 +2903,60 @@ def test_candidate_evidence_adds_same_source_market_relative_event_reaction(tmp_
     ]
 
 
+@pytest.mark.parametrize("close_price", [None, 0])
+def test_candidate_context_skips_index_history_without_valid_event_close(tmp_path, monkeypatch, close_price) -> None:
+    config = RuntimeConfig.from_env(root_dir=tmp_path)
+    repository = StockMonitorRepository(config.db_path, timezone=config.timezone)
+    repository.initialize()
+    business_date = date(2026, 11, 24)
+    fetched_at = datetime(2026, 11, 24, 20, 0)
+    repository.insert_reports(
+        [
+            Report(
+                business_date=business_date,
+                stock_name="삼성전자",
+                stock_code="005930",
+                title="실적 확인",
+                broker_name="테스트증권",
+                published_at=datetime(2026, 11, 24, 9, 0),
+                collected_at=datetime(2026, 11, 24, 9, 1),
+                source_id="candidate-index-no-close",
+                identity_key="candidate-index-no-close",
+            )
+        ]
+    )
+    summaries = repository.rebuild_daily_summaries(business_date)
+    repository.upsert_stock_market_daily(
+        [
+            StockMarketDailySnapshot(
+                business_date=business_date,
+                stock_code="005930",
+                stock_name="삼성전자",
+                market="KOSPI",
+                fetched_at=fetched_at,
+                close_price=close_price,
+                source="krx",
+            )
+        ]
+    )
+
+    def unexpected_index_history_read(*_args, **_kwargs):
+        raise AssertionError("Index history is not needed without a valid event-date stock close")
+
+    monkeypatch.setattr(
+        cli_module,
+        "_load_candidate_market_index_history_by_series",
+        unexpected_index_history_read,
+    )
+    context = cli_module._build_candidate_evidence_batch_context(
+        repository,
+        business_date=business_date,
+        summaries=summaries,
+    )
+
+    assert context["event_reaction_by_code"]["005930"]["unavailable_reason"] == "missing_event_stock_row"
+
+
 def test_market_relative_event_reaction_does_not_invent_d0_without_event_row() -> None:
     fetched_at = datetime(2026, 5, 11, 20, 0, 0)
     reaction = cli_module._web_view_market_relative_event_reaction(
@@ -2926,7 +2981,7 @@ def test_market_relative_event_reaction_does_not_invent_d0_without_event_row() -
                 source="krx",
             ),
         ],
-        index_rows_by_series={"KOSPI": [], "KOSDAQ": []},
+        index_rows_by_series={"KOSPI": {}, "KOSDAQ": {}},
     )
 
     assert reaction["available"] is False
@@ -2952,26 +3007,10 @@ def test_market_relative_event_reaction_keeps_stock_horizon_when_benchmark_is_mi
             (date(2026, 5, 11), 120_000),
         )
     ]
-    index_rows = [
-        MarketIndexDailySnapshot(
-            business_date=day,
-            index_series="KOSPI",
-            index_class="대표",
-            index_name="코스피",
-            fetched_at=fetched_at,
-            close_index=close_index,
-            source="krx",
-        )
-        for day, close_index in (
-            (date(2026, 5, 7), 1_000.0),
-            (date(2026, 5, 8), 1_050.0),
-        )
-    ]
-
     reaction = cli_module._web_view_market_relative_event_reaction(
         business_date=date(2026, 5, 8),
         stock_rows=stock_rows,
-        index_rows_by_series={"KOSPI": index_rows, "KOSDAQ": []},
+        index_rows_by_series={"KOSPI": {date(2026, 5, 7): 1_000.0, date(2026, 5, 8): 1_050.0}, "KOSDAQ": {}},
     )
 
     assert reaction["windows"][1] == {

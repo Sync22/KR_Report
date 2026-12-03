@@ -45,6 +45,7 @@ test("candidate evidence preserves stored cohort order and drives latest-date-on
     addSummaryRow("2026-10-12", "000004", "테스트종목", 1, "증권사 A (1)");
     addSummaryRow("2026-10-08", "000001", "삼성전자", 2, "증권사 A (1)");
     addSummaryRow("2026-10-08", "000002", "SK하이닉스", 2, "증권사 A (1)");
+    addSummaryRow("2026-10-07", "000005", "확인지수종목", 1, "증권사 A (1)");
 
     const addReport = database.prepare("INSERT INTO reports VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
     const addReportRow = (date, code, name, title, broker, target, sourceId) => addReport.run(
@@ -229,6 +230,31 @@ test("candidate evidence preserves stored cohort order and drives latest-date-on
     assert.equal(targetProgress.validation_notice, "mixed_price_basis_unverified");
     assert.equal(targetProgress.hit_min_horizon_days, null);
     const directFallback = service.getCandidateEvidenceSnapshot("2026-10-08", 8, now);
+    const noKrxEventDatabase = new DatabaseSync(databasePath, { readOnly: true });
+    const prepare = noKrxEventDatabase.prepare.bind(noKrxEventDatabase);
+    let marketIndexQueries = 0;
+    noKrxEventDatabase.prepare = (sql) => {
+      if (sql.includes("FROM market_index_daily")) marketIndexQueries += 1;
+      return prepare(sql);
+    };
+    let noKrxEventSnapshot;
+    let capturedMarketIndexes;
+    try {
+      noKrxEventSnapshot = service.buildCandidateEvidenceSnapshotFromDatabase(noKrxEventDatabase, "2026-10-07", 8, now);
+      assert.equal(marketIndexQueries, 0);
+      const queriesBeforeCapture = marketIndexQueries;
+      service.buildCandidateDecisionSourceFromDatabase(noKrxEventDatabase, "2026-10-07", now, undefined, (inputs) => {
+        capturedMarketIndexes = inputs.marketIndexes;
+      });
+      assert.equal(marketIndexQueries - queriesBeforeCapture, 1);
+    } finally {
+      noKrxEventDatabase.close();
+    }
+    assert.equal(marketIndexQueries, 1);
+    assert.equal(noKrxEventSnapshot.rows[0].event_reaction.unavailable_reason, "missing_event_stock_row");
+    assert.deepEqual(capturedMarketIndexes.get("KOSPI").map(({ business_date, close_index }) => [business_date, close_index]), [
+      ["2026-10-08", 1000], ["2026-10-12", 1020], ["2026-10-13", 1040],
+    ]);
     const regularRouteResponse = route.GET(new Request("http://next.local/api/candidate-evidence?date=2026-10-12&limit=999&ignored=1"));
     assert.equal(regularRouteResponse.status, 200);
     const regularRoute = await regularRouteResponse.json();
