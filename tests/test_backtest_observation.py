@@ -1,5 +1,6 @@
 from datetime import date, datetime
 
+from stock_monitor.analysis import backtest_observation
 from stock_monitor.analysis.backtest_observation import (
     build_backtest_observation_rows,
     build_feature_availability_audit,
@@ -814,7 +815,7 @@ def test_hidden_score_holdout_validation_groups_internal_values_against_reaction
     assert validation.buckets[0].prototype_value_max > 0
 
 
-def test_hidden_score_holdout_sweep_runs_multiple_windows_and_horizons(tmp_path) -> None:
+def test_hidden_score_holdout_sweep_runs_multiple_windows_and_horizons(tmp_path, monkeypatch) -> None:
     repository = _repository(tmp_path)
     train_date = date(2026, 5, 4)
     holdout_a = date(2026, 5, 8)
@@ -842,6 +843,13 @@ def test_hidden_score_holdout_sweep_runs_multiple_windows_and_horizons(tmp_path)
         ]
     )
 
+    observed = []
+
+    def count_observations(repository, *, business_date, horizons, **kwargs):
+        observed.append((business_date, horizons))
+        return build_backtest_observation_rows(repository, business_date=business_date, horizons=horizons, **kwargs)
+
+    monkeypatch.setattr(backtest_observation, "build_backtest_observation_rows", count_observations)
     sweep = build_hidden_score_holdout_sweep(
         repository,
         train_from_date=train_date,
@@ -860,9 +868,23 @@ def test_hidden_score_holdout_sweep_runs_multiple_windows_and_horizons(tmp_path)
     assert sweep.scoring is False
     assert sweep.recommendation is False
     assert sweep.excluded_features == ("target_progress_caution",)
+    assert sorted(observed) == [
+        (train_date, (1, 5)), (holdout_a, (1,)), (holdout_a, (5,)), (holdout_b, (1,)), (holdout_b, (5,)),
+    ]
     assert {(item.holdout_from_date, item.horizon_days) for item in sweep.validations} == {
         (holdout_a, 1),
         (holdout_a, 5),
         (date(2026, 5, 11), 1),
         (date(2026, 5, 11), 5),
     }
+    for item in sweep.validations:
+        assert item == build_hidden_score_holdout_validation(
+            repository,
+            train_from_date=train_date,
+            train_to_date=train_date,
+            holdout_from_date=item.holdout_from_date,
+            holdout_to_date=item.holdout_to_date,
+            horizon_days=item.horizon_days,
+            min_sample_size=1,
+            excluded_features=sweep.excluded_features,
+        )

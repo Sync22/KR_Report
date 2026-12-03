@@ -1262,11 +1262,25 @@ function buildCandidateEvidenceSnapshot(
   const reportContext = readReportContext(database, businessDate, stockCodes, recentDates, summaries, receiptCutoff);
   const flowRows = readStockFlows(database, businessDate, stockCodes, receiptCutoff);
   const marketHistory = readMarketHistory(database, businessDate, stockCodes, receiptCutoff);
-  const marketIndexes = readMarketIndexes(database, businessDate, receiptCutoff);
+  const hasEventMarketHistory = [...marketHistory.values()].some((history) =>
+    history.some((row) => row.business_date === businessDate && row.close_price !== null && row.close_price > 0),
+  );
+  const marketIndexes = hasEventMarketHistory || captureDecisionSource
+    ? readMarketIndexes(database, businessDate, receiptCutoff)
+    : new Map<string, MarketIndexRow[]>();
   const tossBaselines = readTossBaselines(database, businessDate, stockCodes, receiptCutoff);
   const newsInputs = readNews(database, businessDate, stockCodes, namesByCode, receiptCutoff);
   const newsBadges = newsInputs.badges;
-  const indexBySeries = marketIndexes;
+  const indexBySeries = new Map<string, Map<string, MarketIndexRow>>();
+  if (hasEventMarketHistory) {
+    for (const [series, rows] of marketIndexes) {
+      const byDate = new Map<string, MarketIndexRow>();
+      for (const row of rows) {
+        if (row.close_index !== null && row.close_index > 0) byDate.set(row.business_date, row);
+      }
+      indexBySeries.set(series, byDate);
+    }
+  }
   const rows: Record<string, unknown>[] = [];
 
   for (const summary of summaries) {
@@ -1296,7 +1310,7 @@ function buildCandidateEvidenceSnapshot(
     const value = valueProfile(profile, news, baseline, market, sameDayFlow, now, timezone, businessDate);
     const event = eventReaction(businessDate, history, indexBySeries.get(
       (history.find((item) => item.business_date === businessDate)?.market ?? "").toUpperCase().includes("KOSDAQ") ? "KOSDAQ" : "KOSPI",
-    ) ?? []);
+    ) ?? new Map());
     const targetProgress = targetPriceProgress(summary, market, firstTargetDate, baselineMarket);
     const row = publicCandidateRow(
       summary, brokerCount, target, revision, intensity, targetProgress, market, sameDayFlow,
@@ -1765,7 +1779,7 @@ function targetPriceProgress(
   };
 }
 
-function eventReaction(businessDate: string, stockRows: StockMarketRow[], indexes: MarketIndexRow[]): Record<string, unknown> {
+function eventReaction(businessDate: string, stockRows: StockMarketRow[], indexByDate: Map<string, MarketIndexRow>): Record<string, unknown> {
   const eventRow = stockRows.find((row) => row.business_date === businessDate);
   const benchmark = eventRow ? (String(eventRow.market ?? "").toUpperCase().includes("KOSDAQ") ? "KOSDAQ" : "KOSPI") : null;
   const result: Record<string, unknown> = {
@@ -1783,7 +1797,6 @@ function eventReaction(businessDate: string, stockRows: StockMarketRow[], indexe
     return result;
   }
   const stockByDate = new Map(stockRows.filter((row) => row.close_price !== null && row.close_price > 0).map((row) => [row.business_date, row]));
-  const indexByDate = new Map(indexes.filter((row) => row.close_index !== null && row.close_index > 0).map((row) => [row.business_date, row]));
   const baselineDates = [...stockByDate.keys()].filter((date) => date < businessDate && indexByDate.has(date)).sort();
   if (!baselineDates.length) {
     result.unavailable_reason = "missing_common_baseline";

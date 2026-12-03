@@ -279,7 +279,20 @@ def build_backtest_observation_rows(
     horizons: tuple[int, ...] = (1, 5, 10, 20),
     as_of_date: date | None = None,
 ) -> list[BacktestObservationRow]:
-    outcome_as_of = as_of_date or datetime.now(ZoneInfo("Asia/Seoul")).date()
+    with repository.read_session():
+        return _read_backtest_observation_rows(
+            repository, business_date, mention_threshold, horizons,
+            as_of_date or datetime.now(ZoneInfo("Asia/Seoul")).date(),
+        )
+
+
+def _read_backtest_observation_rows(
+    repository: StockMonitorRepository,
+    business_date: date,
+    mention_threshold: int,
+    horizons: tuple[int, ...],
+    outcome_as_of: date,
+) -> list[BacktestObservationRow]:
     summaries = repository.list_daily_summaries_for_backtest_observation(
         business_date,
         min_mention_count=mention_threshold,
@@ -560,21 +573,60 @@ def build_hidden_score_prototype(
     pruned_features = _normalize_excluded_features(excluded_features)
     effective_train_from_date = train_from_date or from_date
     effective_train_to_date = train_to_date or to_date
+    weights = _prototype_weights(
+        repository, effective_train_from_date, effective_train_to_date,
+        mention_threshold, (horizon_days,), min_sample_size, pruned_features,
+    )
+    observations = _scored_observations(repository, from_date, to_date, mention_threshold, horizon_days, weights)
+    return HiddenScorePrototype(
+        train_from_date=effective_train_from_date,
+        train_to_date=effective_train_to_date,
+        from_date=from_date,
+        to_date=to_date,
+        mention_threshold=mention_threshold,
+        horizon_days=horizon_days,
+        internal_only=True,
+        no_public_decision=True,
+        excluded_features=pruned_features,
+        rows=tuple(row for row, _window in observations),
+    )
+
+
+def _prototype_weights(
+    repository: StockMonitorRepository,
+    from_date: date,
+    to_date: date,
+    mention_threshold: int,
+    horizons: tuple[int, ...],
+    min_sample_size: int,
+    excluded_features: tuple[str, ...],
+) -> dict[tuple[int, str, str], WeightDraftProposal]:
+    if not horizons:
+        return {}
     weight_draft = build_weight_draft_audit(
         repository,
-        from_date=effective_train_from_date,
-        to_date=effective_train_to_date,
+        from_date=from_date,
+        to_date=to_date,
         mention_threshold=mention_threshold,
-        horizons=(horizon_days,),
+        horizons=horizons,
         min_sample_size=min_sample_size,
     )
-    weights = {
-        (proposal.feature_name, proposal.feature_value): proposal
+    return {
+        (proposal.horizon_days, proposal.feature_name, proposal.feature_value): proposal
         for proposal in weight_draft.proposals
-        if proposal.horizon_days == horizon_days
-        and proposal.feature_name not in pruned_features
+        if proposal.feature_name not in excluded_features
     }
-    rows: list[HiddenScorePrototypeRow] = []
+
+
+def _scored_observations(
+    repository: StockMonitorRepository,
+    from_date: date,
+    to_date: date,
+    mention_threshold: int,
+    horizon_days: int,
+    weights: dict[tuple[int, str, str], WeightDraftProposal],
+) -> list[tuple[HiddenScorePrototypeRow, ReactionWindow]]:
+    rows: list[tuple[HiddenScorePrototypeRow, ReactionWindow]] = []
     for business_date in _list_backtest_candidate_dates(
         repository,
         from_date=from_date,
@@ -590,9 +642,7 @@ def build_hidden_score_prototype(
         for row in observation_rows:
             components = []
             for feature_name, feature_value in _comparison_features(row):
-                if feature_name in pruned_features:
-                    continue
-                proposal = weights.get((feature_name, feature_value))
+                proposal = weights.get((horizon_days, feature_name, feature_value))
                 if proposal is None:
                     continue
                 components.append(
@@ -604,30 +654,19 @@ def build_hidden_score_prototype(
                         caution=proposal.caution,
                     )
                 )
-            rows.append(
-                HiddenScorePrototypeRow(
-                    business_date=business_date,
-                    stock_code=row.summary.stock_code or "",
-                    stock_name=row.summary.stock_name,
-                    mention_count=row.summary.mention_count,
-                    horizon_days=horizon_days,
-                    prototype_value=sum(component.draft_weight for component in components),
-                    rank=None,
-                    components=tuple(components),
-                )
+            prototype_row = HiddenScorePrototypeRow(
+                business_date=business_date,
+                stock_code=row.summary.stock_code or "",
+                stock_name=row.summary.stock_name,
+                mention_count=row.summary.mention_count,
+                horizon_days=horizon_days,
+                prototype_value=sum(component.draft_weight for component in components),
+                rank=None,
+                components=tuple(components),
             )
-    return HiddenScorePrototype(
-        train_from_date=effective_train_from_date,
-        train_to_date=effective_train_to_date,
-        from_date=from_date,
-        to_date=to_date,
-        mention_threshold=mention_threshold,
-        horizon_days=horizon_days,
-        internal_only=True,
-        no_public_decision=True,
-        excluded_features=pruned_features,
-        rows=tuple(sorted(rows, key=lambda item: (item.business_date, item.stock_code, item.stock_name))),
-    )
+            rows.append((prototype_row, row.reaction_windows[0]))
+    rows.sort(key=lambda item: (item[0].business_date, item[0].stock_code, item[0].stock_name))
+    return rows
 
 
 def build_hidden_score_holdout_validation(
@@ -642,45 +681,35 @@ def build_hidden_score_holdout_validation(
     min_sample_size: int = 20,
     excluded_features: tuple[str, ...] = (),
 ) -> HiddenScoreHoldoutValidation:
-    _validate_holdout_ranges(train_from_date, train_to_date, holdout_from_date, holdout_to_date)
-    pruned_features = _normalize_excluded_features(excluded_features)
-    prototype = build_hidden_score_prototype(
+    return build_hidden_score_holdout_sweep(
         repository,
         train_from_date=train_from_date,
         train_to_date=train_to_date,
-        from_date=holdout_from_date,
-        to_date=holdout_to_date,
+        holdout_from_date=holdout_from_date,
+        holdout_to_date=holdout_to_date,
         mention_threshold=mention_threshold,
-        horizon_days=horizon_days,
+        horizon_days=(horizon_days,),
         min_sample_size=min_sample_size,
-        excluded_features=pruned_features,
-    )
-    reaction_by_key: dict[tuple[date, str], ReactionWindow] = {}
-    for business_date in _list_backtest_candidate_dates(
-        repository,
-        from_date=holdout_from_date,
-        to_date=holdout_to_date,
-        mention_threshold=mention_threshold,
-    ):
-        for row in build_backtest_observation_rows(
-            repository,
-            business_date=business_date,
-            mention_threshold=mention_threshold,
-            horizons=(horizon_days,),
-        ):
-            if not row.summary.stock_code:
-                continue
-            window = next(
-                (item for item in row.reaction_windows if item.horizon_days == horizon_days),
-                None,
-            )
-            if window is not None:
-                reaction_by_key[(business_date, row.summary.stock_code)] = window
+        window_days=(holdout_to_date - holdout_from_date).days + 1,
+        excluded_features=excluded_features,
+    ).validations[0]
 
-    grouped: dict[str, list[tuple[HiddenScorePrototypeRow, ReactionWindow | None]]] = {}
-    for row in prototype.rows:
-        key = _prototype_value_bucket(row.prototype_value)
-        grouped.setdefault(key, []).append((row, reaction_by_key.get((row.business_date, row.stock_code))))
+
+def _summarize_holdout(
+    observations: list[tuple[HiddenScorePrototypeRow, ReactionWindow]],
+    *,
+    train_from_date: date,
+    train_to_date: date,
+    holdout_from_date: date,
+    holdout_to_date: date,
+    mention_threshold: int,
+    horizon_days: int,
+    min_sample_size: int,
+    excluded_features: tuple[str, ...],
+) -> HiddenScoreHoldoutValidation:
+    grouped: dict[str, list[tuple[HiddenScorePrototypeRow, ReactionWindow]]] = {}
+    for row, window in observations:
+        grouped.setdefault(_prototype_value_bucket(row.prototype_value), []).append((row, window))
 
     buckets = tuple(
         _build_hidden_score_holdout_bucket(bucket_name, items)
@@ -694,13 +723,13 @@ def build_hidden_score_holdout_validation(
         mention_threshold=mention_threshold,
         horizon_days=horizon_days,
         min_sample_size=min_sample_size,
-        candidate_count=len(prototype.rows),
+        candidate_count=len(observations),
         available_count=sum(bucket.available_count for bucket in buckets),
         internal_only=True,
         no_public_decision=True,
         scoring=False,
         recommendation=False,
-        excluded_features=pruned_features,
+        excluded_features=excluded_features,
         buckets=buckets,
     )
 
@@ -722,14 +751,21 @@ def build_hidden_score_holdout_sweep(
     if window_days < 1:
         raise ValueError("window_days must be greater than or equal to 1")
     unique_horizons = tuple(dict.fromkeys(horizon_days))
+    pruned_features = _normalize_excluded_features(excluded_features) if unique_horizons else ()
+    weights = _prototype_weights(
+        repository, train_from_date, train_to_date, mention_threshold, unique_horizons, min_sample_size, pruned_features,
+    )
     validations: list[HiddenScoreHoldoutValidation] = []
     window_start = holdout_from_date
     while window_start <= holdout_to_date:
-        window_end = min(window_start + timedelta(days=window_days - 1), holdout_to_date)
+        window_end = window_start + timedelta(days=min(window_days - 1, (holdout_to_date - window_start).days))
         for horizon in unique_horizons:
+            observations = _scored_observations(
+                repository, window_start, window_end, mention_threshold, horizon, weights,
+            )
             validations.append(
-                build_hidden_score_holdout_validation(
-                    repository,
+                _summarize_holdout(
+                    observations,
                     train_from_date=train_from_date,
                     train_to_date=train_to_date,
                     holdout_from_date=window_start,
@@ -737,9 +773,11 @@ def build_hidden_score_holdout_sweep(
                     mention_threshold=mention_threshold,
                     horizon_days=horizon,
                     min_sample_size=min_sample_size,
-                    excluded_features=excluded_features,
+                    excluded_features=pruned_features,
                 )
             )
+        if window_end == holdout_to_date:
+            break
         window_start = window_end + timedelta(days=1)
     return HiddenScoreHoldoutSweep(
         train_from_date=train_from_date,
@@ -928,12 +966,12 @@ def _prototype_bucket_sort_key(bucket_name: str) -> tuple[int, str]:
 
 def _build_hidden_score_holdout_bucket(
     bucket_name: str,
-    items: list[tuple[HiddenScorePrototypeRow, ReactionWindow | None]],
+    items: list[tuple[HiddenScorePrototypeRow, ReactionWindow]],
 ) -> HiddenScoreHoldoutBucket:
     returns = [
         window.close_return_percent
         for _row, window in items
-        if window is not None and window.available and window.close_return_percent is not None
+        if window.available and window.close_return_percent is not None
     ]
     prototype_values = [row.prototype_value for row, _window in items]
     return HiddenScoreHoldoutBucket(

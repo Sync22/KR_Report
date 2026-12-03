@@ -39509,10 +39509,6 @@ def _build_candidate_evidence_batch_context(
         business_date=business_date,
         stock_codes=stock_codes,
     )
-    market_index_history_by_series = _load_candidate_market_index_history_by_series(
-        repository,
-        business_date=business_date,
-    )
     first_target_dates = report_context["first_target_date_by_code"]
     baseline_market_by_code = _candidate_baseline_market_by_code(
         market_history_by_code,
@@ -39526,6 +39522,16 @@ def _build_candidate_evidence_batch_context(
         ][:21]
         for stock_code, rows in market_history_by_code.items()
     }
+    market_index_history_by_series = {"KOSPI": {}, "KOSDAQ": {}}
+    if any(
+        item.business_date == business_date and item.close_price is not None and item.close_price > 0
+        for rows in market_series_by_code.values()
+        for item in rows
+    ):
+        market_index_history_by_series = _load_candidate_market_index_history_by_series(
+            repository,
+            business_date=business_date,
+        )
     price_history_by_code = {
         stock_code: [
             item
@@ -39740,18 +39746,15 @@ def _load_candidate_market_index_history_by_series(
     repository: StockMonitorRepository,
     *,
     business_date: date,
-) -> dict[str, list[MarketIndexDailySnapshot]]:
-    rows_by_series: dict[str, list[MarketIndexDailySnapshot]] = {"KOSPI": [], "KOSDAQ": []}
+) -> dict[str, dict[date, float]]:
+    rows_by_series: dict[str, dict[date, float]] = {"KOSPI": {}, "KOSDAQ": {}}
     from_date = business_date - timedelta(days=500)
     to_date = business_date + timedelta(days=90)
     with repository.connect() as connection:
         rows = connection.execute(
             """
             SELECT
-                business_date, index_series, index_class, index_name,
-                close_index, change_amount, change_percent, open_index,
-                high_index, low_index, volume, turnover, market_cap,
-                fetched_at, source
+                business_date, index_series, close_index
             FROM market_index_daily
             WHERE business_date BETWEEN ? AND ?
               AND index_series IN ('KOSPI', 'KOSDAQ')
@@ -39761,9 +39764,9 @@ def _load_candidate_market_index_history_by_series(
             (from_date.isoformat(), to_date.isoformat()),
         ).fetchall()
     for row in rows:
-        rows_by_series[str(row["index_series"])].append(
-            repository._row_to_market_index_daily_snapshot(row)
-        )
+        close_index = row["close_index"]
+        if close_index is not None and close_index > 0:
+            rows_by_series[str(row["index_series"])][date.fromisoformat(row["business_date"])] = close_index
     return rows_by_series
 
 
@@ -39771,7 +39774,7 @@ def _web_view_market_relative_event_reaction(
     *,
     business_date: date,
     stock_rows: list[StockMarketDailySnapshot],
-    index_rows_by_series: dict[str, list[MarketIndexDailySnapshot]],
+    index_rows_by_series: dict[str, dict[date, float]],
 ) -> dict[str, object]:
     event_row = next((row for row in stock_rows if row.business_date == business_date), None)
     benchmark = (
@@ -39799,11 +39802,7 @@ def _web_view_market_relative_event_reaction(
         for row in stock_rows
         if row.close_price is not None and row.close_price > 0
     }
-    index_by_date = {
-        row.business_date: row
-        for row in index_rows_by_series.get(benchmark, [])
-        if row.close_index is not None and row.close_index > 0
-    }
+    index_by_date = index_rows_by_series.get(benchmark, {})
     baseline_dates = sorted(
         day for day in stock_by_date.keys() & index_by_date.keys() if day < business_date
     )
@@ -39812,14 +39811,14 @@ def _web_view_market_relative_event_reaction(
         return result
     baseline_date = baseline_dates[-1]
     stock_base = float(stock_by_date[baseline_date].close_price or 0)
-    index_base = float(index_by_date[baseline_date].close_index or 0)
+    index_base = float(index_by_date[baseline_date])
     event_and_after = sorted(day for day in stock_by_date if day >= business_date)
     windows: list[dict[str, object]] = []
     for offset, horizon in ((0, "D0"), (1, "D+1"), (5, "D+5"), (20, "D+20")):
         if offset >= len(event_and_after):
             continue
         horizon_date = event_and_after[offset]
-        index_row = index_by_date.get(horizon_date)
+        index_close = index_by_date.get(horizon_date)
         stock_return = (float(stock_by_date[horizon_date].close_price or 0) / stock_base - 1) * 100
         window: dict[str, object] = {
             "horizon": horizon,
@@ -39828,10 +39827,10 @@ def _web_view_market_relative_event_reaction(
             "benchmark_return_percent": None,
             "excess_return_percent": None,
         }
-        if index_row is None:
+        if index_close is None:
             window["market_unavailable_reason"] = "missing_same_date_benchmark"
         else:
-            benchmark_return = (float(index_row.close_index or 0) / index_base - 1) * 100
+            benchmark_return = (float(index_close) / index_base - 1) * 100
             window["benchmark_return_percent"] = round(benchmark_return, 2)
             window["excess_return_percent"] = round(stock_return - benchmark_return, 2)
         windows.append(window)
