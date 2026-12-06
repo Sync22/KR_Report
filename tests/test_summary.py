@@ -1,8 +1,9 @@
+from dataclasses import replace
 from datetime import date, datetime
 from zoneinfo import ZoneInfo
 
 from stock_monitor.models import Opinion, Report
-from stock_monitor.summary import build_daily_summaries
+from stock_monitor.summary import build_daily_summaries, build_daily_summary_groups
 
 
 def _report(
@@ -294,3 +295,35 @@ def test_build_daily_summaries_keeps_missing_code_as_name_group_when_code_match_
     fallback = [summary for summary in summaries if summary.stock_code is None]
     assert len(fallback) == 1
     assert fallback[0].mention_count == 1
+
+
+def test_summary_compares_mixed_report_timestamps_using_market_time() -> None:
+    earlier = _report(
+        stock_name="Earlier Name",
+        broker_name="Same Broker",
+        published_at=datetime(2026, 4, 24, 9),
+        target_price_value=100_000,
+        opinion_normalized=Opinion.BUY.value,
+    )
+    later = _report(
+        stock_name="Later Name",
+        broker_name="Same Broker",
+        published_at=datetime.fromisoformat("2026-04-24T00:30:00+00:00"),
+        target_price_value=110_000,
+        opinion_normalized=Opinion.NEUTRAL.value,
+    )
+    [(summary, members)] = build_daily_summary_groups([earlier, later])
+    assert summary.stock_name == "Later Name"
+    assert summary.dominant_opinion == Opinion.NEUTRAL.value
+    assert members[0] is earlier
+    assert members[1] is later
+
+    # Equal publication instants use collection time as the next tiebreaker.
+    tied = replace(
+        later,
+        published_at=datetime.fromisoformat("2026-04-24T00:00:00+00:00"),
+        collected_at=datetime.fromisoformat("2026-04-24T00:15:00+00:00"),
+    )
+    [summary] = build_daily_summaries([tied, earlier])
+    assert summary.stock_name == "Later Name"
+    assert summary.dominant_opinion == Opinion.NEUTRAL.value

@@ -109,10 +109,10 @@ def test_rebuild_daily_summaries_holds_a_write_lock_while_reading_reports(tmp_pa
             )
             yield connection
 
-    def pause_build(reports, *, generated_at):
+    def pause_build(reports, *, timezone, generated_at):
         build_started.set()
         assert release_build.wait(timeout=5)
-        return build_groups(reports, generated_at=generated_at)
+        return build_groups(reports, timezone=timezone, generated_at=generated_at)
 
     monkeypatch.setattr(repository_module, "build_daily_summary_groups", pause_build)
     monkeypatch.setattr(repository, "connect", track_connection)

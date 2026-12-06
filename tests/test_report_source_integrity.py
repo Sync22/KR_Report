@@ -57,9 +57,10 @@ def _seed_contaminated_copy(repository: StockMonitorRepository) -> None:
     may_8 = date(2026, 5, 8)
     timestamp = datetime(2026, 5, 8, 9)
     primary = Report(
-        stock_name="Primary Issuer", stock_code="005930", title="Documented Report",
-        broker_name="Broker", published_at=datetime(2026, 5, 7, 9), collected_at=timestamp,
-        business_date=may_7, source_id="documented-control", source_url="https://example.org/source",
+        stock_name="삼성전자", stock_code="005930", title="Documented Report",
+        broker_name="Broker", published_at=datetime.fromisoformat("2026-05-07T00:00:00+09:00"),
+        collected_at=datetime.fromisoformat("2026-05-07T09:30:06.919666+09:00"),
+        business_date=may_7, source_id="92527", source_url="https://stock.naver.com/research/company/92527",
         target_price_value=97_000,
     ).with_identity()
     unknown_source = replace(
@@ -130,6 +131,18 @@ def test_readonly_audit_and_selective_copy_rehearsal(tmp_path: Path) -> None:
     assert "daily_summary_delivery_fragments" in output_report["protected_table_contents_unchanged"]
     result = StockMonitorRepository(output)
     with result.connect() as connection:
+        genuine = connection.execute(
+            "SELECT published_at, collected_at FROM reports WHERE source_id = '92527'"
+        ).fetchone()
+        assert tuple(genuine) == ("2026-05-07T00:00:00+09:00", "2026-05-07T09:30:06.919666+09:00")
+        admitted = connection.execute(
+            """
+            SELECT r.source_id FROM report_membership_members m
+            JOIN reports r ON r.identity_key = m.identity_key
+            WHERE m.business_date = '2026-05-07' AND m.stock_code = '005930'
+            """
+        ).fetchall()
+        assert [row["source_id"] for row in admitted] == ["92527"]
         assert connection.execute("SELECT message_text FROM daily_summary_delivery_fragments").fetchone()[0] == (
             "Historic report fixture"
         )

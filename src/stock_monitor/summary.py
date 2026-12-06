@@ -1,21 +1,28 @@
 from __future__ import annotations
 
 from collections import Counter, defaultdict
-from datetime import datetime
+from datetime import datetime, timezone as datetime_timezone
 from zoneinfo import ZoneInfo
 
 from stock_monitor.models import DailyStockSummary, OPINION_PRIORITY, Opinion, Report, collapse_whitespace
 
 
-def _dominant_opinion(reports: list[Report]) -> str:
+def _recency_key(report: Report, local_timezone: ZoneInfo) -> tuple[datetime, datetime, str]:
+    def as_utc(value: datetime) -> datetime:
+        if value.utcoffset() is None:
+            value = value.replace(tzinfo=local_timezone)
+        return value.astimezone(datetime_timezone.utc)
+
+    # Legacy wall times use the configured market zone. Compare without
+    # changing the source timestamps or the identity derived from them.
+    return as_utc(report.published_at), as_utc(report.collected_at), report.identity_key or ""
+
+
+def _dominant_opinion(reports: list[Report], local_timezone: ZoneInfo) -> str:
     broker_representatives = [
         max(
             group,
-            key=lambda report: (
-                report.published_at,
-                report.collected_at,
-                report.identity_key or "",
-            ),
+            key=lambda report: _recency_key(report, local_timezone),
         )
         for group in _group_by_broker(reports).values()
     ]
@@ -45,16 +52,12 @@ def _summary_group_key(report: Report) -> tuple[object, ...]:
     return (report.business_date, "name", collapse_whitespace(report.stock_name))
 
 
-def _representative_stock_name(reports: list[Report]) -> str:
+def _representative_stock_name(reports: list[Report], local_timezone: ZoneInfo) -> str:
     names: dict[str, tuple[int, datetime, datetime, str]] = {}
     for report in reports:
         stock_name = collapse_whitespace(report.stock_name)
         previous = names.get(stock_name)
-        latest_key = (
-            report.published_at,
-            report.collected_at,
-            report.identity_key or "",
-        )
+        latest_key = _recency_key(report, local_timezone)
         if previous is None:
             names[stock_name] = (1, *latest_key)
             continue
@@ -118,13 +121,14 @@ def build_daily_summary_groups(
     if not reports:
         return []
 
-    timestamp = generated_at or datetime.now(ZoneInfo(timezone))
+    local_timezone = ZoneInfo(timezone)
+    timestamp = generated_at or datetime.now(local_timezone)
     grouped = _group_reports_for_summary(reports)
 
     summaries: list[tuple[DailyStockSummary, list[Report]]] = []
     for group_key, group in sorted(grouped.items()):
         business_date = group_key[0]
-        stock_name = _representative_stock_name(group)
+        stock_name = _representative_stock_name(group, local_timezone)
         broker_counts = Counter(report.broker_name for report in group)
         broker_display = ", ".join(
             f"{broker}({count})"
@@ -146,7 +150,7 @@ def build_daily_summary_groups(
             broker_display=broker_display,
             target_price_min=target_values[0] if target_values else None,
             target_price_max=target_values[-1] if target_values else None,
-            dominant_opinion=_dominant_opinion(group),
+            dominant_opinion=_dominant_opinion(group, local_timezone),
             generated_at=timestamp,
         )
         summaries.append((summary, group))

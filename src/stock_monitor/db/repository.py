@@ -775,7 +775,7 @@ class StockMonitorRepository:
                     f"Report publication refused for {date_key}: confirmed test fixture in stored reports"
                 )
             published_at = datetime.now(ZoneInfo(self.timezone))
-            groups = build_daily_summary_groups(reports, generated_at=published_at)
+            groups = build_daily_summary_groups(reports, timezone=self.timezone, generated_at=published_at)
             summaries = [summary for summary, _ in groups]
             previous_generation = connection.execute(
                 "SELECT 1 FROM report_membership_days WHERE business_date = ?", (date_key,)
