@@ -65,7 +65,7 @@ export default async function ArchivePage() {
             <thead>
               <tr>
                 <th scope="col">기준일</th>
-                <th scope="col">보고서</th>
+                <th scope="col">리포트</th>
                 <th scope="col">종목</th>
                 <th scope="col">뉴스 관찰</th>
               </tr>
@@ -74,7 +74,7 @@ export default async function ArchivePage() {
               {payload.dates.map((row) => (
                 <tr key={row.business_date}>
                   <td><a href={`/daily/${row.business_date}/main`}>{row.business_date}</a></td>
-                  <td>{row.report_count}건</td>
+                  <td>{row.report_evidence?.message ?? `저장 리포트 ${row.report_count}건`}</td>
                   <td>{row.summary_stock_count}종목</td>
                   <td>{row.news_observation_count}건</td>
                 </tr>

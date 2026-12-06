@@ -3,6 +3,7 @@ import { isBusinessDate } from "./daily.ts";
 export type ArchiveDate = {
   business_date: string;
   report_count: number;
+  report_evidence?: { message: string | null };
   summary_stock_count: number;
   news_observation_count: number;
   category_mapping: ArchiveCategoryMapping;
@@ -62,6 +63,8 @@ export function isArchiveSnapshot(value: unknown): value is ArchiveSnapshot {
   const datesValid = dates.every((row: unknown) => {
     if (!isRecord(row) || !isBusinessDate(row.business_date)) return false;
     return isCount(row.report_count) && isCount(row.summary_stock_count) &&
+      (row.report_evidence === undefined || (isRecord(row.report_evidence) &&
+        (row.report_evidence.message === null || typeof row.report_evidence.message === "string"))) &&
       isCount(row.news_observation_count) && isArchiveCategoryMapping(row.category_mapping, row.business_date);
   });
   const datesAreDescending = dates.every((row: unknown, index) => {

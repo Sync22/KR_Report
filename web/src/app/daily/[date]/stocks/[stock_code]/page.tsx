@@ -256,9 +256,10 @@ export default async function StockDetailPage({
       </section>
 
       <section className="data-section" aria-labelledby="reports-heading">
-        <h2 id="reports-heading">선택일 리포트</h2>
+        <h2 id="reports-heading">선택일 저장 리포트</h2>
+        {payload.reports.length && payload.report_evidence.message ? <p className="data-note">{payload.report_evidence.message}</p> : null}
         {payload.reports.length === 0 ? (
-          <Message>{payload.report_empty_state ?? "선택 날짜에 등록된 리포트가 없습니다."}</Message>
+          <Message>{payload.report_empty_state ?? "선택일 저장 리포트가 없습니다."}</Message>
         ) : (
           <div className="table-wrap">
             <table>

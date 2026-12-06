@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
+import { DatabaseSync } from "node:sqlite";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
@@ -49,6 +50,9 @@ repository.insert_reports([
            opinion_normalized="neutral", source_url="https://stock.naver.com/research/company/3",
            source_id="3", identity_key="detail-3"),
 ])
+# Treat these fixture rows as saved before the migration.
+with repository.connect() as connection, connection:
+    connection.execute("UPDATE report_membership_legacy_boundary SET last_report_id = (SELECT MAX(id) FROM reports)")
 repository.upsert_stock_market_daily([
     StockMarketDailySnapshot(business_date=date(2026, 10, 8), stock_code=code, stock_name="삼성전자",
         market="KOSPI", close_price=100000, change_percent=1.2, volume=10000, turnover=500000000,
@@ -164,7 +168,7 @@ print(json.dumps({"database_path": str(config.db_path.resolve()), "snapshot": sn
   return JSON.parse(result.stdout);
 }
 
-test("stock detail reader matches the Python public DTO using exact Toss and historical KRX rows", async () => {
+test("stock detail shares dated report evidence and preserves the Python DTO's market and news fields", async () => {
   const root = mkdtempSync(join(tmpdir(), "stock-monitor-stock-detail-"));
   const previousDatabasePath = process.env.STOCK_MONITOR_DB_PATH;
   const previousTimezone = process.env.STOCK_MONITOR_TIMEZONE;
@@ -188,12 +192,20 @@ test("stock detail reader matches the Python public DTO using exact Toss and his
     assert.equal(afterRead.size, beforeRead.size);
     assert.equal(afterRead.mtimeMs, beforeRead.mtimeMs);
     assert.equal(isStockDetailSnapshot(snapshot, businessDate, stockCode), true);
-    const { now: _pythonNow, ...expected } = pythonSnapshot;
-    const { now: _nextNow, ...actual } = snapshot;
+    const { now: _pythonNow, target_price_trail: _pythonTrail, ...expected } = pythonSnapshot;
+    const { now: _nextNow, target_price_trail: _nextTrail, report_evidence: legacyEvidence, ...actual } = snapshot;
     assert.deepEqual(actual, expected);
-    const { now: _pythonEmptyNow, ...expectedEmpty } = pythonEmptySnapshot;
-    const { now: _nextEmptyNow, ...actualEmpty } = emptySnapshot;
+    assert.equal(legacyEvidence.status, "legacy_unverified");
+    assert.equal(legacyEvidence.summary_count, 2);
+    assert.equal(legacyEvidence.stored_count, 2);
+    assert.equal(snapshot.target_price_trail.direction, null);
+    assert.match(snapshot.target_price_trail.summary, /선택일 목표가 조정 비교 근거/);
+    const { now: _pythonEmptyNow, target_price_trail: _pythonEmptyTrail, report_empty_state: _pythonEmptyState, ...expectedEmpty } = pythonEmptySnapshot;
+    const { now: _nextEmptyNow, target_price_trail: _nextEmptyTrail, report_empty_state: _nextEmptyState,
+      report_evidence: emptyEvidence, ...actualEmpty } = emptySnapshot;
     assert.deepEqual(actualEmpty, expectedEmpty);
+    assert.equal(emptyEvidence.status, "unavailable");
+    assert.match(emptySnapshot.report_empty_state, /집계·저장 내역을 확인할 수 없습니다/);
     assert.equal(snapshot.market_reference.close_price, 100000);
     assert.equal(snapshot.target_price_progress.validation_available, false);
     assert.equal(snapshot.target_price_progress.validation_notice, "mixed_price_basis_unverified");
@@ -237,6 +249,67 @@ test("stock detail reader matches the Python public DTO using exact Toss and his
     assert.equal(emptySnapshot.stock_name, "기준일 이전 이름");
     assert.deepEqual(emptySnapshot.value_context.missing_labels, ["report", "toss", "current_price", "turnover", "investor_flow"]);
     assert.equal(emptySnapshot.value_context.news_collection_status, "next_check_needed");
+
+    const database = new DatabaseSync(databasePath);
+    try {
+      const rawReport = database.prepare(`
+        INSERT INTO reports (identity_key, stock_name, stock_code, title, broker_name, published_at, business_date,
+                             target_price_value, opinion_normalized, collected_at)
+        VALUES (?, '삼성전자', ?, ?, 'NH투자증권', ?, ?, ?, 'buy', ?)
+      `);
+      const addReport = (key, code, date, target) => {
+        const stamp = date + "T11:00:00";
+        rawReport.run(key, code, key, stamp, date, target, stamp);
+      };
+      database.prepare(`
+        INSERT INTO daily_stock_summaries (business_date, stock_name, stock_code, mention_count, broker_display,
+                                          target_price_min, target_price_max, dominant_opinion, generated_at)
+        VALUES ('2026-10-06', '이전 저장 이름', '005930', 2, '증권사 둘', 81000, 85000, 'buy', '2026-10-06T20:00:00')
+      `).run();
+      addReport("later-date", stockCode, "2026-10-09", 150000);
+      const aggregateOnly = service.getStockDetailSnapshot("2026-10-06", stockCode);
+      assert.equal(aggregateOnly.stock_name, "이전 저장 이름");
+      assert.equal(aggregateOnly.report_evidence.summary_count, 2);
+      assert.equal(aggregateOnly.report_evidence.stored_count, 0);
+      assert.match(aggregateOnly.report_empty_state, /과거 집계 2건.*구성 미확인/);
+      assert.equal(aggregateOnly.target_price_trail.current_target_price, null);
+      assert.equal(aggregateOnly.target_price_trail.direction, null);
+
+      database.prepare("UPDATE reports SET stock_code = NULL WHERE identity_key = 'detail-1'").run();
+      database.prepare("INSERT INTO report_membership_days VALUES (?, ?)").run(businessDate, "2026-10-08T20:00:00");
+      const addMember = database.prepare("INSERT INTO report_membership_members VALUES (?, ?, ?, '삼성전자', ?)");
+      addMember.run(businessDate, "detail-1", stockCode, "same_day_exact_name");
+      addMember.run(businessDate, "detail-2", stockCode, "direct_code");
+      addReport("unpublished-current", stockCode, businessDate, 130000);
+      const published = service.getStockDetailSnapshot(businessDate, stockCode);
+      assert.equal(published.report_evidence.status, "published");
+      assert.deepEqual(published.reports.map((report) => report.title), ["목표가와 의견 없음", "업황 회복"]);
+      assert.ok(published.reports.every((report) => report.stock_code === stockCode));
+      assert.equal(published.target_price_trail.latest_report_date, businessDate);
+      assert.equal(published.target_price_trail.current_target_price, 110000);
+      assert.equal(published.target_price_trail.direction, "up");
+      assert.match(published.target_price_trail.summary, /NH투자증권 · 2026-10-07 대비 · 목표가 ↑ 95,000 → 110,000/);
+
+      const knownZero = service.getStockDetailSnapshot(businessDate, "000660");
+      assert.equal(knownZero.report_evidence.status, "published");
+      assert.equal(knownZero.report_evidence.stored_count, 0);
+      assert.match(knownZero.report_empty_state, /선택일 저장 리포트가 없습니다/);
+      assert.equal(knownZero.target_price_trail.direction, null);
+
+      database.prepare("UPDATE reports SET target_price_value = 110000 WHERE identity_key = 'detail-3'").run();
+      assert.equal(service.getStockDetailSnapshot(businessDate, stockCode).target_price_trail.direction, "flat");
+      addReport("conflicting-prior", stockCode, "2026-10-07", 93000);
+      assert.equal(service.getStockDetailSnapshot(businessDate, stockCode).target_price_trail.direction, "flat");
+      database.prepare("INSERT INTO report_membership_days VALUES (?, ?)").run("2026-10-07", "2026-10-07T20:00:00");
+      addMember.run("2026-10-07", "detail-3", stockCode, "direct_code");
+      addMember.run("2026-10-07", "conflicting-prior", stockCode, "direct_code");
+      const conflict = service.getStockDetailSnapshot(businessDate, stockCode);
+      assert.equal(conflict.target_price_trail.direction, null);
+      assert.match(conflict.target_price_trail.summary, /비교 목표가를 확인할 수 없습니다/);
+      assert.doesNotMatch(conflict.target_price_trail.summary, /최근 조정 없음|유지/);
+    } finally {
+      database.close();
+    }
   } finally {
     if (previousDatabasePath === undefined) delete process.env.STOCK_MONITOR_DB_PATH;
     else process.env.STOCK_MONITOR_DB_PATH = previousDatabasePath;

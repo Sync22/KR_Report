@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 
 
-SCHEMA_VERSION = 13
+SCHEMA_VERSION = 14
 
 
 @dataclass(frozen=True)
@@ -563,6 +563,47 @@ DAILY_SUMMARY_FRAGMENT_ATTEMPT_MIGRATION = SchemaMigration(
 )
 
 
+REPORT_MEMBERSHIP_MIGRATION = SchemaMigration(
+    version=14,
+    name="report_membership",
+    statements=(
+        """
+        CREATE TABLE report_membership_legacy_boundary (
+            singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+            last_report_id INTEGER NOT NULL
+        )
+        """,
+        """
+        INSERT INTO report_membership_legacy_boundary (singleton, last_report_id)
+        SELECT 1, COALESCE(MAX(id), 0) FROM reports
+        """,
+        """
+        CREATE TABLE report_membership_days (
+            business_date TEXT PRIMARY KEY NOT NULL,
+            generated_at TEXT NOT NULL
+        )
+        """,
+        """
+        CREATE TABLE report_membership_members (
+            business_date TEXT NOT NULL REFERENCES report_membership_days(business_date) ON DELETE CASCADE,
+            identity_key TEXT NOT NULL,
+            stock_code TEXT,
+            stock_name TEXT NOT NULL,
+            match_method TEXT NOT NULL CHECK (
+                (match_method IN ('direct_code', 'same_day_exact_name') AND stock_code IS NOT NULL)
+                OR (match_method = 'unlinked' AND stock_code IS NULL)
+            ),
+            PRIMARY KEY (business_date, identity_key)
+        )
+        """,
+        """
+        CREATE INDEX idx_report_membership_code_date
+        ON report_membership_members (stock_code, business_date)
+        """,
+    ),
+)
+
+
 SCHEMA_MIGRATIONS: tuple[SchemaMigration, ...] = (
     KRX_MARKET_SNAPSHOT_MIGRATION,
     APP_SETTINGS_MIGRATION,
@@ -576,6 +617,7 @@ SCHEMA_MIGRATIONS: tuple[SchemaMigration, ...] = (
     TOSS_STOCK_UNIVERSE_CACHE_MIGRATION,
     CHART_ALERT_OUTBOX_MIGRATION,
     DAILY_SUMMARY_FRAGMENT_ATTEMPT_MIGRATION,
+    REPORT_MEMBERSHIP_MIGRATION,
 )
 
 
@@ -851,6 +893,7 @@ def apply_schema_migrations(
             f"Database schema version {current_version} is newer than supported version {SCHEMA_VERSION}."
         )
 
+    _verify_report_membership_schema(connection, current_version)
     applied_versions = _list_applied_migration_versions(connection) if _schema_migrations_table_exists(connection) else ()
     pending = _pending_migrations(current_version)
 
@@ -886,6 +929,7 @@ def get_schema_migration_status(connection: sqlite3.Connection) -> SchemaMigrati
         raise RuntimeError(
             f"Database schema version {current_version} is newer than supported version {SCHEMA_VERSION}."
         )
+    _verify_report_membership_schema(connection, current_version)
     applied_versions = _list_applied_migration_versions(connection) if _schema_migrations_table_exists(connection) else ()
     pending = _pending_migrations(current_version)
     return SchemaMigrationStatus(
@@ -894,6 +938,24 @@ def get_schema_migration_status(connection: sqlite3.Connection) -> SchemaMigrati
         applied_versions=applied_versions,
         pending_versions=tuple(migration.version for migration in pending),
     )
+
+
+def _verify_report_membership_schema(connection: sqlite3.Connection, current_version: int) -> None:
+    if current_version < REPORT_MEMBERSHIP_MIGRATION.version:
+        return
+    migration = connection.execute(
+        "SELECT name FROM schema_migrations WHERE version = ?",
+        (REPORT_MEMBERSHIP_MIGRATION.version,),
+    ).fetchone() if _schema_migrations_table_exists(connection) else None
+    tables = connection.execute(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' "
+        "AND name IN ('report_membership_days', 'report_membership_members', 'report_membership_legacy_boundary')"
+    ).fetchone()[0]
+    if not migration or migration[0] != REPORT_MEMBERSHIP_MIGRATION.name or tables != 3:
+        raise RuntimeError(
+            "SQLite schema 14 does not match the report_membership migration. "
+            "Verify migration history and database provenance before continuing."
+        )
 
 
 def _pending_migrations(current_version: int) -> tuple[SchemaMigration, ...]:

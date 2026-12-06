@@ -6,6 +6,7 @@ import type { CandidateDecisionRow, CandidateDecisionSource, CandidateEvidenceRe
 import { isBusinessDate } from "../domain/daily.ts";
 import type { CandidateEvidenceRow, CandidateEvidenceSnapshot } from "../domain/candidate-evidence.ts";
 import { withReadOnlyDatabase } from "./sqlite.ts";
+import { reportCountsSource, reportEvidenceForStock, reportRowsSource } from "./report-evidence.ts";
 
 const DEFAULT_LIMIT = 5;
 const MAX_LIMIT = 20;
@@ -283,11 +284,11 @@ function readSummaries(database: DatabaseSync, businessDate: string, cutoff: str
   `).all(businessDate, ...cutoffParameters(cutoff)) as unknown as SummaryRow[];
 }
 
-function readReportsForDate(database: DatabaseSync, businessDate: string, cutoff: string | null): ReportRow[] {
+function readReportsForDate(database: DatabaseSync, businessDate: string, cutoff: string | null, source = "reports"): ReportRow[] {
   return database.prepare(`
-    SELECT rowid AS id, business_date, stock_name, stock_code, title, broker_name, published_at, collected_at,
+    SELECT ${source === "reports" ? "rowid" : "id"} AS id, business_date, stock_name, stock_code, title, broker_name, published_at, collected_at,
            target_price_value, source_url, source_id
-    FROM reports
+    FROM ${source}
     WHERE business_date = ?${cutoffFilter("published_at", cutoff)}${cutoffFilter("collected_at", cutoff)}
     ORDER BY published_at DESC, broker_name ASC, title ASC
   `).all(businessDate, ...cutoffParameters(cutoff), ...cutoffParameters(cutoff)) as unknown as ReportRow[];
@@ -316,7 +317,7 @@ function readMarketFlows(database: DatabaseSync, businessDate: string, cutoff: s
   `).all(businessDate, FLOW_SOURCE, ...cutoffParameters(cutoff)) as unknown as MarketFlowRow[];
 }
 
-function readReportContext(database: DatabaseSync, businessDate: string, stockCodes: string[], recentDates: string[], summaries: SummaryRow[], cutoff: string | null) {
+function readReportContext(database: DatabaseSync, businessDate: string, stockCodes: string[], recentDates: string[], summaries: SummaryRow[], cutoff: string | null, source = "reports", useStoredAggregates = false) {
   const intensity = new Map<string, { report_count: number; active_dates: number; broker_count: number }>();
   const previousTargets = new Map<string, { previous_date: string; previous_min: number; previous_max: number; previous_report_count: number; previous_broker_count: number }>();
   const firstTargetDates = new Map<string, string | null>();
@@ -325,16 +326,26 @@ function readReportContext(database: DatabaseSync, businessDate: string, stockCo
   const reportRows = database.prepare(`
     SELECT stock_code, COUNT(*) AS report_count, COUNT(DISTINCT business_date) AS active_dates,
            COUNT(DISTINCT NULLIF(TRIM(broker_name), '')) AS broker_count
-    FROM reports
+    FROM ${source}
     WHERE stock_code IN (${placeholders(stockCodes.length)})
       AND business_date IN (${placeholders(dateValues.length)})${cutoffFilter("published_at", cutoff)}${cutoffFilter("collected_at", cutoff)}
     GROUP BY stock_code
   `).all(...stockCodes, ...dateValues, ...cutoffParameters(cutoff), ...cutoffParameters(cutoff)) as unknown as { stock_code: string; report_count: number; active_dates: number; broker_count: number }[];
   for (const row of reportRows) intensity.set(row.stock_code, row);
+  if (useStoredAggregates) {
+    const totals = database.prepare(`
+      SELECT stock_code, SUM(report_count) AS report_count, COUNT(*) AS active_dates
+      FROM ${reportCountsSource(database)}
+      WHERE stock_code IN (${placeholders(stockCodes.length)})
+        AND business_date IN (${placeholders(dateValues.length)})
+      GROUP BY stock_code
+    `).all(...stockCodes, ...dateValues) as unknown as { stock_code: string; report_count: number; active_dates: number }[];
+    for (const row of totals) intensity.set(row.stock_code, { ...row, broker_count: intensity.get(row.stock_code)?.broker_count ?? 0 });
+  }
   const previousRows = database.prepare(`
     WITH latest_previous AS (
       SELECT stock_code, MAX(business_date) AS business_date
-      FROM reports
+      FROM ${source}
       WHERE stock_code IN (${placeholders(stockCodes.length)})
         AND business_date < ? AND target_price_value IS NOT NULL${cutoffFilter("published_at", cutoff)}${cutoffFilter("collected_at", cutoff)}
       GROUP BY stock_code
@@ -342,7 +353,7 @@ function readReportContext(database: DatabaseSync, businessDate: string, stockCo
     SELECT r.stock_code, r.business_date, MIN(r.target_price_value) AS target_min,
            MAX(r.target_price_value) AS target_max, COUNT(*) AS report_count,
            COUNT(DISTINCT NULLIF(TRIM(r.broker_name), '')) AS broker_count
-    FROM reports r
+    FROM ${source} r
     JOIN latest_previous p ON p.stock_code = r.stock_code AND p.business_date = r.business_date
     WHERE r.target_price_value IS NOT NULL${cutoffFilter("r.published_at", cutoff)}${cutoffFilter("r.collected_at", cutoff)}
     GROUP BY r.stock_code, r.business_date
@@ -1244,22 +1255,36 @@ function buildCandidateEvidenceSnapshot(
     });
   }
 
+  // Capture keeps the same receipt-cutoff inputs for replay. The public rank
+  // uses its original coded-report rules on the last published population.
+  const publicReportSource = captureDecisionSource ? null : reportRowsSource(database);
+  const rankingReportSource = publicReportSource ? reportRowsSource(database, false) : "reports";
   const storedSummaries = readSummaries(database, businessDate, receiptCutoff);
-  const reports = readReportsForDate(database, businessDate, receiptCutoff);
+  const reports = readReportsForDate(database, businessDate, receiptCutoff, rankingReportSource);
   const summaries = receiptCutoff ? summariesConsistentWithReports(storedSummaries, reports) : storedSummaries;
   const stockCodes = uniqueStockCodes(summaries);
-  const reportsByCode = new Map<string, ReportRow[]>();
-  for (const report of reports) {
-    if (!report.stock_code) continue;
-    const list = reportsByCode.get(report.stock_code) ?? [];
-    list.push(report);
-    reportsByCode.set(report.stock_code, list);
+  function indexReports(rows: ReportRow[]) {
+    const byCode = new Map<string, ReportRow[]>();
+    for (const report of rows) {
+      if (!report.stock_code) continue;
+      const list = byCode.get(report.stock_code) ?? [];
+      list.push(report);
+      byCode.set(report.stock_code, list);
+    }
+    return byCode;
   }
+  const reportsByCode = indexReports(reports);
+  const publicReportsByCode = publicReportSource
+    ? indexReports(readReportsForDate(database, businessDate, null, publicReportSource))
+    : reportsByCode;
   const namesByCode = new Map(summaries.filter((item) => item.stock_code).map((item) => [item.stock_code as string, item.stock_name]));
   const marketRefs = readMarketReferences(database, businessDate, stockCodes, receiptCutoff);
   const marketFlows = readMarketFlows(database, businessDate, receiptCutoff);
   const recentDates = recentBusinessDates(businessDate, 5, holidays);
-  const reportContext = readReportContext(database, businessDate, stockCodes, recentDates, summaries, receiptCutoff);
+  const reportContext = readReportContext(database, businessDate, stockCodes, recentDates, summaries, receiptCutoff, rankingReportSource);
+  const publicReportContext = publicReportSource
+    ? readReportContext(database, businessDate, stockCodes, recentDates, summaries, null, publicReportSource, true)
+    : reportContext;
   const flowRows = readStockFlows(database, businessDate, stockCodes, receiptCutoff);
   const marketHistory = readMarketHistory(database, businessDate, stockCodes, receiptCutoff);
   const hasEventMarketHistory = [...marketHistory.values()].some((history) =>
@@ -1298,7 +1323,7 @@ function buildCandidateEvidenceSnapshot(
       summary.target_price_min,
       summary.target_price_max,
     );
-    const intensity = recentIntensity(summary, reportContext.intensity.get(stockCode), recentDates);
+    const intensity = recentIntensity(summary, publicReportContext.intensity.get(stockCode), recentDates);
     const history = marketHistory.get(stockCode) ?? [];
     const priceHistory = [...history].filter((item) => item.business_date <= businessDate).sort((a, b) => b.business_date.localeCompare(a.business_date)).slice(0, 252);
     const firstTargetDate = reportContext.firstTargetDates.get(stockCode) ?? null;
@@ -1312,10 +1337,28 @@ function buildCandidateEvidenceSnapshot(
       (history.find((item) => item.business_date === businessDate)?.market ?? "").toUpperCase().includes("KOSDAQ") ? "KOSDAQ" : "KOSPI",
     ) ?? new Map());
     const targetProgress = targetPriceProgress(summary, market, firstTargetDate, baselineMarket);
+    const publishedEvidence = publicReportSource
+      ? reportEvidenceForStock(database, businessDate, stockCode, summary.mention_count, publicReportsByCode.get(stockCode)?.length ?? 0)
+      : null;
+    const publicRevision = publicReportSource
+      ? targetRevision(
+        publishedEvidence?.status === "incomplete" ? undefined : publicReportContext.previousTargets.get(stockCode),
+        summary.target_price_min, summary.target_price_max,
+      )
+      : revision;
+    const displayProfile = publicReportSource
+      ? candidateProfile(summary, brokerCount, target, market, sameDayFlow, publicRevision, flowWindow, priceVolume)
+      : profile;
+    if (publishedEvidence?.message) {
+      displayProfile.missing_information = [publishedEvidence.message, ...displayProfile.missing_information as string[]];
+    }
     const row = publicCandidateRow(
-      summary, brokerCount, target, revision, intensity, targetProgress, market, sameDayFlow,
-      news, baseline, event, flowWindow, priceVolume, profile, value,
+      summary, brokerCount, target, publicRevision, intensity, targetProgress, market, sameDayFlow,
+      news, baseline, event, flowWindow, priceVolume, displayProfile, value,
     );
+    row._sort_signal = profile.sort_signal;
+    row._sort_density = profile.sort_density;
+    if (publishedEvidence) row.report_evidence = publishedEvidence;
     rows.push(row);
   }
 
@@ -1493,7 +1536,7 @@ function buildCandidateEvidenceSnapshot(
       item.research_focus = candidateResearchFocus(
         String(item.stock_name),
         String(item.stock_code),
-        reportsByCode.get(String(item.stock_code)) ?? [],
+        publicReportsByCode.get(String(item.stock_code)) ?? [],
         String((item.news_observation_badge as Record<string, unknown>).top_title ?? "") || null,
       );
     }

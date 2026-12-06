@@ -270,7 +270,7 @@ export default function MainTop2Client({ businessDate, briefingHeadline, marketA
           <p className="main-edition-headline">{briefingHeadline || "선택 날짜의 저장 리포트 요약입니다."}</p>
           <div className="main-edition-date">
             <time dateTime={businessDate}>{businessDate}</time>
-            <span>저장 리포트 {reportCount ?? "자료 없음"}건 · 요약 종목 {summaryStockCount ?? "자료 없음"}</span>
+            <span>리포트 집계 {reportCount === null ? "자료 없음" : `${reportCount}건`} · 요약 종목 {summaryStockCount ?? "자료 없음"}</span>
           </div>
         </div>
       </header>

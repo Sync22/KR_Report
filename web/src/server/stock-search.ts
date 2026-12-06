@@ -5,6 +5,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { isBusinessDate } from "../domain/daily.ts";
 import type { StockSearchItem, StockSearchSnapshot } from "../domain/stocks.ts";
 import { withReadOnlyDatabase } from "./sqlite.ts";
+import { hasPublishedReportDay, reportRowsSource } from "./report-evidence.ts";
 
 const SOURCE = "stored_stock_universe";
 const STOCK_SEARCH_DEFAULT_LIMIT = 8;
@@ -31,7 +32,7 @@ function emptyStockSearchSnapshot(businessDate: string, query: string, now: Date
 
 function selectedDateCodes(
   database: DatabaseSync,
-  table: "reports" | "report_linked_news_evidence",
+  source: string,
   dateColumn: "business_date" | "target_date",
   businessDate: string,
   stockCodes: string[],
@@ -40,7 +41,7 @@ function selectedDateCodes(
   const placeholders = stockCodes.map(() => "?").join(", ");
   const rows = database.prepare(`
     SELECT DISTINCT stock_code
-    FROM ${table}
+    FROM ${source}
     WHERE ${dateColumn} = ? AND stock_code IN (${placeholders})
   `).all(businessDate, ...stockCodes);
   return new Set(rows.map((row) => String(row.stock_code || "")));
@@ -66,6 +67,7 @@ export function buildStockSearchSnapshot(
     : STOCK_SEARCH_DEFAULT_LIMIT;
   if (!normalizedQuery) return emptyStockSearchSnapshot(businessDate, normalizedQuery, now, timezone);
 
+  const storedReports = reportRowsSource(database);
   const likeQuery = `%${normalizedQuery}%`;
   const universeRow = database.prepare(`
     SELECT MAX(business_date) AS business_date
@@ -149,7 +151,7 @@ export function buildStockSearchSnapshot(
       UNION ALL
       SELECT report.stock_code, report.stock_name, market.market, market.market_source,
              market.market_reference_date, 4 AS source_rank
-      FROM reports report
+      FROM ${storedReports} report
       LEFT JOIN market_reference market ON market.stock_code = report.stock_code
       WHERE report.stock_code IS NOT NULL
     ),
@@ -195,7 +197,17 @@ export function buildStockSearchSnapshot(
   ) as unknown as StockSearchRow[];
 
   const stockCodes = rows.filter((row) => row.stock_code).map((row) => row.stock_code);
-  const reportCodes = selectedDateCodes(database, "reports", "business_date", businessDate, stockCodes);
+  const reportCodes = selectedDateCodes(database, storedReports, "business_date", businessDate, stockCodes);
+  const dayPublished = hasPublishedReportDay(database, businessDate);
+  const missingMembers = dayPublished && stockCodes.length
+    ? new Set(database.prepare(`
+      SELECT DISTINCT m.stock_code
+      FROM report_membership_members m
+      LEFT JOIN reports r ON r.business_date = m.business_date AND r.identity_key = m.identity_key
+      WHERE r.identity_key IS NULL AND m.business_date = ?
+        AND m.stock_code IN (${stockCodes.map(() => "?").join(", ")})
+    `).all(businessDate, ...stockCodes).map((row) => row.stock_code))
+    : new Set();
   const newsCodes = selectedDateCodes(database, "report_linked_news_evidence", "target_date", businessDate, stockCodes);
   const tossCodes = stockCodes.length
     ? new Set(database.prepare(`
@@ -216,7 +228,8 @@ export function buildStockSearchSnapshot(
       has_selected_date_toss: hasToss,
       has_news_observation: hasNews,
       display_status: [
-        hasReport ? "당일 리포트 있음" : "당일 리포트 없음",
+        hasReport ? "선택일 저장 리포트 있음"
+          : dayPublished && !missingMembers.has(row.stock_code) ? "선택일 저장 리포트 0건" : "선택일 리포트 구성 미확인",
         hasToss ? "저장 Toss 있음" : "저장 Toss 없음",
         hasNews ? "뉴스 근거 있음" : "뉴스 근거 없음",
       ].join(" · "),
@@ -249,5 +262,12 @@ export function getStockSearchSnapshot(
   if (!query.trim()) {
     return emptyStockSearchSnapshot(businessDate, "", new Date(), timezone);
   }
-  return withReadOnlyDatabase((database) => buildStockSearchSnapshot(database, businessDate, query, limit, new Date(), timezone));
+  return withReadOnlyDatabase((database) => {
+    database.exec("BEGIN");
+    try {
+      return buildStockSearchSnapshot(database, businessDate, query, limit, new Date(), timezone);
+    } finally {
+      database.exec("ROLLBACK");
+    }
+  });
 }

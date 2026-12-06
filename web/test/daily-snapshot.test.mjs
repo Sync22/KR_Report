@@ -88,7 +88,24 @@ test("daily snapshot composes the Python default DTO from one read-only SQLite c
     const withoutDynamicClockFields = (snapshot) => {
       const { now: _now, priority_candidate_evidence: candidate, ...rest } = snapshot;
       const { now: _candidateNow, ...priorityCandidate } = candidate;
-      return { ...rest, priority_candidate_evidence: priorityCandidate };
+      return {
+        ...rest,
+        priority_candidate_evidence: {
+          ...priorityCandidate,
+          rows: priorityCandidate.rows.map(({ report_evidence: evidence, ...row }) => {
+            if (!evidence) return row;
+            assert.equal(evidence.status, "legacy_unverified");
+            assert.equal(evidence.stored_count, 0);
+            assert.equal(evidence.summary_count, row.report_summary.report_count);
+            assert.equal(row.missing_information[0], evidence.message);
+            return {
+              ...row,
+              missing_information: row.missing_information.slice(1),
+              evidence_layers: { ...row.evidence_layers, gap: row.evidence_layers.gap.slice(1) },
+            };
+          }),
+        },
+      };
     };
     assert.deepEqual(withoutDynamicClockFields(actual), withoutDynamicClockFields(expected));
     assert.equal(Object.hasOwn(actual.toss_context, "snapshot_date"), false);

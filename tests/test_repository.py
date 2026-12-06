@@ -95,7 +95,7 @@ def test_rebuild_daily_summaries_holds_a_write_lock_while_reading_reports(tmp_pa
 
     build_started = Event()
     release_build = Event()
-    build_summaries = repository_module.build_daily_summaries
+    build_groups = repository_module.build_daily_summary_groups
     original_connect = repository.connect
     transaction_states_at_report_read: list[bool] = []
 
@@ -109,12 +109,12 @@ def test_rebuild_daily_summaries_holds_a_write_lock_while_reading_reports(tmp_pa
             )
             yield connection
 
-    def pause_build(reports, *, timezone):
+    def pause_build(reports, *, generated_at):
         build_started.set()
         assert release_build.wait(timeout=5)
-        return build_summaries(reports, timezone=timezone)
+        return build_groups(reports, generated_at=generated_at)
 
-    monkeypatch.setattr(repository_module, "build_daily_summaries", pause_build)
+    monkeypatch.setattr(repository_module, "build_daily_summary_groups", pause_build)
     monkeypatch.setattr(repository, "connect", track_connection)
 
     with ThreadPoolExecutor(max_workers=1) as executor:
@@ -135,6 +135,154 @@ def test_rebuild_daily_summaries_holds_a_write_lock_while_reading_reports(tmp_pa
         assert len(future.result(timeout=3)) == 1
 
     assert transaction_states_at_report_read == [True]
+
+
+def _read_report_publication(repository, business_date):
+    with repository.connect() as connection:
+        date_key = business_date.isoformat()
+        day = connection.execute(
+            "SELECT generated_at FROM report_membership_days WHERE business_date = ?", (date_key,)
+        ).fetchone()
+        members = connection.execute(
+            """
+            SELECT identity_key, stock_code, stock_name, match_method
+            FROM report_membership_members
+            WHERE business_date = ?
+            ORDER BY identity_key
+            """,
+            (date_key,),
+        ).fetchall()
+    return day["generated_at"] if day else None, [tuple(member) for member in members]
+
+
+def test_summary_publication_uses_the_same_primary_report_membership(tmp_path) -> None:
+    repository = StockMonitorRepository(tmp_path / "published.db")
+    repository.initialize()
+    business_date = date(2026, 4, 24)
+    other_date = date(2026, 4, 23)
+    base = _report(
+        source_id="same-day-direct",
+        stock_name="Primary Issuer",
+        title="Primary Issuer vs Other Issuer",
+    )
+    same_day = _report(
+        source_id="same-day-resolved", stock_name="Primary  Issuer", stock_code=None, title="Same-day note"
+    )
+    other_day = _report(
+        source_id="different-day-uncoded",
+        stock_name="Primary Issuer",
+        stock_code=None,
+        business_date=other_date,
+        published_at=datetime(2026, 4, 23),
+        title="Previous day's note",
+    )
+    own_report = _report(
+        source_id="other-issuer", stock_name="Other Issuer", stock_code="000660", title="Other Issuer only"
+    )
+    assert repository.insert_reports([base, same_day, own_report, other_day]).inserted == 4
+    assert repository.insert_reports([same_day]).inserted == 0
+
+    summaries = repository.rebuild_daily_summaries(business_date)
+    assert {summary.stock_code: summary.mention_count for summary in summaries} == {"005930": 2, "000660": 1}
+    timestamp, membership = _read_report_publication(repository, business_date)
+    assert {summary.generated_at.isoformat() for summary in summaries} == {timestamp}
+    assert set(membership) == {
+        (base.with_identity().identity_key, "005930", "Primary Issuer", "direct_code"),
+        (same_day.with_identity().identity_key, "005930", "Primary Issuer", "same_day_exact_name"),
+        (own_report.with_identity().identity_key, "000660", "Other Issuer", "direct_code"),
+    }
+
+    assert repository.rebuild_daily_summaries(other_date)[0].stock_code is None
+    assert _read_report_publication(repository, other_date)[1] == [
+        (other_day.with_identity().identity_key, None, "Primary Issuer", "unlinked")
+    ]
+
+    empty_date = date(2026, 4, 22)
+    assert _read_report_publication(repository, empty_date) == (None, [])
+    assert repository.rebuild_daily_summaries(empty_date) == []
+    zero_timestamp, zero_members = _read_report_publication(repository, empty_date)
+    assert zero_timestamp is not None
+    assert zero_members == []
+
+
+def test_refresh_keeps_last_publication_on_failure_and_can_replace_equal_count_members(tmp_path) -> None:
+    repository = StockMonitorRepository(tmp_path / "previous.db")
+    repository.initialize()
+    business_date = date(2026, 4, 24)
+    first = _report(source_id="first", stock_name="Shared Name", title="First")
+    blank = _report(source_id="blank", stock_name="Shared Name", stock_code=None, title="No stored code")
+    repository.insert_reports([first, blank])
+    first_summary = repository.rebuild_daily_summaries(business_date)
+    first_publication = _read_report_publication(repository, business_date)
+
+    conflicting = _report(source_id="conflict", stock_name="Shared Name", stock_code="000660", title="Conflict")
+    replacement = _report(source_id="replacement", stock_name="Shared Name", title="Second direct")
+    repository.insert_reports([conflicting, replacement])
+    assert len(repository.list_reports_for_business_date(business_date)) == 4
+    assert _read_report_publication(repository, business_date) == first_publication
+
+    with repository.connect() as connection, connection:
+        connection.execute(
+            """
+            CREATE TRIGGER fail_report_publication BEFORE INSERT ON report_membership_members
+            BEGIN SELECT RAISE(ABORT, 'publication failed'); END
+            """
+        )
+    with pytest.raises(sqlite3.IntegrityError, match="publication failed"):
+        repository.rebuild_daily_summaries(business_date)
+    assert _read_report_publication(repository, business_date) == first_publication
+    assert repository.list_daily_summaries(business_date) == first_summary
+
+    with repository.connect() as connection, connection:
+        connection.execute("DROP TRIGGER fail_report_publication")
+    summary = repository.rebuild_daily_summaries(business_date)
+    _, membership = _read_report_publication(repository, business_date)
+    assert {item.stock_code: item.mention_count for item in summary} == {"005930": 2, "000660": 1, None: 1}
+    assert {identity for identity, code, _, _ in membership if code == "005930"} == {
+        first.with_identity().identity_key, replacement.with_identity().identity_key
+    }
+    assert (blank.with_identity().identity_key, None, "Shared Name", "unlinked") in membership
+
+
+def test_legacy_aggregate_remains_until_raw_groups_cover_it(tmp_path) -> None:
+    database_path = tmp_path / "old.db"
+    with sqlite3.connect(database_path) as connection:
+        for statement in SCHEMA_STATEMENTS:
+            connection.execute(statement)
+        for migration in schema_module.SCHEMA_MIGRATIONS:
+            if migration.version <= 13:
+                for statement in migration.statements:
+                    connection.execute(statement)
+        connection.execute("PRAGMA user_version = 13")
+        connection.execute(
+            """
+            INSERT INTO daily_stock_summaries (
+                business_date, stock_name, stock_code, mention_count, broker_display, dominant_opinion, generated_at
+            ) VALUES ('2026-04-24', 'Primary Issuer', '005930', 2, 'Legacy(2)', 'N/A', '2026-04-24T18:00:00')
+            """
+        )
+    repository = StockMonitorRepository(database_path)
+    assert repository.migrate_schema(dry_run=True).pending_versions == (14,)
+    assert repository.migrate_schema().current_version == 14
+    business_date = date(2026, 4, 24)
+    legacy = repository.list_daily_summaries(business_date)
+    assert legacy[0].mention_count == 2
+    assert repository.rebuild_daily_summaries(business_date) == legacy
+    assert _read_report_publication(repository, business_date) == (None, [])
+
+    first = _report(source_id="primary", stock_name="Primary Issuer", title="A primary row")
+    different = _report(
+        source_id="other", stock_name="Other Issuer", stock_code="000660", title="A different issuer's row"
+    )
+    repository.insert_reports([first, different])
+    assert len(repository.list_reports_for_business_date(business_date)) == 2
+    assert repository.rebuild_daily_summaries(business_date) == legacy
+    assert _read_report_publication(repository, business_date) == (None, [])
+
+    repository.insert_reports([_report(source_id="second", stock_name="Primary Issuer", title="Second primary row")])
+    summaries = repository.rebuild_daily_summaries(business_date)
+    assert {item.stock_code: item.mention_count for item in summaries} == {"005930": 2, "000660": 1}
+    assert _read_report_publication(repository, business_date)[0] is not None
 
 
 def test_repository_initializes_fk_and_schema_version(tmp_path) -> None:
@@ -199,6 +347,7 @@ def test_repository_initializes_fk_and_schema_version(tmp_path) -> None:
         (11, "toss_stock_universe_cache"),
         (12, "chart_alert_outbox"),
         (13, "daily_summary_fragment_attempted_at"),
+        (14, "report_membership"),
     ]
     assert snapshot_tables == {
         "stock_market_daily",
@@ -666,6 +815,10 @@ def test_repository_migrates_v9_news_evidence_without_losing_legacy_row(tmp_path
             connection.execute("ALTER TABLE daily_summary_delivery_fragments DROP COLUMN attempted_at")
             connection.execute("DELETE FROM schema_migrations WHERE version = 10")
             connection.execute("DELETE FROM schema_migrations WHERE version = 13")
+            connection.execute("DROP TABLE report_membership_members")
+            connection.execute("DROP TABLE report_membership_days")
+            connection.execute("DROP TABLE report_membership_legacy_boundary")
+            connection.execute("DELETE FROM schema_migrations WHERE version = 14")
             connection.execute("PRAGMA user_version = 9")
 
     status = repository.migrate_schema()
@@ -739,6 +892,7 @@ def test_repository_initialize_seeds_migration_history_for_existing_v1_database(
         (11, "toss_stock_universe_cache"),
         (12, "chart_alert_outbox"),
         (13, "daily_summary_fragment_attempted_at"),
+        (14, "report_membership"),
     ]
 
 
@@ -1946,6 +2100,10 @@ def test_failed_schema_13_migration_rolls_back_and_preserves_version_12_history(
         with connection:
             connection.execute("ALTER TABLE daily_summary_delivery_fragments DROP COLUMN attempted_at")
             connection.execute("DELETE FROM schema_migrations WHERE version = 13")
+            connection.execute("DROP TABLE report_membership_members")
+            connection.execute("DROP TABLE report_membership_days")
+            connection.execute("DROP TABLE report_membership_legacy_boundary")
+            connection.execute("DELETE FROM schema_migrations WHERE version = 14")
             connection.execute("PRAGMA user_version = 12")
 
     migration = next(item for item in schema_module.SCHEMA_MIGRATIONS if item.version == 13)

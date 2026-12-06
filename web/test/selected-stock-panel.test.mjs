@@ -18,6 +18,7 @@ function detailSnapshot() {
     stock_name: "삼성전자",
     has_selected_date_report: true,
     report_empty_state: null,
+    report_evidence: { status: "published", summary_count: 1, stored_count: 1, message: null },
     market_reference: {
       business_date: businessDate,
       market: "KOSPI",
@@ -251,6 +252,27 @@ test("selected Stock panel renders validated detail context inline without anoth
     });
     assert.equal(watchPanel.props.id, "watch-selected-stock");
     assert.equal(watchPanel.props["aria-labelledby"], "watch-selected-stock-heading");
+
+    const unresolved = await SelectedStockPanel({
+      date: businessDate,
+      selectedStockCode: stockCode,
+      allowedStocks: [{ stock_code: stockCode }],
+      detailSnapshot: {
+        ...snapshot,
+        has_selected_date_report: false,
+        reports: [],
+        report_empty_state: "과거 집계 2건 · 확인 가능한 저장 리포트 0건 · 집계 구성 미확인",
+        report_evidence: {
+          status: "legacy_unverified",
+          summary_count: 2,
+          stored_count: 0,
+          message: "과거 집계 2건 · 확인 가능한 저장 리포트 0건 · 집계 구성 미확인",
+        },
+      },
+    });
+    assert.match(textFromNode(unresolved), /삼성전자 \(005930\)/);
+    assert.match(textFromNode(unresolved), /과거 집계 2건 · 확인 가능한 저장 리포트 0건 · 집계 구성 미확인/);
+    assert.doesNotMatch(textFromNode(unresolved), /전체 0건|등록된 리포트가 없습니다/);
 
     const suppliedEmpty = await SelectedStockPanel({
       date: businessDate,

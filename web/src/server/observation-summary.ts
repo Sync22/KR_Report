@@ -6,6 +6,7 @@ import { isBusinessDate } from "../domain/daily.ts";
 import type { ObservationSummarySnapshot } from "../domain/observation.ts";
 import { buildCandidateEvidenceSnapshotFromDatabase } from "./candidate-evidence.ts";
 import { withReadOnlyDatabase } from "./sqlite.ts";
+import { reportCountsSource, reportRowsSource } from "./report-evidence.ts";
 
 type SummaryRow = {
   business_date: string;
@@ -20,7 +21,6 @@ type SummaryRow = {
 type ReportIntensity = {
   report_count: number;
   active_dates: number;
-  broker_count: number;
 };
 
 type TargetRevision = {
@@ -158,11 +158,10 @@ function readReportContext(database: DatabaseSync, businessDate: string, rows: S
   const revisions = new Map<string, TargetRevision>();
   if (!codes.length) return { intensity, revisions };
 
+  const source = reportRowsSource(database);
   const reportRows = database.prepare(`
-    SELECT stock_code, COUNT(*) AS report_count,
-           COUNT(DISTINCT business_date) AS active_dates,
-           COUNT(DISTINCT NULLIF(TRIM(broker_name), '')) AS broker_count
-    FROM reports
+    SELECT stock_code, SUM(report_count) AS report_count, COUNT(*) AS active_dates
+    FROM ${reportCountsSource(database)}
     WHERE stock_code IN (${placeholders(codes.length)})
       AND business_date IN (${placeholders(dates.length)})
     GROUP BY stock_code
@@ -172,7 +171,7 @@ function readReportContext(database: DatabaseSync, businessDate: string, rows: S
   const revisionRows = database.prepare(`
     WITH latest_previous AS (
       SELECT stock_code, MAX(business_date) AS business_date
-      FROM reports
+      FROM ${source}
       WHERE stock_code IN (${placeholders(codes.length)})
         AND business_date < ? AND target_price_value IS NOT NULL
       GROUP BY stock_code
@@ -181,7 +180,7 @@ function readReportContext(database: DatabaseSync, businessDate: string, rows: S
            MIN(r.target_price_value) AS previous_min, MAX(r.target_price_value) AS previous_max,
            COUNT(*) AS previous_report_count,
            COUNT(DISTINCT NULLIF(TRIM(r.broker_name), '')) AS previous_broker_count
-    FROM reports r
+    FROM ${source} r
     JOIN latest_previous p ON p.stock_code = r.stock_code AND p.business_date = r.business_date
     WHERE r.target_price_value IS NOT NULL
     GROUP BY r.stock_code, r.business_date

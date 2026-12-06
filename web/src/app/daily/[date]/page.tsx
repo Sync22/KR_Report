@@ -52,8 +52,8 @@ export default async function DailyPage({ params }: Readonly<{ params: Promise<{
           <h1>{date} 리서치</h1>
           <p className="updated">기준일 {payload.business_date} · 조회 시각 <time dateTime={payload.now}>{updatedAt} KST</time></p>
         </div>
-        <div className="overview-count" aria-label={`저장 리포트 ${payload.report_count}건, 요약 종목 ${payload.summary_stock_count}종목`}>
-          <span>저장 리포트</span><strong>{payload.report_count}<small>건</small></strong><span>{payload.summary_stock_count}종목</span>
+        <div className="overview-count" aria-label={`리포트 집계 ${payload.report_count}건, 요약 종목 ${payload.summary_stock_count}종목`}>
+          <span>리포트 집계</span><strong>{payload.report_count}<small>건</small></strong><span>{payload.summary_stock_count}종목</span>
         </div>
       </header>
       <p className="overview-note">일일 요약은 선택일에 저장된 보고서 집계입니다. 표시된 목표가는 리포트 원문 기준 참고값입니다.</p>

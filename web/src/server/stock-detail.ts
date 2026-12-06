@@ -6,6 +6,7 @@ import { dirname, resolve } from "node:path";
 
 import { isBusinessDate } from "../domain/daily.ts";
 import { withReadOnlyDatabase } from "./sqlite.ts";
+import { reportEvidenceForStock, reportRowsSource } from "./report-evidence.ts";
 import { evaluateTargetObservation } from "./target-observation.ts";
 
 type DbRow = Record<string, unknown>;
@@ -287,15 +288,15 @@ function targetRevisionDirection(current: number | null, previous: number | null
   return ["flat", "유지"];
 }
 
-function targetRevisionLabel(current: number | null, previous: number | null): string | null {
-  if (current === null || previous === null) return null;
-  if (current > previous) return "이전 대비 상향 참고";
-  if (current < previous) return "이전 대비 하향 참고";
-  return "이전 대비 유지 참고";
+function targetAverageLabel(current: number, previous: number | null): string | null {
+  if (previous === null) return null;
+  if (current > previous) return "이전 저장일 평균보다 높음";
+  if (current < previous) return "이전 저장일 평균보다 낮음";
+  return "이전 저장일 평균과 같음";
 }
 
 function targetRevisionSummary(current: number | null, previous: number | null, direction: string | null): string {
-  if (current === null || previous === null || direction === null) return "최근 조정 없음";
+  if (current === null || previous === null || direction === null) return "같은 증권사의 비교 목표가를 확인할 수 없습니다.";
   if (direction === "up") return `목표가 ↑ ${formattedNumber(previous)} → ${formattedNumber(current)}`;
   if (direction === "down") return `목표가 ↓ ${formattedNumber(previous)} → ${formattedNumber(current)}`;
   return `목표가 유지 ${formattedNumber(current)}`;
@@ -304,19 +305,41 @@ function targetRevisionSummary(current: number | null, previous: number | null, 
 function targetReportRows(database: DatabaseSync, businessDate: string, stockCode: string): ReportRow[] {
   return database.prepare(`
     SELECT business_date, stock_name, broker_name, published_at, collected_at, target_price_value
-    FROM reports
+    FROM ${reportRowsSource(database)} r
     WHERE stock_code = ? AND business_date <= ? AND target_price_value IS NOT NULL
-    ORDER BY business_date DESC, published_at DESC, broker_name ASC
-    LIMIT 200
+    ORDER BY business_date DESC, published_at DESC, broker_name ASC, id DESC
   `).all(stockCode, businessDate) as unknown as ReportRow[];
 }
 
-function targetPriceTrail(rows: ReportRow[], businessDate: string, stockCode: string, currentPrice: number | null): Record<string, unknown> {
+function normalizeBroker(broker: string): string {
+  return broker.trim().replace(/\s+/g, " ");
+}
+
+function comparableBrokerTarget(row: ReportRow, rows: ReportRow[]): ReportRow | undefined {
+  const broker = normalizeBroker(row.broker_name);
+  if (!broker) return undefined;
+  const sameBroker = rows.filter((candidate) => normalizeBroker(candidate.broker_name) === broker);
+  if (sameBroker.some((candidate) => candidate.business_date === row.business_date &&
+    candidate.target_price_value !== row.target_price_value)) return undefined;
+  const previous = sameBroker.find((candidate) => candidate.business_date < row.business_date);
+  if (!previous || sameBroker.some((candidate) => candidate.business_date === previous.business_date &&
+    candidate.target_price_value !== previous.target_price_value)) return undefined;
+  return previous;
+}
+
+function targetPriceTrail(
+  rows: ReportRow[],
+  businessDate: string,
+  stockCode: string,
+  currentPrice: number | null,
+  evidence: ReturnType<typeof reportEvidenceForStock>,
+): Record<string, unknown> {
   const reportItems = rows.slice(0, 6).map((row) => {
-    const previous = rows.find((candidate) => candidate.broker_name === row.broker_name && candidate.business_date < row.business_date);
+    const previous = comparableBrokerTarget(row, rows);
     const [direction, directionLabel] = targetRevisionDirection(row.target_price_value, previous?.target_price_value ?? null);
     const target = row.target_price_value;
     const [year, month, day] = row.business_date.slice(2).split("-");
+    const comparisonLabel = previous && directionLabel ? `${directionLabel} (${previous.business_date} 대비)` : "비교 근거 없음";
     return {
       business_date: row.business_date,
       broker_name: row.broker_name,
@@ -324,13 +347,17 @@ function targetPriceTrail(rows: ReportRow[], businessDate: string, stockCode: st
       target_price_value: target,
       target_price_display: formatTargetRange(target, target),
       previous_target_price_value: previous?.target_price_value ?? null,
+      previous_business_date: previous?.business_date ?? null,
       direction,
       direction_label: directionLabel,
-      display: `${year}.${month}.${day} · ${row.broker_name} · ${formattedNumber(target)}원 · ${directionLabel ?? "최근 조정 없음"}`,
+      display: `${year}.${month}.${day} · ${row.broker_name} · ${formattedNumber(target)}원 · ${comparisonLabel}`,
     };
   });
-  const latest = rows[0]?.target_price_value ?? null;
-  const latestPrevious = rows.length ? rows.slice(1).find((row) => row.broker_name === rows[0].broker_name && row.business_date < rows[0].business_date) : undefined;
+  const latestRow = rows[0];
+  const latest = latestRow?.target_price_value ?? null;
+  const isSelectedDateComparison = latestRow?.business_date === businessDate &&
+    (evidence.status === "published" || (evidence.status === "legacy_unverified" && evidence.summary_count === null));
+  const latestPrevious = isSelectedDateComparison ? comparableBrokerTarget(latestRow, rows) : undefined;
   const previousTarget = latestPrevious?.target_price_value ?? null;
   const [direction, directionLabel] = targetRevisionDirection(latest, previousTarget);
   const attainment = currentPrice !== null && latest !== null && latest !== 0
@@ -349,7 +376,7 @@ function targetPriceTrail(rows: ReportRow[], businessDate: string, stockCode: st
     const previousAverage = previousItems.length
       ? previousItems.reduce((sum, item) => sum + item.target_price_value, 0) / previousItems.length
       : null;
-    const revision = targetRevisionLabel(average, previousAverage);
+    const revision = targetAverageLabel(average, previousAverage);
     const display = `${reportDate.slice(2).replaceAll("-", ".")} 목표가 ${formatTargetRange(minimum, maximum)} · ${targets.length}건 · 증권사 ${brokers.size}곳${revision ? ` · ${revision}` : ""}`;
     return {
       business_date: reportDate,
@@ -372,7 +399,11 @@ function targetPriceTrail(rows: ReportRow[], businessDate: string, stockCode: st
     recommendation: false,
     business_date: businessDate,
     stock_code: stockCode,
-    summary: targetRevisionSummary(latest, previousTarget, direction),
+    summary: latestPrevious
+      ? `${latestRow.broker_name} · ${latestPrevious.business_date} 대비 · ${targetRevisionSummary(latest, previousTarget, direction)}`
+      : isSelectedDateComparison
+        ? targetRevisionSummary(latest, previousTarget, direction)
+        : "선택일 목표가 조정 비교 근거를 확인할 수 없습니다.",
     direction,
     direction_label: directionLabel,
     latest_report_date: rows[0]?.business_date ?? null,
@@ -383,13 +414,15 @@ function targetPriceTrail(rows: ReportRow[], businessDate: string, stockCode: st
     daily_groups: dailyGroups,
     notice: reportItems.length
       ? "저장된 리포트 목표가 흐름입니다. 목표가 변화는 참고값이며 판단 문구를 포함하지 않습니다."
-      : "저장된 목표가 리포트가 없습니다.",
+      : evidence.status === "published"
+        ? "선택일까지 확인한 저장 리포트에 목표가가 없습니다."
+        : "저장 리포트에서 목표가 비교 근거를 확인할 수 없습니다.",
   };
 }
 
 function targetJourney(database: DatabaseSync, rows: ReportRow[], businessDate: string, stockCode: string): Record<string, unknown> {
-  const items = rows.slice(0, 6).map((row, index) => {
-    const previous = rows.slice(index + 1).find((candidate) => candidate.broker_name === row.broker_name);
+  const items = rows.slice(0, 6).map((row) => {
+    const previous = comparableBrokerTarget(row, rows);
     const [, directionLabel] = targetRevisionDirection(row.target_price_value, previous?.target_price_value ?? null);
     const series = database.prepare(`
       SELECT business_date, stock_code, stock_name, market, close_price, change_percent,
@@ -1041,9 +1074,9 @@ export function buildStockDetailSnapshotFromDatabase(database: DatabaseSync, bus
   const reports = database.prepare(`
     SELECT stock_name, stock_code, title, broker_name, published_at,
            target_price_value, opinion_normalized, source_url
-    FROM reports
+    FROM ${reportRowsSource(database)} r
     WHERE business_date = ? AND stock_code = ?
-    ORDER BY published_at DESC, broker_name ASC, title ASC
+    ORDER BY published_at DESC, broker_name ASC, title ASC, id ASC
   `).all(businessDate, stockCode) as unknown as {
     stock_name: string; stock_code: string; title: string; broker_name: string; published_at: string;
     target_price_value: number | null; opinion_normalized: string | null; source_url: string | null;
@@ -1061,12 +1094,14 @@ export function buildStockDetailSnapshotFromDatabase(database: DatabaseSync, bus
   `).get(stockCode, businessDate) as unknown as { stock_name: string } | undefined;
   const stockMetadata = database.prepare("SELECT stock_name FROM stock_metadata WHERE stock_code = ?")
     .get(stockCode) as unknown as { stock_name: string } | undefined;
-  const stockName = reports[0]?.stock_name ?? marketRow?.stock_name ?? krxMetadata?.stock_name ?? stockMetadata?.stock_name ?? null;
   const summary = database.prepare(`
     SELECT business_date, stock_name, stock_code, mention_count, broker_display, target_price_min, target_price_max
     FROM daily_stock_summaries WHERE business_date = ? AND stock_code = ?
     ORDER BY mention_count DESC, stock_name ASC LIMIT 1
   `).get(businessDate, stockCode) as unknown as SummaryRow | undefined;
+  const reportEvidence = reportEvidenceForStock(database, businessDate, stockCode, summary?.mention_count ?? null, reports.length);
+  const stockName = summary?.stock_name ?? reports[0]?.stock_name ?? marketRow?.stock_name ??
+    krxMetadata?.stock_name ?? stockMetadata?.stock_name ?? null;
   const current = new Date();
   const timezone = process.env.STOCK_MONITOR_TIMEZONE?.trim() || "Asia/Seoul";
   const flow = investorFlow(database, businessDate, stockCode);
@@ -1074,7 +1109,7 @@ export function buildStockDetailSnapshotFromDatabase(database: DatabaseSync, bus
   const news = newsObservationDetail(database, businessDate, stockCode, stockName);
   const targetRows = targetReportRows(database, businessDate, stockCode);
   const progress = targetProgress(database, businessDate, stockCode, summary ?? null, marketRow ?? null);
-  const trail = targetPriceTrail(targetRows, businessDate, stockCode, marketRow?.close_price ?? null);
+  const trail = targetPriceTrail(targetRows, businessDate, stockCode, marketRow?.close_price ?? null, reportEvidence);
   const journey = targetJourney(database, targetRows, businessDate, stockCode);
   const volume = volumeContext(database, businessDate, stockCode);
   const related = relatedContext(database, businessDate, stockCode);
@@ -1084,7 +1119,7 @@ export function buildStockDetailSnapshotFromDatabase(database: DatabaseSync, bus
   const newsCounts = [news.direct_count, news.caution_count, news.market_context_count, news.independent_count, news.report_recap_count, news.unknown_count]
     .some((item) => typeof item === "number" && item > 0);
   const valueContext = {
-    report_reference_date: reports.length ? businessDate : null,
+    report_reference_date: reports.length || summary ? businessDate : null,
     toss_reference_date: tossDate,
     current_price_reference_time: marketRow && marketRow.close_price !== null ? marketRow.fetched_at : null,
     current_price_basis: marketRow && marketRow.close_price !== null ? "Toss stored snapshot" : null,
@@ -1108,7 +1143,8 @@ export function buildStockDetailSnapshotFromDatabase(database: DatabaseSync, bus
     stock_code: stockCode,
     stock_name: stockName,
     has_selected_date_report: !!reports.length,
-    report_empty_state: reports.length ? null : "선택 날짜에 등록된 리포트가 없습니다.",
+    report_evidence: reportEvidence,
+    report_empty_state: reports.length ? null : reportEvidence.message ?? "선택일 저장 리포트가 없습니다.",
     market_reference: stockMarketReference(marketRow ?? null),
     value_context: valueContext,
     target_price_progress: progress,

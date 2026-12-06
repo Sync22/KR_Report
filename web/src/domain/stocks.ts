@@ -104,6 +104,13 @@ type StockNewsDigestItem = {
   lineage_label: string;
 };
 
+export type StockReportEvidence = {
+  status: "published" | "legacy_unverified" | "unavailable" | "incomplete";
+  summary_count: number | null;
+  stored_count: number;
+  message: string | null;
+};
+
 export type StockDetailSnapshot = {
   now: string;
   timezone: string;
@@ -114,6 +121,7 @@ export type StockDetailSnapshot = {
   stock_name: string | null;
   has_selected_date_report: boolean;
   report_empty_state: string | null;
+  report_evidence: StockReportEvidence;
   market_reference: {
     business_date: string;
     market: string | null;
@@ -218,6 +226,19 @@ export type StockDetailSnapshot = {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === "object" && !Array.isArray(value);
+}
+
+function isStockReportEvidence(value: unknown): value is StockReportEvidence {
+  return isRecord(value) &&
+    (value.status === "published" || value.status === "legacy_unverified" ||
+      value.status === "unavailable" || value.status === "incomplete") &&
+    (value.summary_count === null || isNonnegativeCount(value.summary_count)) &&
+    isNonnegativeCount(value.stored_count) &&
+    (value.message === null || typeof value.message === "string");
+}
+
+function isNonnegativeCount(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 }
 
 function isNumberOrNull(value: unknown): value is number | null {
@@ -400,6 +421,7 @@ export function isStockDetailSnapshot(
     (value.stock_name === null || typeof value.stock_name === "string") &&
     typeof value.has_selected_date_report === "boolean" &&
     (value.report_empty_state === null || typeof value.report_empty_state === "string") &&
+    isStockReportEvidence(value.report_evidence) &&
     isMarketReference(value.market_reference, expectedDate) &&
     isRecord(context) &&
     isDateOrNull(context.report_reference_date) &&

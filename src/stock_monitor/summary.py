@@ -101,13 +101,27 @@ def build_daily_summaries(
     timezone: str = "Asia/Seoul",
     generated_at: datetime | None = None,
 ) -> list[DailyStockSummary]:
+    return [
+        summary
+        for summary, _ in build_daily_summary_groups(
+            reports, timezone=timezone, generated_at=generated_at
+        )
+    ]
+
+
+def build_daily_summary_groups(
+    reports: list[Report],
+    *,
+    timezone: str = "Asia/Seoul",
+    generated_at: datetime | None = None,
+) -> list[tuple[DailyStockSummary, list[Report]]]:
     if not reports:
         return []
 
     timestamp = generated_at or datetime.now(ZoneInfo(timezone))
     grouped = _group_reports_for_summary(reports)
 
-    summaries: list[DailyStockSummary] = []
+    summaries: list[tuple[DailyStockSummary, list[Report]]] = []
     for group_key, group in sorted(grouped.items()):
         business_date = group_key[0]
         stock_name = _representative_stock_name(group)
@@ -124,18 +138,17 @@ def build_daily_summaries(
             for report in group
             if report.target_price_value is not None
         )
-        summaries.append(
-            DailyStockSummary(
-                business_date=business_date,
-                stock_name=stock_name,
-                stock_code=_select_stock_code(group),
-                mention_count=len(group),
-                broker_display=broker_display,
-                target_price_min=target_values[0] if target_values else None,
-                target_price_max=target_values[-1] if target_values else None,
-                dominant_opinion=_dominant_opinion(group),
-                generated_at=timestamp,
-            )
+        summary = DailyStockSummary(
+            business_date=business_date,
+            stock_name=stock_name,
+            stock_code=_select_stock_code(group),
+            mention_count=len(group),
+            broker_display=broker_display,
+            target_price_min=target_values[0] if target_values else None,
+            target_price_max=target_values[-1] if target_values else None,
+            dominant_opinion=_dominant_opinion(group),
+            generated_at=timestamp,
         )
+        summaries.append((summary, group))
 
     return summaries

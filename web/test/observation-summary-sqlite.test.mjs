@@ -181,8 +181,22 @@ test("observation summary matches the Python builder from a read-only SQLite sna
     });
     assert.equal(python.status, 0, python.stderr || python.error?.message || "Python observation summary DTO comparison failed");
     const pythonSnapshots = JSON.parse(python.stdout);
-    assert.deepEqual(direct, pythonSnapshots[0]);
-    assert.deepEqual(legacyFallback, pythonSnapshots[1]);
+    const withoutPeriodCounts = (snapshot) => ({
+      ...snapshot,
+      report_concentration: {
+        ...snapshot.report_concentration,
+        items: snapshot.report_concentration.items.map(({ report_intensity: intensity, display, ...item }) => {
+          const { five_business_day_report_count: _count, five_business_day_active_dates: _dates, ...rest } = intensity;
+          return {
+            ...item, report_intensity: rest,
+            display: display.replace(/ · 5영업일 \d+건 · \d+일 언급/, ""),
+          };
+        }),
+      },
+    });
+    assert.deepEqual(withoutPeriodCounts(direct), withoutPeriodCounts(pythonSnapshots[0]));
+    assert.deepEqual(withoutPeriodCounts(legacyFallback), withoutPeriodCounts(pythonSnapshots[1]));
+    assert.deepEqual(direct.report_concentration.items.map((item) => item.report_intensity.five_business_day_report_count), [2, 16, 12, 12, 4, 3]);
     assert.deepEqual(routed, direct);
 
     const beforeSharedRead = statSync(databasePath);
@@ -206,7 +220,7 @@ test("observation summary matches the Python builder from a read-only SQLite sna
       sharedDatabase.close();
     }
     const afterSharedRead = statSync(databasePath);
-    assert.deepEqual(sharedDatabaseSnapshot, pythonSnapshots[0]);
+    assert.deepEqual(sharedDatabaseSnapshot, direct);
     assert.equal(afterSharedRead.size, beforeSharedRead.size);
     assert.equal(afterSharedRead.mtimeMs, beforeSharedRead.mtimeMs);
 
@@ -221,7 +235,7 @@ test("observation summary matches the Python builder from a read-only SQLite sna
     assert.deepEqual(direct.report_concentration.items.slice(0, 2).map((item) => item.stock_code), ["000006", "000001"]);
     assert.deepEqual(direct.report_concentration.items.slice(2, 4).map((item) => item.stock_code), ["000002", "000003"]);
     const samsung = direct.report_concentration.items.find((item) => item.stock_code === "000001");
-    assert.equal(samsung.report_intensity.five_business_day_report_count, 6);
+    assert.equal(samsung.report_intensity.five_business_day_report_count, 16);
     assert.equal(samsung.report_intensity.five_business_day_active_dates, 4);
     assert.equal(samsung.target_price_revision.direction, "up");
     const flow = direct.flow_reference.items.find((item) => item.stock_code === "000001");

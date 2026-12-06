@@ -1,10 +1,11 @@
 import "server-only";
 
-import { DatabaseSync } from "node:sqlite";
-import { resolve } from "node:path";
+import type { DatabaseSync } from "node:sqlite";
 
 import { isBusinessDate } from "../domain/daily.ts";
 import type { ArchiveSnapshot } from "../domain/archive.ts";
+import { classifyReportEvidence, hasReportMembership, reportRowsSource } from "./report-evidence.ts";
+import { withReadOnlyDatabase } from "./sqlite.ts";
 
 type DateCount = { business_date: string; count: number };
 type CategorySnapshot = { category_type: "sector" | "theme"; snapshot_date: string };
@@ -20,10 +21,10 @@ export function parseArchiveLimit(value: string | null): number {
   return Math.min(MAX_ARCHIVE_LIMIT, Math.max(1, Number(digits)));
 }
 
-function countByBusinessDate(database: DatabaseSync, table: "reports" | "daily_stock_summaries", limit: number): Map<string, number> {
+function countByBusinessDate(database: DatabaseSync, source: string, limit: number): Map<string, number> {
   const rows = database.prepare(`
     SELECT business_date, COUNT(*) AS count
-    FROM ${table}
+    FROM ${source}
     GROUP BY business_date
     ORDER BY business_date DESC
     LIMIT ?
@@ -96,11 +97,17 @@ export function buildArchiveSnapshot(
     throw new RangeError("Archive limit is outside the allowed range");
   }
 
-  const reportsByDate = countByBusinessDate(database, "reports", limit);
+  const membershipInstalled = hasReportMembership(database);
+  const reportsByDate = countByBusinessDate(database, membershipInstalled ? reportRowsSource(database) : "reports", limit);
   const summariesByDate = countByBusinessDate(database, "daily_stock_summaries", limit);
   const businessDates = [...new Set([...reportsByDate.keys(), ...summariesByDate.keys()])]
     .sort((left, right) => right.localeCompare(left))
     .slice(0, limit);
+  const publishedDays = businessDates.length && membershipInstalled
+    ? new Set(database.prepare(`
+      SELECT business_date FROM report_membership_days WHERE business_date IN (${businessDates.map(() => "?").join(", ")})
+    `).all(...businessDates).map((row) => row.business_date))
+    : new Set();
   const categoryMappings = archiveCategoryMappings(database, businessDates);
   const newsCounts = new Map<string, number>();
 
@@ -121,13 +128,30 @@ export function buildArchiveSnapshot(
     }
   }
 
-  const dates = businessDates.map((businessDate) => ({
-    business_date: businessDate,
-    report_count: reportsByDate.get(businessDate) ?? 0,
-    summary_stock_count: summariesByDate.get(businessDate) ?? 0,
-    news_observation_count: newsCounts.get(businessDate) ?? 0,
-    category_mapping: categoryMappings.get(businessDate)!,
-  }));
+  const aggregateCount = database.prepare(`
+    SELECT SUM(mention_count) AS count FROM daily_stock_summaries WHERE business_date = ?
+  `);
+  const publishedCount = publishedDays.size ? database.prepare(`
+    SELECT COUNT(*) AS members, COUNT(r.identity_key) AS stored
+    FROM report_membership_members m
+    LEFT JOIN reports r ON r.business_date = m.business_date AND r.identity_key = m.identity_key
+    WHERE m.business_date = ?
+  `) : null;
+  const dates = businessDates.map((businessDate) => {
+    const published = publishedDays.has(businessDate);
+    const summary = aggregateCount.get(businessDate)?.count;
+    const summaryCount = typeof summary === "number" ? summary : published ? 0 : null;
+    const memberCounts = published ? publishedCount?.get(businessDate) : null;
+    const storedCount = published ? Number(memberCounts?.stored ?? 0) : reportsByDate.get(businessDate) ?? 0;
+    return {
+      business_date: businessDate,
+      report_count: summaryCount ?? storedCount,
+      report_evidence: classifyReportEvidence(published, Number(memberCounts?.members ?? 0), summaryCount, storedCount),
+      summary_stock_count: summariesByDate.get(businessDate) ?? 0,
+      news_observation_count: newsCounts.get(businessDate) ?? 0,
+      category_mapping: categoryMappings.get(businessDate)!,
+    };
+  });
   const datedSnapshotCount = dates.filter((item) => item.category_mapping.mapping_basis === "dated_snapshot").length;
   const fallbackCount = dates.length - datedSnapshotCount;
 
@@ -151,13 +175,12 @@ export function buildArchiveSnapshot(
 }
 
 export function getArchiveSnapshot(limit: number): ArchiveSnapshot {
-  const projectRoot = resolve(process.cwd(), "..");
-  const databasePath = resolve(projectRoot, process.env.STOCK_MONITOR_DB_PATH?.trim() || "data/stock_monitor.db");
-  const database = new DatabaseSync(databasePath, { readOnly: true, timeout: 5000 });
-  try {
-    database.exec("PRAGMA query_only = ON");
-    return buildArchiveSnapshot(database, limit, new Date(), process.env.STOCK_MONITOR_TIMEZONE?.trim() || "Asia/Seoul");
-  } finally {
-    database.close();
-  }
+  return withReadOnlyDatabase((database) => {
+    database.exec("BEGIN");
+    try {
+      return buildArchiveSnapshot(database, limit, new Date(), process.env.STOCK_MONITOR_TIMEZONE?.trim() || "Asia/Seoul");
+    } finally {
+      database.exec("ROLLBACK");
+    }
+  });
 }

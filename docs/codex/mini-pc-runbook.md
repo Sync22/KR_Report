@@ -302,6 +302,173 @@ Copy-Item -LiteralPath $backupPath -Destination $databasePath
 
 Run `db-verify --json` with the previous release and confirm schema `12/12` before restarting it. Never run this restore while an app, scheduler task, or DB reader has the file open.
 
+#### Schema 14 report membership
+
+The public Next.js views count reports by the saved `business_date` and the
+structured primary subject. The Python summary writer publishes stable report
+identities alongside each date's summaries. A blank code can be linked only to
+one code with the same normalized primary name on the same date. Unlinked
+reports remain in the date total and have no stock-level attribution. News and
+incidental title mentions do not create report membership.
+
+Schema 14 adds `report_membership_days`, `report_membership_members`, the
+member index `idx_report_membership_code_date` and the one-row
+`report_membership_legacy_boundary`. The boundary records the largest raw
+report ID present at migration. Later raw inserts require a published manifest
+even for a date's first generation. The change has no dependency,
+provider, schedule, candidate score, or delivery-state change. SQLite still has
+a single writer. New report inserts can commit before the summary rebuild.
+Until rebuild commits, Next reads the last published membership and summary.
+An unpublished row will not enlarge the corresponding report list.
+
+##### Preflight and rollout
+
+1. Confirm the installed Python module resolves to this checkout or install the
+   release into the environment actually used by scheduled tasks. Use
+   `python -c "import stock_monitor; print(stock_monitor.__file__)"` with that
+   environment. Verify the current production DB is version 13 and its
+   migration 13 is `daily_summary_fragment_attempted_at`. Check the registered
+   migration name as well as `PRAGMA user_version`. Independent development
+   databases may have a different migration at version 14.
+2. Run the read-only baseline below on recent production dates and save the
+   counts. Allow any outstanding writers or sends to finish and confirm the
+   maintenance window has no competing writer. Using the current version-13
+   installation, create a SQLite-aware backup and verify a restored copy with
+   `db-verify --json`, `db-backup --tag pre-report-membership` and
+   `db-restore-smoke <backup-path>`. Keep the backup and its verification log
+   outside the repo. Record active web process, build and DB paths privately.
+3. Build Next with the release's existing locked dependencies. With release
+   Python and the exact configured DB path, run `db-migrate --dry-run`, then
+   `db-migration-rehearsal --json`. Confirm only 14 is pending and the
+   rehearsal succeeds on its copy without changing the source DB.
+4. In the maintenance window run `db-migrate` and `db-verify --json`.
+   Verify `14 / report_membership`, integrity, foreign keys, and the three new
+   tables before starting any new writer. Restart the existing Next web-view
+   through the approved host procedure and verify the new build on loopback
+   before exposing traffic to it. Keep existing launcher settings.
+5. Check `/health`, Main, Watch, one dated inline and full stock detail, and
+   Archive. On a legacy date confirm the historical aggregate stays visible and
+   the report list is labeled as unverified for that aggregate. After the next
+   ordinary successful poll/rebuild, check the published cohort, the exact
+   dated stock membership and missing member count. Existing scheduled sends
+   provide their own monitoring. A deployment test needs no extra send, poll,
+   provider fetch, or history replay.
+
+The Next reader supports version-13 files as legacy data. Release Python uses
+schema 14 for writes. The version-13 Python writer rejects version 14, so do
+not mix Python releases against the same writer database. There is no runtime
+switch that bypasses the new writer contract. Next alone may be reviewed against
+a read-only v13 copy while deferring the writer rollout.
+
+##### Historical dry-run
+
+There is no automatic membership backfill. An old aggregate is retained even
+when only some or none of its report rows survive. The read-only queries below
+measure coverage; a matching count does not recover historical membership.
+Keep all historical ledger files and Telegram records untouched. Do not run
+`summary --date` as part of dry-run or release. An independently approved
+rebuild with complete inputs would publish a new generation at its actual
+timestamp, with no claim to reconstruct past membership.
+
+Run in a read-only SQLite session with `PRAGMA query_only = ON` and bind
+`:from_date` and `:through_date` to exact ISO report business dates. Run each
+query within a read transaction to keep captured counts coherent.
+
+On v13 and v14, get the aggregate and raw exact-code baseline. The uncoded
+bucket may differ while a date total agrees, so review both scopes.
+
+```sql
+WITH summary AS (
+  SELECT business_date, NULLIF(TRIM(stock_code), '') AS code,
+         COUNT(*) AS summary_groups, SUM(mention_count) AS summary_count
+  FROM daily_stock_summaries
+  WHERE business_date BETWEEN :from_date AND :through_date
+  GROUP BY business_date, code
+), raw AS (
+  SELECT business_date, NULLIF(TRIM(stock_code), '') AS code, COUNT(*) AS raw_count
+  FROM reports
+  WHERE business_date BETWEEN :from_date AND :through_date
+  GROUP BY business_date, code
+), keys AS (
+  SELECT business_date, code FROM summary UNION SELECT business_date, code FROM raw
+)
+SELECT k.business_date, k.code, COALESCE(s.summary_groups, 0) AS summary_groups,
+       COALESCE(s.summary_count, 0) AS summary_count, COALESCE(r.raw_count, 0) AS raw_exact_code_count
+FROM keys k
+LEFT JOIN summary s ON s.business_date = k.business_date AND s.code IS k.code
+LEFT JOIN raw r ON r.business_date = k.business_date AND r.code IS k.code
+ORDER BY k.business_date DESC, k.code;
+```
+
+On v14, distinguish linked, unlinked, missing physical rows and late arrivals.
+Check measures in the same date/code scope. A date missing from the manifest
+remains legacy even if the baseline counts agree. An explicit manifest with no
+members is a known zero for the published generation.
+
+```sql
+SELECT d.business_date, d.generated_at, m.stock_code,
+       COUNT(m.identity_key) AS member_count,
+       SUM(CASE WHEN m.match_method = 'direct_code' THEN 1 ELSE 0 END) AS direct_code,
+       SUM(CASE WHEN m.match_method = 'same_day_exact_name' THEN 1 ELSE 0 END) AS exact_name,
+       SUM(CASE WHEN m.match_method = 'unlinked' THEN 1 ELSE 0 END) AS unlinked,
+       SUM(CASE WHEN m.identity_key IS NOT NULL AND r.identity_key IS NULL THEN 1 ELSE 0 END) AS missing_raw
+FROM report_membership_days d
+LEFT JOIN report_membership_members m ON m.business_date = d.business_date
+LEFT JOIN reports r ON r.business_date = m.business_date AND r.identity_key = m.identity_key
+WHERE d.business_date BETWEEN :from_date AND :through_date
+GROUP BY d.business_date, d.generated_at, m.stock_code
+ORDER BY d.business_date DESC, m.stock_code;
+
+SELECT r.business_date, NULLIF(TRIM(r.stock_code), '') AS raw_code, COUNT(*) AS pending_count
+FROM reports r
+JOIN report_membership_days d ON d.business_date = r.business_date
+LEFT JOIN report_membership_members m ON m.business_date = r.business_date AND m.identity_key = r.identity_key
+WHERE r.business_date BETWEEN :from_date AND :through_date AND m.identity_key IS NULL
+GROUP BY r.business_date, raw_code
+ORDER BY r.business_date DESC, raw_code;
+```
+
+Use the difference only to judge evidence availability. It says nothing about
+stock price direction. Never infer an original historical constituent from equal
+totals or interpret a pending raw insert as published evidence.
+
+##### Recovery
+
+A failed migration rolls back its transaction. If required, stop app and
+writers at a safe point and retain a verified recovery copy before doing any
+further write. For a web-only issue, the previous verified Next build can read
+the additive DB while Python remains at the release version. The previous
+build restores the previous display behavior.
+
+To restore the version-13 Python release while retaining current report and
+delivery rows, first rehearse the following against a backup. Verify the exact
+version, migration name, DB path and backup. Stop every writer and reader
+before applying the operation, and keep the untouched backup. Run in one
+SQLite transaction. The three tables support report membership and can be dropped without touching
+other data.
+
+```sql
+BEGIN IMMEDIATE;
+DROP TABLE report_membership_members;
+DROP TABLE report_membership_days;
+DROP TABLE report_membership_legacy_boundary;
+DELETE FROM schema_migrations WHERE version = 14 AND name = 'report_membership';
+PRAGMA user_version = 13;
+COMMIT;
+PRAGMA integrity_check;
+PRAGMA foreign_key_check;
+```
+
+This removes the membership manifests. After re-upgrading no historical
+manifests are recreated automatically. Rows retained through the rollback are
+eligible only as unverified legacy evidence after re-upgrade. Verify
+`user_version=13`, integrity,
+unchanged business tables and a matching v13 runtime before resuming. If the
+database version or migration identity differs, use an explicitly approved
+restore procedure from a verified compatible snapshot and reconcile writes
+since that snapshot before resuming tasks. Never replay sends to fill recovery
+gaps.
+
 #### Start, check, stop, and restart
 
 ```powershell

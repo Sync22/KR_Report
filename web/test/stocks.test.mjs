@@ -129,7 +129,15 @@ print(json.dumps(snapshots, ensure_ascii=False, separators=(",", ":")))
     });
     assert.equal(python.status, 0, python.stderr || python.error?.message || "Python DTO comparison failed");
     const pythonSnapshots = JSON.parse(python.stdout);
-    const withoutNow = ({ now: _now, ...snapshot }) => snapshot;
+    const withoutNow = ({ now: _now, ...snapshot }) => ({
+      ...snapshot,
+      items: snapshot.items.map(({ display_status, ...item }) => ({
+        ...item,
+        display_status: display_status
+          .replace("선택일 저장 리포트 있음", "당일 리포트 있음")
+          .replace("선택일 리포트 구성 미확인", "당일 리포트 없음"),
+      })),
+    });
     assert.deepEqual(nextSnapshots.map(withoutNow), pythonSnapshots.map(withoutNow));
 
     const [korean, exactCode, english, wildcard, noResults, empty, selectedLater, limited, injection, validSearch] = nextSnapshots;
@@ -142,6 +150,8 @@ print(json.dumps(snapshots, ensure_ascii=False, separators=(",", ":")))
     assert.equal(dailyPreferred.market_source, "stored_toss_stock_universe");
     assert.equal(dailyPreferred.market_reference_date, "2026-10-08");
     assert.equal(dailyPreferred.has_selected_date_report, true);
+    assert.match(dailyPreferred.display_status, /^선택일 저장 리포트 있음/);
+    assert.match(korean.items.find((item) => item.stock_code === "000003").display_status, /^선택일 리포트 구성 미확인/);
     assert.equal(dailyPreferred.has_selected_date_toss, true);
     assert.equal(dailyPreferred.has_news_observation, true);
     assert.equal(korean.items.find((item) => item.stock_code === "000003").market_reference_date, "2026-10-06");

@@ -11,6 +11,7 @@ from datetime import date, datetime
 from pathlib import Path
 from typing import Iterator
 from uuid import uuid4
+from zoneinfo import ZoneInfo
 
 from stock_monitor.db.schema import (
     SCHEMA_VERSION,
@@ -52,8 +53,9 @@ from stock_monitor.models import (
     TossPriorityQuoteBaseline,
     TossStockUniverseEntry,
     WorkerState,
+    collapse_whitespace,
 )
-from stock_monitor.summary import build_daily_summaries
+from stock_monitor.summary import build_daily_summary_groups
 
 
 SQLITE_READ_CACHE_SIZE_PAGES = -32768
@@ -762,12 +764,27 @@ class StockMonitorRepository:
     def rebuild_daily_summaries(self, business_date: date) -> list[DailyStockSummary]:
         with self.connect() as connection, connection:
             connection.execute("BEGIN IMMEDIATE")
+            date_key = business_date.isoformat()
             reports = self._list_reports_for_business_date(connection, business_date)
-            summaries = build_daily_summaries(reports, timezone=self.timezone)
-            connection.execute(
-                "DELETE FROM daily_stock_summaries WHERE business_date = ?",
-                (business_date.isoformat(),),
-            )
+            published_at = datetime.now(ZoneInfo(self.timezone))
+            groups = build_daily_summary_groups(reports, generated_at=published_at)
+            summaries = [summary for summary, _ in groups]
+            previous_generation = connection.execute(
+                "SELECT 1 FROM report_membership_days WHERE business_date = ?", (date_key,)
+            ).fetchone()
+            if not reports or previous_generation is None:
+                previous_summaries = self._list_daily_summaries(connection, business_date)
+                current_counts = {
+                    self._report_summary_group_key(summary): summary.mention_count
+                    for summary in summaries
+                }
+                # Keep older aggregates when the surviving raw rows cannot cover a stored group.
+                if any(
+                    current_counts.get(self._report_summary_group_key(summary), 0) < summary.mention_count
+                    for summary in previous_summaries
+                ):
+                    return previous_summaries
+            connection.execute("DELETE FROM daily_stock_summaries WHERE business_date = ?", (date_key,))
             connection.executemany(
                 """
                 INSERT INTO daily_stock_summaries (
@@ -797,28 +814,63 @@ class StockMonitorRepository:
                     for summary in summaries
                 ],
             )
+            connection.execute("DELETE FROM report_membership_days WHERE business_date = ?", (date_key,))
+            connection.execute(
+                "INSERT INTO report_membership_days (business_date, generated_at) VALUES (?, ?)",
+                (date_key, published_at.isoformat()),
+            )
+            members = []
+            for summary, group in groups:
+                for report in group:
+                    if report.stock_code:
+                        method = "direct_code"
+                    elif summary.stock_code:
+                        method = "same_day_exact_name"
+                    else:
+                        method = "unlinked"
+                    members.append((date_key, report.identity_key, summary.stock_code, summary.stock_name, method))
+            connection.executemany(
+                """
+                INSERT INTO report_membership_members (
+                    business_date, identity_key, stock_code, stock_name, match_method
+                ) VALUES (?, ?, ?, ?, ?)
+                """,
+                members,
+            )
         return summaries
+
+    @staticmethod
+    def _report_summary_group_key(summary: DailyStockSummary) -> tuple[str, str]:
+        if summary.stock_code:
+            return "code", summary.stock_code
+        return "name", collapse_whitespace(summary.stock_name)
 
     def list_daily_summaries(self, business_date: date) -> list[DailyStockSummary]:
         with self.connect() as connection:
-            rows = connection.execute(
-                """
-                SELECT
-                    business_date,
-                    stock_name,
-                    stock_code,
-                    mention_count,
-                    broker_display,
-                    target_price_min,
-                    target_price_max,
-                    dominant_opinion,
-                    generated_at
-                FROM daily_stock_summaries
-                WHERE business_date = ?
-                ORDER BY mention_count DESC, stock_name ASC
-                """,
-                (business_date.isoformat(),),
-            ).fetchall()
+            return self._list_daily_summaries(connection, business_date)
+
+    @staticmethod
+    def _list_daily_summaries(
+        connection: sqlite3.Connection, business_date: date
+    ) -> list[DailyStockSummary]:
+        rows = connection.execute(
+            """
+            SELECT
+                business_date,
+                stock_name,
+                stock_code,
+                mention_count,
+                broker_display,
+                target_price_min,
+                target_price_max,
+                dominant_opinion,
+                generated_at
+            FROM daily_stock_summaries
+            WHERE business_date = ?
+            ORDER BY mention_count DESC, stock_name ASC
+            """,
+            (business_date.isoformat(),),
+        ).fetchall()
         return [
             DailyStockSummary(
                 business_date=date.fromisoformat(row["business_date"]),

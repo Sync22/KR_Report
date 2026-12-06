@@ -427,7 +427,22 @@ test("candidate evidence preserves stored cohort order and drives latest-date-on
     });
     assert.equal(python.status, 0, python.stderr || python.error?.message || "Python candidate DTO comparison failed");
     const pythonSnapshots = JSON.parse(python.stdout);
-    const withoutNow = ({ now: _now, ...snapshot }) => snapshot;
+    const withoutNow = ({ now: _now, ...snapshot }) => ({
+      ...snapshot,
+      rows: snapshot.rows.map(({ report_evidence: evidence, ...row }) => {
+        if (!evidence) return row;
+        assert.equal(evidence.status, "legacy_unverified");
+        assert.equal(evidence.summary_count, row.report_summary.report_count);
+        assert.equal(evidence.stored_count, evidence.summary_count);
+        assert.equal(row.missing_information[0], evidence.message);
+        assert.equal(row.evidence_layers.gap[0], evidence.message);
+        return {
+          ...row,
+          missing_information: row.missing_information.slice(1),
+          evidence_layers: { ...row.evidence_layers, gap: row.evidence_layers.gap.slice(1) },
+        };
+      }),
+    });
     assert.deepEqual(withoutNow(directRegular), withoutNow(pythonSnapshots[0]));
     assert.deepEqual(withoutNow(directFallback), withoutNow(pythonSnapshots[1]));
     assert.deepEqual(withoutNow(regularRoute), withoutNow(pythonSnapshots[2]));
@@ -482,8 +497,40 @@ test("candidate evidence preserves stored cohort order and drives latest-date-on
     assert.equal(service.parseCandidateEvidenceLimit("999"), 20);
 
     const writable = new DatabaseSync(databasePath);
-    writable.exec("BEGIN IMMEDIATE; ROLLBACK");
-    writable.close();
+    writable.exec(`
+      BEGIN IMMEDIATE;
+      CREATE TABLE report_membership_days (business_date TEXT PRIMARY KEY, generated_at TEXT);
+      CREATE TABLE report_membership_legacy_boundary (singleton INTEGER PRIMARY KEY, last_report_id INTEGER);
+      INSERT INTO report_membership_legacy_boundary SELECT 1, COALESCE(MAX(rowid), 0) FROM reports;
+      CREATE TABLE report_membership_members (business_date TEXT, identity_key TEXT, stock_code TEXT);
+      INSERT INTO report_membership_days VALUES ('2026-10-12', '2026-10-12T20:00:00+09:00');
+      INSERT INTO report_membership_members
+        SELECT business_date, identity_key, stock_code FROM reports WHERE business_date = '2026-10-12';
+      UPDATE reports SET stock_code = NULL WHERE identity_key = 'a-2';
+      INSERT INTO reports (
+        business_date, identity_key, stock_code, stock_name, title, broker_name, published_at, collected_at, target_price_value
+      ) VALUES ('2026-10-12', 'pending', '000001', '삼성전자', '미게시 제목', '다른 회사', '2026-10-12T21:01:00+09:00',
+                '2026-10-12T21:05:00+09:00', 500000);
+      COMMIT;
+    `);
+    try {
+      const canonical = service.buildCandidateEvidenceSnapshotFromDatabase(writable, "2026-10-12", 8, new Date("2026-10-12T12:10:00Z"));
+      assert.deepEqual(canonical.rows.map((row) => row.stock_code), directRegular.rows.map((row) => row.stock_code));
+      const member = canonical.rows.find((row) => row.stock_code === "000001");
+      assert.equal(member.report_evidence.status, "published");
+      assert.equal(member.report_evidence.stored_count, 2);
+      assert.equal(member.report_intensity.five_business_day_report_count, 4);
+      assert.ok(!JSON.stringify(member.research_focus).includes("미게시 제목"));
+      writable.exec("DELETE FROM reports WHERE identity_key = 'a-2'");
+      const incomplete = service.buildCandidateEvidenceSnapshotFromDatabase(writable, "2026-10-12", 8, new Date("2026-10-12T12:10:00Z"))
+        .rows.find((row) => row.stock_code === "000001");
+      assert.equal(incomplete.report_evidence.status, "incomplete");
+      assert.equal(incomplete.report_evidence.stored_count, 1);
+      assert.equal(incomplete.report_evidence.summary_count, 2);
+      assert.equal(incomplete.target_price_revision.available, false);
+    } finally {
+      writable.close();
+    }
   } finally {
     if (previousDatabasePath === undefined) delete process.env.STOCK_MONITOR_DB_PATH;
     else process.env.STOCK_MONITOR_DB_PATH = previousDatabasePath;

@@ -332,7 +332,7 @@ print(json.dumps({"ready": ready, "preparation_elapsed_ms": (perf_counter() - st
       encoding: "utf8",
     });
     if (python.status !== 0) throw new Error(python.error?.message ?? python.stderr);
-    return JSON.parse(python.stdout);
+    return { ...JSON.parse(python.stdout), stderr: python.stderr };
   };
   const recordCloseReady = (ledgerPath, token) => {
     const python = spawnSync("python", ["-c", `
@@ -390,7 +390,7 @@ repository.enable_wal_mode()
       insert.run(4, closeAt, "toss-market-context", "capture", "partial", date,
         "candidate_capture_token=empty-capture-2; candidate_targets=0; candidate_missing=0; candidate_field_receipts={}");
       const initialReady = recordInitialReady(ledger, token);
-      assert.ok(initialReady.ready);
+      assert.ok(initialReady.ready, initialReady.stderr);
       const initialReadyDetail = JSON.parse(initialReady.ready.detail);
       assert.match(initialReadyDetail.initial_input_proof.sha256, /^[a-f0-9]{64}$/);
       if (process.env.STOCK_MONITOR_TEST_DIAGNOSTICS === "1") {

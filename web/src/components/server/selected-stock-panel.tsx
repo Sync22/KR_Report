@@ -136,19 +136,19 @@ export default async function SelectedStockPanel({
             {selectedCandidate ? <>
               <p>상태 · {selectedCandidate.observation_priority} · {selectedCandidate.news_observation_badge.display_label || "저장 뉴스 없음"}</p>
               <p>해석 · {selectedCandidate.why_notable.join(" · ") || "저장 리포트 기준 후보"}</p>
-              <p>리포트 근거 · 리포트 {reports.length}건 · {selectedCandidate.target_price_revision?.direction_label ?? "목표가 변경 참고 없음"}</p>
             </> : <p>상태 · 선택일 저장 종목의 리포트 상세</p>}
             <p>뉴스 근거 · {stock.news_observation_detail.connection_label ?? stock.news_observation_detail.display_label} · {stock.news_observation_detail.connection_reason ?? stock.news_observation_detail.reason}</p>
             <p>저장 기준 · {referenceLabel}</p>
             <a className="market-context-link" href={`/daily/${date}/main#toss-market-refresh`}>당일 시장 · 수급 보기</a>
           </div>
         </section>
-        <section className="selected-stock-reports" aria-label="선택 종목 리포트">
-          <div className="section-header"><h3>선택 종목 리포트</h3><span>전체 {reports.length}건</span></div>
+        <section className="selected-stock-reports" aria-label="선택 종목 저장 리포트">
+          <div className="section-header"><h3>선택 종목 저장 리포트</h3>{reports.length || stock.report_evidence.status === "published" ? <span>{reports.length}건</span> : null}</div>
+          {reports.length && stock.report_evidence.message ? <p className="data-note">{stock.report_evidence.message}</p> : null}
           {reports.length ? <ul className="selected-stock-report-list">{reports.map((report, index) => <li key={`${report.published_at}-${index}`}>
             <h4>{report.title_display}</h4>
             <p>{report.broker_name || "증권사 자료 없음"} · {report.published_at.replace("T", " ").slice(0, 16)} · {report.target_price_display || "자료 없음"} · {report.opinion_display || "자료 없음"}</p>
-          </li>)}</ul> : <Message>{stock.report_empty_state ?? "선택 날짜에 등록된 리포트가 없습니다."}</Message>}
+          </li>)}</ul> : <Message>{stock.report_empty_state ?? "선택일 저장 리포트가 없습니다."}</Message>}
         </section>
       </div>
       <details className="data-section selected-stock-history">

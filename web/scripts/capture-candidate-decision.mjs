@@ -135,8 +135,8 @@ export function openCandidateDecisionSnapshot(databasePath, { requireWal = true 
     db.prepare("SELECT 1 AS present FROM sqlite_schema WHERE type = 'table' LIMIT 1").get();
     const journalMode = String(db.prepare("PRAGMA journal_mode").get().journal_mode).toLowerCase();
     if (requireWal && journalMode !== "wal") throw new Error("Candidate capture requires the development database in WAL mode");
-    if (db.prepare("PRAGMA user_version").get().user_version !== 13) {
-      throw new Error("Candidate capture requires SQLite schema 13");
+    if (![13, 14].includes(db.prepare("PRAGMA user_version").get().user_version)) {
+      throw new Error("Candidate capture requires SQLite schema 13 or 14");
     }
     return { db, capturedAt: new Date().toISOString() };
   } catch (error) {
