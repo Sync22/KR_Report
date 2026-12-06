@@ -276,7 +276,9 @@ export default function MainTop2Client({ businessDate, briefingHeadline, marketA
       </header>
       {marketAtGlance}
       <div className="candidate-ledger-wrap">
-        <p className="candidate-ledger-kicker">우선 확인 / 저장 후보 근거 원장</p>
+        <p className="candidate-ledger-kicker">우선 확인 / 저장 후보 근거 원장
+          {marketReferences.some(({ market_reference }) => compactMarketDateTime(market_reference?.fetched_at)) ? " · 저장 시각 한국시간" : null}
+        </p>
         <div className="table-wrap candidate-ledger-wrap-table">
           <table className="candidate-ledger" aria-label="Main Top2 저장 후보 근거 원장">
             <thead><tr><th scope="col">순서</th><th scope="col">종목</th><th scope="col">관찰 이유</th><th scope="col">저장 뉴스</th><th scope="col">Toss 저장값</th><th scope="col">확인 공백</th></tr></thead>
@@ -310,11 +312,11 @@ export default function MainTop2Client({ businessDate, briefingHeadline, marketA
             </td>
             <td className="candidate-ledger-news" data-label="저장 뉴스"><strong>{newsLabel}</strong><small>{newsCounts}</small></td>
             <td data-label="Toss 저장값" title={marketReference
-              ? `Toss 선택일 저장 ${savedPrice ?? "가격 없음"} · 기준 ${marketReference.business_date} · ${storedTime ? storedTime + " KST 저장" : "저장 시각 없음"} · 등락 ${percent(marketReference.change_percent)}`
+              ? `Toss 선택일 저장 ${savedPrice ?? "가격 없음"} · 기준 ${marketReference.business_date} · ${storedTime ? storedTime + " 저장 (한국시간)" : "저장 시각 없음"} · 등락 ${percent(marketReference.change_percent)}`
               : `Toss 선택일 저장값 없음 · 기준일 ${businessDate}`}>
               {savedPrice ? <strong>{savedPrice}</strong> : <span className="candidate-ledger-secondary">{marketReference ? "저장 가격 없음" : "저장값 없음"}</span>}
               <small>기준일 {marketReference?.business_date ?? businessDate}{marketReference ? <>{" · "}{storedTime
-                ? <time dateTime={marketReference.fetched_at}>{storedTime} KST 저장</time>
+                ? <time dateTime={marketReference.fetched_at}>{storedTime} 저장</time>
                 : "저장 시각 없음"}</> : null}</small>
             </td>
             <td className="candidate-ledger-gap-cell" data-label="확인 공백">

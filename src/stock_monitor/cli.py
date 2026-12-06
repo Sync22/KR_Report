@@ -155,6 +155,7 @@ from stock_monitor.notify.control import (
 from stock_monitor.notify.delivery_lock import delivery_lock
 from stock_monitor.notify.formatter import (
     format_daily_briefing_messages,
+    format_report_opening_messages,
     format_daily_summary_message,
     format_daily_summary_messages,
     format_intraday_market_briefing_message,
@@ -23970,6 +23971,7 @@ def _build_market_briefing_message(
     naver_quote_fetcher: Callable[..., StockQuoteSnapshot] | None = None,
     candidate_stock_codes: tuple[str, ...] | None = None,
     layout: str = "default",
+    scheduled_at: datetime | None = None,
 ) -> str:
     summaries = repository.list_daily_summaries(business_date)
     if not summaries:
@@ -24005,6 +24007,7 @@ def _build_market_briefing_message(
             include_live_candidate_quotes=True,
             naver_quote_fetcher=naver_quote_fetcher,
             timeout_seconds=config.telegram_timeout_seconds,
+            show_timezone=scheduled_at is None,
         )
         if include_live_candidate_quotes
         else []
@@ -24014,6 +24017,48 @@ def _build_market_briefing_message(
         business_date,
         stock_codes=[str(row.get("stock_code") or "").strip() for row in candidate_rows],
     )
+    toss_quote_lines = _build_market_briefing_toss_priority_quote_lines(
+        effective_toss_context,
+        candidate_rows=candidate_rows,
+        business_date=business_date,
+        show_timezone=scheduled_at is None,
+    )
+    market_reference_lines, stored_turnover_reference_lines, flow_reference_lines = [], [], []
+    if scheduled_at is None or slot != "lunch":
+        market_reference_lines = _build_daily_briefing_market_reference_lines(repository, business_date)
+        stored_turnover_reference_lines = _build_market_briefing_turnover_lines(repository, business_date)
+        flow_reference_lines = _build_daily_briefing_flow_reference_lines(
+            repository,
+            business_date,
+            summaries=summaries,
+            stock_limit=limit,
+            priority_stock_codes=tuple(str(row.get("stock_code") or "").strip() for row in candidate_rows),
+        )
+    live_first_slot = layout != "realtime-first" and slot in {"lunch", "preclose"}
+    if scheduled_at is not None:
+        local_time = _market_briefing_datetime_kst(scheduled_at)
+        assert local_time is not None
+        header = f"{MARKET_BRIEFING_SLOT_LABELS[slot]} · {local_time.strftime('%y.%m.%d %H:%M')} · KST"
+        live_lines = _build_market_briefing_live_toss_market_context_lines(
+            effective_toss_context, business_date=business_date, market_first=True, show_timezone=False,
+            require_market_snapshot=slot == "lunch",
+        )
+        sections = [
+            [header],
+            live_lines,
+            [f"당일 누적 리포트 {report_count}건 / {len(summaries)}종목"],
+            priority_lines or toss_quote_lines,
+            ["후보 뉴스", *news_observation_lines[1:]] if news_observation_lines else [],
+        ]
+        if slot != "lunch":
+            previous_close = [*market_reference_lines, *flow_reference_lines, *stored_turnover_reference_lines]
+            sections.append(
+                ["저장 종가·수급 참고", *previous_close] if previous_close else ["저장 종가·수급 참고 없음"]
+            )
+        message = "\n\n".join("\n".join(section) for section in sections if section)
+        _ensure_market_briefing_message_public_safe(message)
+        return message
+
     source_freshness_lines = _build_market_briefing_source_freshness_lines(
         repository,
         business_date,
@@ -24022,25 +24067,10 @@ def _build_market_briefing_message(
         summaries=summaries,
         priority_stock_codes=tuple(str(row.get("stock_code") or "").strip() for row in candidate_rows),
     )
-    toss_quote_lines = _build_market_briefing_toss_priority_quote_lines(
-        effective_toss_context,
-        candidate_rows=candidate_rows,
-        business_date=business_date,
-    )
-    market_reference_lines = _build_daily_briefing_market_reference_lines(repository, business_date)
-    stored_turnover_reference_lines = _build_market_briefing_turnover_lines(repository, business_date)
-    live_first_slot = layout != "realtime-first" and slot in {"lunch", "preclose"}
     turnover_reference_lines = [
         *stored_turnover_reference_lines,
         *([] if live_first_slot else _build_market_briefing_toss_market_context_lines(effective_toss_context)),
     ]
-    flow_reference_lines = _build_daily_briefing_flow_reference_lines(
-        repository,
-        business_date,
-        summaries=summaries,
-        stock_limit=limit,
-        priority_stock_codes=tuple(str(row.get("stock_code") or "").strip() for row in candidate_rows),
-    )
     notable_lines = _build_market_briefing_notable_lines(summaries, limit=limit)
     check_point_lines = _build_market_briefing_check_point_lines(repository, business_date)
     if layout == "realtime-first":
@@ -24343,6 +24373,7 @@ def _build_market_briefing_priority_candidate_lines(
     include_live_candidate_quotes: bool,
     naver_quote_fetcher: Callable[..., StockQuoteSnapshot] | None,
     timeout_seconds: float,
+    show_timezone: bool = True,
 ) -> list[str]:
     if not candidate_rows:
         return []
@@ -24393,7 +24424,7 @@ def _build_market_briefing_priority_candidate_lines(
             else:
                 quote_time_kst = _market_briefing_datetime_kst(quote.trade_time)
                 if quote_time_kst is not None and quote_time_kst.date() == business_date:
-                    lines.append(f"- Naver 시세 참고: {_format_market_briefing_naver_quote(quote)}")
+                    lines.append(f"- Naver 시세 참고: {_format_market_briefing_naver_quote(quote, show_timezone=show_timezone)}")
 
         badge = row.get("news_observation_badge") if isinstance(row.get("news_observation_badge"), dict) else {}
         news_label = str(badge.get("display_label") or badge.get("connection_label") or "뉴스 근거 수집 전").strip()
@@ -24402,7 +24433,7 @@ def _build_market_briefing_priority_candidate_lines(
 
         if has_current_toss_quote:
             checked_at = _market_briefing_toss_checked_time(
-                toss_quote.get("timestamp") or toss_payload.get("fetched_at")
+                toss_quote.get("timestamp") or toss_payload.get("fetched_at"), show_timezone=show_timezone,
             )
             line = f"- Toss 현재가: {toss_price:,}원"
             if checked_at:
@@ -24414,7 +24445,9 @@ def _build_market_briefing_priority_candidate_lines(
             baseline_price = _safe_optional_int(toss_baseline.get("last_price"))
             if baseline_price is not None:
                 baseline_time = str(toss_baseline.get("baseline_time") or "20:00")
-                stored_at = _market_briefing_toss_checked_time(toss_baseline.get("reference_time"))
+                stored_at = _market_briefing_toss_checked_time(
+                    toss_baseline.get("reference_time"), show_timezone=show_timezone,
+                )
                 line = f"- Toss {baseline_time} 기준: {baseline_price:,}원"
                 if stored_at:
                     line += f" · 저장 {stored_at}"
@@ -24422,12 +24455,12 @@ def _build_market_briefing_priority_candidate_lines(
     return lines
 
 
-def _format_market_briefing_naver_quote(quote: StockQuoteSnapshot) -> str:
+def _format_market_briefing_naver_quote(quote: StockQuoteSnapshot, *, show_timezone: bool = True) -> str:
     price = f"{quote.current_price:,}원" if quote.current_price is not None else "현재가 확인 불가"
     change = _format_signed_percent(quote.prev_change_rate)
     turnover = _format_krx_flow_amount(quote.trade_amount) if quote.trade_amount is not None else "거래대금 확인 불가"
     status = _market_briefing_naver_market_status(quote.market_status)
-    checked_at = _market_briefing_toss_checked_time(quote.trade_time) if quote.trade_time else None
+    checked_at = _market_briefing_toss_checked_time(quote.trade_time, show_timezone=show_timezone)
     parts = [price]
     if change:
         parts.append(change)
@@ -24502,6 +24535,7 @@ def _build_market_briefing_toss_priority_quote_lines(
     *,
     candidate_rows: list[dict[str, object]],
     business_date: date,
+    show_timezone: bool = True,
 ) -> list[str]:
     payload = toss_context.get("payload") if isinstance(toss_context.get("payload"), dict) else {}
     if payload.get("live_fetch") is not True:
@@ -24536,7 +24570,9 @@ def _build_market_briefing_toss_priority_quote_lines(
             if last_price is None:
                 continue
             stock_name = str(names_by_symbol.get(symbol) or symbol)
-            checked_at = _market_briefing_toss_checked_time(quote.get("timestamp") or fetched_at)
+            checked_at = _market_briefing_toss_checked_time(
+                quote.get("timestamp") or fetched_at, show_timezone=show_timezone,
+            )
             line = f"- {stock_name} {last_price:,}원"
             if checked_at:
                 line += f" · 조회 {checked_at}"
@@ -24554,7 +24590,9 @@ def _build_market_briefing_toss_priority_quote_lines(
             continue
         stock_name = str(row.get("stock_name") or row.get("stock_code") or "-")
         baseline_time = str(baseline.get("baseline_time") or "20:00")
-        stored_at = _market_briefing_toss_checked_time(baseline.get("reference_time"))
+        stored_at = _market_briefing_toss_checked_time(
+            baseline.get("reference_time"), show_timezone=show_timezone,
+        )
         line = f"- {stock_name} Toss {baseline_time} 기준: {last_price:,}원"
         if stored_at:
             line += f" · 저장 {stored_at}"
@@ -24596,11 +24634,11 @@ def _build_market_briefing_toss_priority_investor_trading_lines(
     return lines if len(lines) > 1 else []
 
 
-def _market_briefing_toss_checked_time(value: object) -> str | None:
+def _market_briefing_toss_checked_time(value: object, *, show_timezone: bool = True) -> str | None:
     timestamp = _market_briefing_datetime_kst(value)
     if timestamp is None:
         return None
-    return timestamp.strftime("%y.%m.%d %H:%M KST")
+    return timestamp.strftime("%y.%m.%d %H:%M") + (" KST" if show_timezone else "")
 
 
 def _market_briefing_datetime_kst(value: object) -> datetime | None:
@@ -24649,6 +24687,9 @@ def _build_market_briefing_live_toss_market_context_lines(
     toss_context: dict[str, object],
     *,
     business_date: date,
+    market_first: bool = False,
+    show_timezone: bool = True,
+    require_market_snapshot: bool = False,
 ) -> list[str]:
     payload = toss_context.get("market_context") if isinstance(toss_context.get("market_context"), dict) else {}
     cache_status = str(payload.get("cache") or "").strip().lower()
@@ -24683,16 +24724,30 @@ def _build_market_briefing_live_toss_market_context_lines(
             reason = "Toss 조회/랭킹 기준일 불일치"
         else:
             reason = "당일 기준 데이터 없음"
+        if require_market_snapshot:
+            return [f"확인된 당일 지수·수급 없음 ({reason})"]
         return ["당일 실시간 Toss 시장 참고", f"- 당일 실시간 시장 데이터 확인 불가 ({reason})"]
 
-    ranked_at = _market_briefing_toss_timestamp(payload.get("ranked_at"))
-    fetched_at = _market_briefing_toss_timestamp(payload.get("fetched_at"))
+    ranked_at = _market_briefing_toss_checked_time(payload.get("ranked_at"), show_timezone=show_timezone)
+    fetched_at = _market_briefing_toss_checked_time(payload.get("fetched_at"), show_timezone=show_timezone)
     timestamp_parts = []
     if ranked_at:
         timestamp_parts.append(f"랭킹 기준 {ranked_at}")
     if fetched_at:
         timestamp_parts.append(f"조회 {fetched_at}")
     timestamp = " · ".join(timestamp_parts) or "기준 시각 확인 불가"
+    if market_first:
+        market_lines, overlap_lines, ranking_lines, has_market_data = (
+            _build_market_briefing_toss_market_context_sections(toss_context)
+        )
+        if require_market_snapshot and not has_market_data:
+            return ["확인된 당일 지수·수급 없음"]
+        return [
+            f"Toss 장중 참고 · {timestamp}",
+            *market_lines,
+            *ranking_lines,
+            *(overlap_lines if payload.get("priority_overlap_symbols") else []),
+        ]
     return [
         f"당일 실시간 Toss 시장 참고 · {timestamp}",
         *_build_market_briefing_toss_market_context_lines(toss_context),
@@ -24701,10 +24756,10 @@ def _build_market_briefing_live_toss_market_context_lines(
 
 def _build_market_briefing_toss_market_context_sections(
     toss_context: dict[str, object],
-) -> tuple[list[str], list[str], list[str]]:
+) -> tuple[list[str], list[str], list[str], bool]:
     payload = toss_context.get("market_context") if isinstance(toss_context.get("market_context"), dict) else {}
     if payload.get("live_fetch") is not True:
-        return [], [], []
+        return [], [], [], False
     names_by_symbol = toss_context.get("names_by_symbol") if isinstance(toss_context.get("names_by_symbol"), dict) else {}
     rankings = payload.get("rankings") if isinstance(payload.get("rankings"), list) else []
     market_prices = payload.get("market_prices") if isinstance(payload.get("market_prices"), list) else []
@@ -24771,6 +24826,7 @@ def _build_market_briefing_toss_market_context_sections(
     if index_display:
         market_lines.append(f"- 당일 지수: {index_display}")
 
+    has_market_data = bool(index_display)
     investor_flow = payload.get("investor_flow") if isinstance(payload.get("investor_flow"), dict) else {}
     for market in ("KOSPI", "KOSDAQ"):
         record = investor_flow.get(market)
@@ -24787,9 +24843,10 @@ def _build_market_briefing_toss_market_context_sections(
             if buy is None or sell is None:
                 continue
             fragments.append(f"{label} {_format_flow_reference_amount(buy - sell)}")
+        has_market_data = has_market_data or bool(fragments)
         market_lines.append(f"- {market}: {' · '.join(fragments) if fragments else '집계값 확인 필요'}")
     market_lines.append("- 당일 시장 수급 잠정")
-    return market_lines, overlap_lines, ranking_lines
+    return market_lines, overlap_lines, ranking_lines, has_market_data
 
 
 def _format_market_index_price(item: dict[str, object], changes: dict[str, object]) -> str:
@@ -24805,7 +24862,7 @@ def _format_market_index_price(item: dict[str, object], changes: dict[str, objec
 
 
 def _build_market_briefing_toss_market_context_lines(toss_context: dict[str, object]) -> list[str]:
-    market_lines, overlap_lines, ranking_lines = _build_market_briefing_toss_market_context_sections(toss_context)
+    market_lines, overlap_lines, ranking_lines, _ = _build_market_briefing_toss_market_context_sections(toss_context)
     return [*ranking_lines, *overlap_lines, *market_lines]
 
 
@@ -25338,6 +25395,7 @@ def _run_scheduled_market_briefing_slot(
         slot=slot,
         include_live_candidate_quotes=True,
         candidate_stock_codes=candidate_stock_codes or None,
+        scheduled_at=now,
     )
     if dry_run:
         print(message)
@@ -25407,38 +25465,58 @@ def _run_send_test_notification(
         _effective_bool_setting(config, repository, "daily_summary_require_target_price")
         and not include_no_target_price
     )
-    summaries = _filter_daily_summaries(
+    eligible_summaries = _filter_daily_summaries(
         summaries,
         min_mentions=effective_min_mentions,
         require_target_price=require_target_price,
     )
     effective_limit = limit
     if is_briefing and briefing_date != local_today:
-        quotes_by_stock_code = _fill_daily_summary_quote_metadata_fallbacks(repository, summaries, {})
+        quotes_by_stock_code = _fill_daily_summary_quote_metadata_fallbacks(repository, eligible_summaries, {})
     else:
-        quotes_by_stock_code = _fetch_daily_summary_quotes_by_stock_code(config, summaries, repository=repository)
+        quotes_by_stock_code = _fetch_daily_summary_quotes_by_stock_code(config, eligible_summaries, repository=repository)
     if custom_message:
         messages = [custom_message]
     elif notification_format == "briefing":
         assert briefing_date is not None
-        messages = format_daily_briefing_messages(
-            business_date,
-            summaries,
-            briefing_date=briefing_date,
-            quotes_by_stock_code=quotes_by_stock_code,
-            max_items=effective_limit or 5,
+        briefing_args = dict(
+            briefing_date=briefing_date, quotes_by_stock_code=quotes_by_stock_code, max_items=effective_limit or 5,
         )
+        opening_args = dict(
+            **briefing_args, total_report_count=sum(summary.mention_count for summary in summaries),
+            total_stock_count=len(summaries),
+        )
+        messages = format_report_opening_messages(business_date, eligible_summaries, **opening_args)
+        if not dry_run and not already_sent and delivery_channel == PRODUCTION_DELIVERY_CHANNEL:
+            unfinished_signatures = repository.list_unfinished_daily_summary_signatures(business_date, delivery_channel)
+            if unfinished_signatures and _daily_summary_delivery_signature(
+                business_date, channel=delivery_channel, effective_min_mentions=effective_min_mentions,
+                require_target_price=require_target_price, messages=messages,
+            ) not in unfinished_signatures:
+                # Reuse a previous rendering only when it exactly matches an unfinished run.
+                for formatter, arguments in (
+                    (format_report_opening_messages, {**opening_args, "group_quote_timezone": False}),
+                    (format_daily_briefing_messages, briefing_args),
+                ):
+                    prior_messages = formatter(business_date, eligible_summaries, **arguments)
+                    prior_signature = _daily_summary_delivery_signature(
+                        business_date, channel=delivery_channel, effective_min_mentions=effective_min_mentions,
+                        require_target_price=require_target_price, messages=prior_messages,
+                    )
+                    if prior_signature in unfinished_signatures:
+                        messages = prior_messages
+                        break
     elif effective_limit is None:
         messages = format_daily_summary_messages(
             business_date,
-            summaries,
+            eligible_summaries,
             quotes_by_stock_code=quotes_by_stock_code,
         )
     else:
         messages = [
             format_daily_summary_message(
                 business_date,
-                summaries,
+                eligible_summaries,
                 offset=0,
                 limit=effective_limit,
                 quotes_by_stock_code=quotes_by_stock_code,
@@ -25527,7 +25605,7 @@ def _run_send_test_notification(
     )
     if custom_message is None and delivery_channel == PRODUCTION_DELIVERY_CHANNEL:
         state_path = config.telegram_control_state_path
-        delivered_count = len(summaries) if effective_limit is None else min(len(summaries), effective_limit)
+        delivered_count = len(eligible_summaries) if effective_limit is None else min(len(eligible_summaries), effective_limit)
         with control_state_lock(state_path):
             state = load_control_state(state_path)
             state.set_delivered_for(business_date, delivered_count)
@@ -25541,7 +25619,7 @@ def _run_send_test_notification(
             business_date=business_date,
             detail=(
                 f"source={'scheduled' if delivery_channel == PRODUCTION_DELIVERY_CHANNEL else 'manual_test'}; "
-                f"{delivery_channel}; messages={len(messages)}; summaries={len(summaries)}; "
+                f"{delivery_channel}; messages={len(messages)}; summaries={len(eligible_summaries)}; "
                 f"min_mentions={effective_min_mentions}; require_target_price={require_target_price}"
             ),
         )
@@ -45902,8 +45980,9 @@ def _run_scheduled_intraday_briefing_unlocked(
         quotes_by_stock_code=quotes_by_stock_code,
         offset=0,
         limit=default_limit,
+        compact=True,
     )
-    message = message.replace("\n다음, 전부, 처음", "")
+    message = message.removesuffix("\n다음, 전부, 처음")
     if dry_run:
         print(message)
         return len(batches)

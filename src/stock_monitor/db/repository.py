@@ -1333,6 +1333,18 @@ class StockMonitorRepository:
                     started_at=started_at,
                 )
 
+    def list_unfinished_daily_summary_signatures(self, business_date: date, channel: str) -> set[str]:
+        with self.connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT summary_signature FROM daily_summary_delivery_runs
+                WHERE business_date = ? AND channel = ?
+                  AND status IN ('pending', 'sending', 'failed', 'ambiguous')
+                """,
+                (business_date.isoformat(), channel),
+            ).fetchall()
+        return {row["summary_signature"] for row in rows}
+
     def list_pending_daily_summary_fragments(self, run_id: str) -> list[DailySummaryDeliveryFragment]:
         with self.connect() as connection:
             rows = connection.execute(

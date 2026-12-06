@@ -21,9 +21,9 @@ export default function UsOvernightIssues({ roundup }: { roundup: OvernightIssue
       <header className="us-overnight-header">
         <h2 id="us-overnight-heading">미국 야간 이슈</h2>
         {roundup.window ? <>
-          <p><time dateTime={roundup.window.closeAt}>{kst(roundup.window.closeAt)}</time> 국내장 마감 이후 · <time dateTime={roundup.window.openAt}>{kst(roundup.window.openAt)}</time> 개장 참고 (KST)</p>
-          <p>확인 기준 <time dateTime={roundup.window.asOf}>{kst(roundup.window.asOf)} KST</time>
-            {roundup.briefingAt ? <> · 브리핑 확인 <time dateTime={roundup.briefingAt}>{kst(roundup.briefingAt)} KST</time></> : null}
+          <p><time dateTime={roundup.window.closeAt}>{kst(roundup.window.closeAt)}</time> 국내장 마감 이후 · <time dateTime={roundup.window.openAt}>{kst(roundup.window.openAt)}</time> 개장 참고 · KST</p>
+          <p>확인 기준 <time dateTime={roundup.window.asOf}>{kst(roundup.window.asOf)}</time>
+            {roundup.briefingAt ? <> · 브리핑 확인 <time dateTime={roundup.briefingAt}>{kst(roundup.briefingAt)}</time></> : null}
           </p>
         </> : <p>선택일의 국내장 마감과 다음 개장 일정을 확인할 수 없습니다.</p>}
       </header>
@@ -34,7 +34,7 @@ export default function UsOvernightIssues({ roundup }: { roundup: OvernightIssue
             if (item.kind === "article") return <li key={item.sourceUrl} className="us-overnight-item">
               <div>
                 <div className="us-overnight-heading"><span>기업 보도</span><h3>{item.title}</h3></div>
-                <p className="us-overnight-meta"><time dateTime={item.publishedAt}>{kst(item.publishedAt)} KST</time> 보도 · <a href={item.sourceUrl}>공개 출처</a></p>
+                <p className="us-overnight-meta"><time dateTime={item.publishedAt}>{kst(item.publishedAt)}</time> 보도 · <a href={item.sourceUrl}>공개 출처</a></p>
                 <p className="us-overnight-fact">{item.summary}</p>
               </div>
               <p className="us-overnight-check"><strong>국내 개장 때 볼 점</strong>{item.check}</p>
@@ -48,7 +48,7 @@ export default function UsOvernightIssues({ roundup }: { roundup: OvernightIssue
                   <h3>{jobs ? `미국 ${Number(item.referenceMonth.slice(5))}월 고용` : `${item.company} 분기보고서 제출 지연 신고`}</h3>
                 </div>
                 <p className="us-overnight-meta">
-                  <time dateTime={item.publishedAt}>{kst(item.publishedAt, !jobs)} KST</time>
+                  <time dateTime={item.publishedAt}>{kst(item.publishedAt, !jobs)}</time>
                   {jobs ? " 발표" : " 접수 · 미 정규장 마감 뒤"}
                   {" · "}<a href={item.sourceUrl}>{jobs ? "BLS 원문" : "SEC 접수기록"}</a>
                   {!jobs ? <>{" · "}<a href={item.documentUrl}>신고서</a></> : null}

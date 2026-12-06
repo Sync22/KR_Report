@@ -350,7 +350,7 @@ def test_scheduled_intraday_report_briefing_omits_market_context_after_0930(tmp_
     assert result == 1
     assert "장중 신규 리포트" in sent_messages[0]
     assert "리포트 영업일 26.04.24" in sent_messages[0]
-    assert "최근 수집 26.04.24 09:32 KST" in sent_messages[0]
+    assert "최근 수집 26.04.24 09:32 · KST" in sent_messages[0]
     assert "recovery visible" in sent_messages[0]
     assert "목표가 92,000원" in sent_messages[0]
     assert "리포트 의견 매수" in sent_messages[0]
@@ -392,7 +392,7 @@ def test_market_briefing_toss_context_resolves_ranked_stock_names_from_metadata(
 
 
 def test_market_briefing_toss_context_hides_unclassified_top20_symbols() -> None:
-    _market_lines, _overlap_lines, ranking_lines = cli_module._build_market_briefing_toss_market_context_sections(
+    _market_lines, _overlap_lines, ranking_lines, _has_market_data = cli_module._build_market_briefing_toss_market_context_sections(
         {
             "market_context": {
                 "live_fetch": True,

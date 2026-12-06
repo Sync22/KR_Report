@@ -28,8 +28,8 @@ def _format_short_date(target: date) -> str:
     return target.strftime("%y.%m.%d")
 
 
-def _format_short_datetime(target: datetime) -> str:
-    return _as_kst(target).strftime("%y.%m.%d %H:%M KST")
+def _format_short_datetime(target: datetime, *, show_timezone: bool = True) -> str:
+    return _as_kst(target).strftime("%y.%m.%d %H:%M") + (" KST" if show_timezone else "")
 
 
 def _as_kst(target: datetime) -> datetime:
@@ -146,6 +146,8 @@ def _build_intraday_stock_blocks(
     collected_at: datetime,
     reports: list[Report],
     quotes_by_stock_code: dict[str, StockQuoteSnapshot] | None = None,
+    *,
+    compact: bool = False,
 ) -> list[list[str]]:
     grouped_reports = _group_reports_for_summary(reports)
 
@@ -158,7 +160,28 @@ def _build_intraday_stock_blocks(
             summary_quote = quotes_by_stock_code.get(summary.stock_code)
             if summary_quote and (summary_quote.trade_time is None or _as_kst(summary_quote.trade_time).date() != summary.business_date):
                 summary_quote = None
-        if len(group) == 1:
+        if compact:
+            lines = [
+                f"{_format_stock_name(summary.stock_name, summary.stock_code)} · {summary.mention_count}건"
+                f" · {_format_broker_display(summary)}"
+            ]
+            if group:
+                title = collapse_whitespace(max(group, key=lambda report: _as_kst(report.collected_at)).title)
+                if title:
+                    title = title if len(title) <= 120 else f"{title[:119]}…"
+                    lines.append(f"{'최근 수집 제목' if len(group) > 1 else '제목'} 「{title}」")
+            evidence = _report_evidence(
+                summary.target_price_min, summary.target_price_max, summary.dominant_opinion,
+            )
+            if evidence:
+                lines.append(evidence)
+            if summary_quote and summary_quote.current_price is not None and summary_quote.trade_time:
+                lines.append(
+                    f"Naver 현재가 참고 {summary_quote.current_price:,}원 · 시세 기준 "
+                    f"{_format_short_datetime(summary_quote.trade_time, show_timezone=False)}"
+                )
+            blocks.append(lines)
+        elif len(group) == 1:
             report = group[0]
             report_quote = None
             if report.stock_code and quotes_by_stock_code:
@@ -284,6 +307,95 @@ def format_daily_summary_messages(
         "\n\n".join([f"{header} ({index}/{len(pages)})", *page_blocks])
         for index, page_blocks in enumerate(pages, start=1)
     ]
+
+
+def format_report_opening_messages(
+    business_date: date,
+    summaries: list[DailyStockSummary],
+    *,
+    briefing_date: date,
+    total_report_count: int,
+    total_stock_count: int,
+    quotes_by_stock_code: dict[str, StockQuoteSnapshot] | None = None,
+    max_items: int = 5,
+    max_chars: int = 3000,
+    group_quote_timezone: bool = True,
+) -> list[str]:
+    heading = f"장전 리포트 · {_format_short_date(briefing_date)}"
+    basis = f"리포트 영업일 {_format_short_date(business_date)}"
+    if not total_report_count:
+        return [f"{heading}\n{basis} · 신규 리포트 없음"]
+
+    header = f"{heading}\n{basis} · {total_report_count}건 / {total_stock_count}종목"
+    visible = _sort_summaries(summaries)[:max_items]
+    current_quotes = {
+        code: quote for code, quote in (quotes_by_stock_code or {}).items()
+        if quote.current_price is not None and quote.trade_time and _as_kst(quote.trade_time).date() == briefing_date
+    }
+    grouped_timezone = group_quote_timezone and sum(summary.stock_code in current_quotes for summary in visible) > 1
+    if grouped_timezone:
+        header += " · KST"
+    sections = []
+    for summary in visible:
+        stock = _format_stock_name(summary.stock_name, summary.stock_code)
+        brokers = _format_broker_display(summary)
+        lines = [f"{stock} · 리포트 {summary.mention_count}건" + (f" · {brokers}" if brokers else "")]
+        evidence = _report_evidence(
+            summary.target_price_min, summary.target_price_max, summary.dominant_opinion,
+        )
+        if evidence:
+            lines.append(evidence)
+        quote = current_quotes.get(summary.stock_code or "")
+        if quote is not None:
+            lines.append(
+                f"Naver 현재가 참고 {quote.current_price:,}원 · 시세 기준 "
+                f"{_format_short_datetime(quote.trade_time, show_timezone=not grouped_timezone)}"
+            )
+        sections.append("\n".join(lines))
+
+    remaining = total_stock_count - len(visible)
+    if remaining:
+        remaining_reports = total_report_count - sum(summary.mention_count for summary in visible)
+        label = f"이 외 {remaining}종목 · {remaining_reports}건"
+        if not visible:
+            label = "표시 조건에 맞는 종목 없음"
+        url = f"https://report.kr-stock.site/daily/{business_date.isoformat()}/stocks?include_single=1"
+        sections.append(f"{label}\n종목별 리포트 {url}")
+
+    return _split_report_opening_sections(header, sections, max_chars=max_chars)
+
+
+def _report_evidence(min_target: int | None, max_target: int | None, opinion: str) -> str:
+    parts = []
+    if min_target is not None and max_target is not None:
+        parts.append(f"리포트 목표가 {_format_target_values(min_target, max_target)}")
+    if opinion in {"buy", "neutral", "sell"}:
+        parts.append(_format_opinion(opinion))
+    return " · ".join(parts)
+
+
+def _split_report_opening_sections(header: str, sections: list[str], *, max_chars: int) -> list[str]:
+    combined = "\n\n".join([header, *sections])
+    if len(combined) <= max_chars:
+        return [combined]
+
+    pages: list[str] = []
+    body = ""
+    # Leave room for a page number and keep normal stock blocks together.
+    capacity = max_chars - len(header) - len(f" ({len(combined)}/{len(combined)})") - 2
+    if capacity <= 0:
+        raise ValueError("max_chars is too small to retain the report opening header")
+    for section in sections:
+        for start in range(0, len(section), capacity):
+            block = section[start:start + capacity]
+            if body and len(body) + 2 + len(block) > capacity:
+                pages.append(body)
+                body = ""
+            body = f"{body}\n\n{block}" if body else block
+    if body:
+        pages.append(body)
+    heading, basis = header.split("\n", 1)
+    return [f"{heading} ({index}/{len(pages)})\n{basis}\n\n{page}" for index, page in enumerate(pages, 1)]
 
 
 def format_daily_briefing_messages(
@@ -439,17 +551,24 @@ def format_intraday_batch_message(
     quotes_by_stock_code: dict[str, StockQuoteSnapshot] | None = None,
     offset: int = 0,
     limit: int | None = None,
+    compact: bool = False,
 ) -> str:
     report_dates = ", ".join(_format_short_date(day) for day in sorted({report.business_date for report in reports}))
     lines = [
         f"장중 신규 리포트 ({len(reports)}건 | 리포트 영업일 {report_dates or '확인 불가'} | "
         f"최근 수집 {_format_short_datetime(collected_at)})"
     ]
+    if compact:
+        lines = [
+            f"장중 신규 리포트 · {len(reports)}건",
+            f"리포트 영업일 {report_dates or '확인 불가'} · 최근 수집 "
+            f"{_format_short_datetime(collected_at, show_timezone=False)} · KST",
+        ]
     if not reports:
         lines.append("- 신규 리포트 없음")
         return "\n".join(lines)
 
-    blocks = _build_intraday_stock_blocks(collected_at, reports, quotes_by_stock_code)
+    blocks = _build_intraday_stock_blocks(collected_at, reports, quotes_by_stock_code, compact=compact)
     visible_blocks = blocks[offset:] if limit is None else blocks[offset : offset + limit]
     if not visible_blocks:
         lines.append("- 표시할 종목이 없습니다")

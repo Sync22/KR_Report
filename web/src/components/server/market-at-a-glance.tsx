@@ -49,7 +49,7 @@ function domesticReading(comparison: MarketAtGlance["indexComparison"]): string 
 }
 
 function kstClock(published: { date: string; time: string }): string {
-  return `${published.date.slice(5).replace("-", "/")} ${published.time.slice(0, 5)} KST`;
+  return `${published.date.slice(5).replace("-", "/")} ${published.time.slice(0, 5)}`;
 }
 
 function koreanWeekday(date: string): string {
@@ -96,13 +96,14 @@ export default async function MarketAtGlancePanel({ date, market, now, currentWa
     : sox && sox.changePercent < 0 ? "반도체가 버티거나 수급이 엇갈리면 약세 전이 판단 보류."
       : sox && sox.changePercent > 0 ? "반도체가 약하거나 수급이 엇갈리면 강세 전이 판단 보류."
         : "코스피가 반등해도 외국인 현물 순매도가 이어지면 반등 확인은 보류.";
-  const usEvidence = sox ? `Nasdaq SOX ${sox.sessionDate} 정규장 · 마감 ${sox.closedAt} · 발표 ${sox.publishedAt}` : "";
+  const hasClock = storedFlowTime || (nextDate && (briefing || sox || jobs));
+  const usEvidence = sox ? `Nasdaq SOX 미 동부 ${sox.sessionDate} 정규장 · 마감 ${sox.closedAt} · 발표 ${sox.publishedAt}` : "";
 
   return (
     <section className="market-at-glance" aria-labelledby="market-at-glance-heading">
       <header className="market-glance-header">
         <h2 id="market-at-glance-heading">시장 한눈에</h2>
-        <p>선택일 <time dateTime={date}>{date}</time> · {stored ? "Toss 저장 기준" : "Toss 저장값 없음"}</p>
+        <p>선택일 <time dateTime={date}>{date}</time> · {stored ? "Toss 저장 기준" : "Toss 저장값 없음"}{hasClock ? " · KST" : null}</p>
         <Link href={`/market?date=${date}`} prefetch={false}>저장 시장 →</Link>
       </header>
       <div className="market-glance-sections">
@@ -144,7 +145,7 @@ export default async function MarketAtGlancePanel({ date, market, now, currentWa
               기관 {flowDirection(institution)} <strong className={changeClass(institution)}>{flowAmount(institution)}</strong>
               {alignedFlow ? ` · ${alignedFlow}` : null}
             </>}
-            {storedFlowTime && market?.flowStoredAt ? <> · <time dateTime={market.flowStoredAt}>{storedFlowTime} KST 저장</time></> : null}
+            {storedFlowTime && market?.flowStoredAt ? <> · <time dateTime={market.flowStoredAt}>{storedFlowTime} 저장</time></> : null}
           </p>
         </section>
         <section className="market-glance-block" aria-labelledby="market-glance-next">
@@ -155,7 +156,7 @@ export default async function MarketAtGlancePanel({ date, market, now, currentWa
             {!briefing ? <p className="market-glance-watch">{watchHold}</p> : null}
             <p className="market-glance-open">
               <span>{briefing ? "대상 한국장" : currentWatch ? "한국장" : "선택일 기준"}</span>{" "}
-              <time dateTime={nextDate}>{nextDate} KST</time>{localWatch ? " · 로컬 관전 예시" : null}
+              <time dateTime={nextDate}>{nextDate}</time>{localWatch ? " · 로컬 관전 예시" : null}
             </p>
             <p className="market-glance-evidence">
               {briefing ? <>
@@ -163,7 +164,7 @@ export default async function MarketAtGlancePanel({ date, market, now, currentWa
                 {" · "}<Link href={currentWatch ? "/watch" : `/daily/${date}/candidates`} prefetch={false}>관찰 출처 →</Link>
               </> : sox ? <>
                 <a href={sox.sourceUrl} aria-label={`${usEvidence} · ${percent(sox.changePercent)}`} title={usEvidence}>SOX {percent(sox.changePercent)}</a>
-                {" · "}<time dateTime={sox.sessionDate}>{sox.sessionDate.slice(5).replace("-", "/")}</time> 미 동부 정규장
+                {" · 미 동부 "}<time dateTime={sox.sessionDate}>{sox.sessionDate.slice(5).replace("-", "/")}</time> 정규장
                 {" · "}<time dateTime={sox.publishedAt}>{kstClock(sox.publishedKst)}</time> 발표
               </> : jobs ? <>
                 <a href={jobs.sourceUrl}>BLS {Number(jobs.referenceMonth.slice(5))}월 비농업 고용</a>
