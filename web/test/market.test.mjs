@@ -187,6 +187,17 @@ test("market snapshot reads temporary SQLite read-only and matches the Python DT
       process.env.STOCK_MONITOR_DB_PATH = path;
       nextSnapshots.push(getMarketSnapshot());
     }
+    process.env.STOCK_MONITOR_DB_PATH = fullPath;
+    const selected = getMarketSnapshot("2026-10-08");
+    assert.equal(selected.snapshot_date, "2026-10-08");
+    assert.equal(selected.capture_status, "partial");
+    assert.equal(selected.latest_capture_attempt, null);
+    assert.deepEqual(selected.market_indices, nextSnapshots[0].market_indices);
+    const missingSelected = getMarketSnapshot("2026-10-09");
+    assert.equal(missingSelected.snapshot_date, null);
+    assert.equal(missingSelected.capture_status, "failed");
+    assert.equal(missingSelected.latest_capture_attempt, null);
+    assert.deepEqual(missingSelected.market_indices, []);
     assert.deepEqual(paths.map((path) => {
       const { size, mtimeMs } = statSync(path);
       return { size, mtimeMs };

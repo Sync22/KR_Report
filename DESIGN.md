@@ -36,7 +36,7 @@ Lime is a brand accent for the masthead mark and primary user actions. It never 
 - Keep Main current-price, flow, and market calls below the ledger as separate explicit actions. Full multi-symbol chart controls belong to the separate Chart Explorer tab.
 - Show a clear active treatment only while a requested result is displayed. Keep secondary flow values and detailed indicator values in native disclosures so the condition summary and chart remain the first read.
 - Place saved-news matching across the full first row. In the second row, give the reading memo about 60% width and the source/freshness ledger about 40%; stack all three in the same order on mobile, keeping each source and timestamp next to the values it qualifies.
-- Keep historical saved market, ETF, and rotation panels on the selected-date overview or their dedicated reference routes; Main shows its explicitly requested Top2 reads only.
+- Keep the full saved market, ETF, and rotation panels on the selected-date overview or their dedicated reference routes. Main shows a compact saved-market section above the Top2 ledger. Place the domestic summary, investor flow, and next open side by side on desktop and stack them on mobile. Keep the selected date and saved-market link in its header.
 - Tables stay readable. On mobile, the candidate ledger becomes ordered rows with its column labels retained; other wide tables may scroll inside their own wrapper.
 - Use existing Korean system fonts, with Inter as an optional installed fallback. Do not load proprietary Wise Sans or remote fonts.
 - Keep clear focus indicators, sufficient contrast, labeled controls, and text alongside color-coded statuses.

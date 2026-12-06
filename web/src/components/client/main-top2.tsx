@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { Fragment, useState } from "react";
 import Link from "next/link";
 
 import type { CandidateEvidenceRow } from "@/domain/candidate-evidence";
@@ -14,15 +14,20 @@ import {
   isTossMarketContextSnapshot,
   indicatorHistoryStatusLabel,
   indicatorPriceChartBars,
+  mainCandidateRangeChange,
+  mainCandidateReason,
+  mainCandidateReasonLabels,
   priceThresholdState,
   type IndicatorChartBar,
   type MainTop2IndicatorItem,
   type MainTop2IndicatorsSnapshot,
+  type MainTargetRangeText,
 } from "@/domain/main-top2";
 
 type Props = {
   businessDate: string;
   briefingHeadline: string | null;
+  marketAtGlance: React.ReactNode;
   reportCount: number | null;
   summaryStockCount: number | null;
   candidates: CandidateEvidenceRow[];
@@ -44,6 +49,14 @@ function text(value: unknown, fallback = "자료 없음"): string {
 function amount(value: unknown, suffix = "원"): string {
   const number = typeof value === "number" ? value : typeof value === "string" && value.trim() ? Number(value) : NaN;
   return Number.isFinite(number) ? `${new Intl.NumberFormat("ko-KR").format(number)}${suffix}` : "자료 없음";
+}
+
+function TargetRange({ prefix, range: [lower, upper] }: { prefix: string; range: MainTargetRangeText }) {
+  return <span className="candidate-ledger-target">
+    <span className="candidate-ledger-target-prefix">{prefix}</span>{" "}
+    <span className="candidate-ledger-target-endpoint">{lower}</span>
+    {upper ? <><wbr /><span className="candidate-ledger-target-endpoint">~{upper}</span></> : null}
+  </span>;
 }
 
 function percent(value: unknown): string {
@@ -173,7 +186,7 @@ function safeCandidateResearchUrl(value: string | undefined, kind: "search" | "r
   }
 }
 
-export default function MainTop2Client({ businessDate, briefingHeadline, reportCount, summaryStockCount, candidates, marketReferences, canOverlapIntradayMarketTop, intradayMarketTopReason }: Props) {
+export default function MainTop2Client({ businessDate, briefingHeadline, marketAtGlance, reportCount, summaryStockCount, candidates, marketReferences, canOverlapIntradayMarketTop, intradayMarketTopReason }: Props) {
   const codes = candidates.map((item) => item.stock_code);
   const [quoteLoading, setQuoteLoading] = useState(false);
   const [quoteError, setQuoteError] = useState("");
@@ -261,11 +274,12 @@ export default function MainTop2Client({ businessDate, briefingHeadline, reportC
           </div>
         </div>
       </header>
+      {marketAtGlance}
       <div className="candidate-ledger-wrap">
         <p className="candidate-ledger-kicker">우선 확인 / 저장 후보 근거 원장</p>
         <div className="table-wrap candidate-ledger-wrap-table">
           <table className="candidate-ledger" aria-label="Main Top2 저장 후보 근거 원장">
-            <thead><tr><th scope="col">순서</th><th scope="col">종목</th><th scope="col">관찰 이유</th><th scope="col">저장 뉴스</th><th scope="col">Toss 기준값</th><th scope="col">확인 공백</th></tr></thead>
+            <thead><tr><th scope="col">순서</th><th scope="col">종목</th><th scope="col">관찰 이유</th><th scope="col">저장 뉴스</th><th scope="col">Toss 저장값</th><th scope="col">확인 공백</th></tr></thead>
             <tbody>
         {candidates.map((candidate, index) => {
           const marketReference = marketReferences.find((item) => item.stock_code === candidate.stock_code)?.market_reference;
@@ -274,25 +288,40 @@ export default function MainTop2Client({ businessDate, briefingHeadline, reportC
           const newsCounts = news.available
             ? `직접 ${news.direct_count ?? 0} · 주의 ${news.caution_count ?? 0} · 시장 맥락 ${news.market_context_count ?? 0}`
             : news.reason || "저장 뉴스 수집 기록 없음";
-          const missing = candidate.missing_information.length
-            ? candidate.missing_information.slice(0, 2).join(" · ")
-            : "저장 후보 자료에 표시된 누락 항목 없음";
+          const reason = mainCandidateReason(candidate);
+          const hasGaps = candidate.missing_information.length > 0;
+          const storedTime = compactMarketDateTime(marketReference?.fetched_at);
+          const savedPrice = marketReference?.close_price == null ? null : amount(marketReference.close_price);
           return <tr key={candidate.stock_code}>
             <td className="candidate-ledger-index" data-label="순서"><span>{String(index + 1).padStart(2, "0")}</span></td>
             <td className="candidate-ledger-stock" data-label="종목">
               <Link href={`/daily/${businessDate}/stocks?stock=${candidate.stock_code}#selected-stock`} prefetch={false}>{candidate.stock_name}<small>{candidate.stock_code}</small></Link>
               <span className="candidate-priority">{candidate.observation_priority}</span>
             </td>
-            <td className="candidate-ledger-reason" data-label="관찰 이유">{candidate.why_notable.slice(0, 2).join(" · ") || "저장 후보 근거"}</td>
-            <td data-label="저장 뉴스"><strong>{newsLabel}</strong><small>{newsCounts}</small></td>
-            <td data-label="Toss 기준값" title={marketReference
-              ? `Toss 선택일 저장 ${amount(marketReference.close_price)} · 기준 ${marketReference.business_date} · 저장 ${dailyStoredTimeLabel(marketReference.fetched_at)} · 등락 ${percent(marketReference.change_percent)}`
-              : `Toss 선택일 저장값 없음 · 기준일 ${businessDate}`}>
-              {marketReference
-                ? <><strong>{amount(marketReference.close_price)}</strong><small>{marketReference.business_date} · {dailyStoredTimeLabel(marketReference.fetched_at)}</small></>
-                : <><strong>저장값 없음</strong><small>기준일 {businessDate}</small></>}
+            <td className="candidate-ledger-reason" data-label="관찰 이유">
+              {reason.parts.map((part, partIndex) => <Fragment key={partIndex}>
+                {partIndex > 0 ? " · " : ""}
+                {typeof part === "string" ? part : <>
+                  <TargetRange prefix="목표가" range={part.previous} />{" "}
+                  <TargetRange prefix="→" range={part.current} />
+                </>}
+              </Fragment>)}
+              {reason.basis ? <>{" "}<span className="candidate-ledger-basis">· {reason.basis}</span></> : null}
             </td>
-            <td data-label="확인 공백">{missing}</td>
+            <td className="candidate-ledger-news" data-label="저장 뉴스"><strong>{newsLabel}</strong><small>{newsCounts}</small></td>
+            <td data-label="Toss 저장값" title={marketReference
+              ? `Toss 선택일 저장 ${savedPrice ?? "가격 없음"} · 기준 ${marketReference.business_date} · ${storedTime ? storedTime + " KST 저장" : "저장 시각 없음"} · 등락 ${percent(marketReference.change_percent)}`
+              : `Toss 선택일 저장값 없음 · 기준일 ${businessDate}`}>
+              {savedPrice ? <strong>{savedPrice}</strong> : <span className="candidate-ledger-secondary">{marketReference ? "저장 가격 없음" : "저장값 없음"}</span>}
+              <small>기준일 {marketReference?.business_date ?? businessDate}{marketReference ? <>{" · "}{storedTime
+                ? <time dateTime={marketReference.fetched_at}>{storedTime} KST 저장</time>
+                : "저장 시각 없음"}</> : null}</small>
+            </td>
+            <td className="candidate-ledger-gap-cell" data-label="확인 공백">
+              {hasGaps
+                ? <span className="candidate-ledger-gap">{candidate.missing_information.slice(0, 2).join(" · ")}</span>
+                : <span className="candidate-ledger-secondary">저장 후보 자료에 표시된 누락 항목 없음</span>}
+            </td>
           </tr>;
         })}
             </tbody>
@@ -302,16 +331,18 @@ export default function MainTop2Client({ businessDate, briefingHeadline, reportC
       <section className="top-two-evidence-grid" aria-label="Main Top2 저장 근거">
         {candidates.map((candidate) => {
           const marketReference = marketReferences.find((item) => item.stock_code === candidate.stock_code)?.market_reference;
+          const rangeChange = mainCandidateRangeChange(candidate);
+          const primaryEvidence = mainCandidateReasonLabels(candidate, candidate.evidence_layers.primary);
           return <details className="top-two-evidence-details" key={candidate.stock_code}>
               <summary><span>{candidate.stock_name} · {candidateDetailLabel(candidate)}</span><span>기준 {businessDate}</span></summary>
               <div className="candidate-evidence-grid">
                 <p><b>출처</b> · Naver 저장 리포트 · 기준일 {businessDate}</p>
                 {marketReference ? <p><b>시장 기준</b> · Toss 저장 {amount(marketReference.close_price)} · {percent(marketReference.change_percent)} · 기준 {marketReference.business_date} · 저장 {dailyStoredTimeLabel(marketReference.fetched_at)}</p> : null}
-                {candidate.evidence_layers.primary.length ? <p><b>주요 근거</b> · {candidate.evidence_layers.primary.join(" · ")}</p> : null}
+                {primaryEvidence.length ? <p><b>주요 근거</b> · {primaryEvidence.join(" · ")}</p> : null}
                 {candidate.evidence_layers.support.length ? <p><b>보조 근거</b> · {candidate.evidence_layers.support.join(" · ")}</p> : null}
                 {candidate.evidence_layers.gap.length ? <p><b>확인 공백</b> · {candidate.evidence_layers.gap.join(" · ")}</p> : null}
                 <p><b>리포트</b> · {candidate.report_summary.report_count}건 · 목표가 {amount(candidate.report_summary.target_price_min)} ~ {amount(candidate.report_summary.target_price_max)}</p>
-                {candidate.target_price_revision?.available ? <p><b>목표가 변경 참고</b> · 이전 {candidate.target_price_revision.previous_date ?? "기준일 없음"} {amount(candidate.target_price_revision.previous_min)} ~ {amount(candidate.target_price_revision.previous_max)} → 현재 {amount(candidate.target_price_revision.current_min)} ~ {amount(candidate.target_price_revision.current_max)} · {candidate.target_price_revision.direction_label ?? "변경 정보 없음"}{typeof candidate.target_price_revision.previous_report_count === "number" ? ` · 이전 리포트 ${candidate.target_price_revision.previous_report_count}건` : ""}</p> : null}
+                {candidate.target_price_revision?.available ? <p><b>목표가 변경 참고</b> · 이전 {candidate.target_price_revision.previous_date ?? "기준일 없음"} {amount(candidate.target_price_revision.previous_min)} ~ {amount(candidate.target_price_revision.previous_max)} → 현재 {amount(candidate.target_price_revision.current_min)} ~ {amount(candidate.target_price_revision.current_max)} · {rangeChange ? `범위 ${rangeChange}` : candidate.target_price_revision.direction_label ?? "변경 정보 없음"}{typeof candidate.target_price_revision.previous_report_count === "number" ? ` · 이전 목표가 포함 리포트 ${candidate.target_price_revision.previous_report_count}건` : ""}</p> : null}
                 {candidate.research_focus?.items.length ? <div><b>연결된 원문 제목</b><ul className="status-list">{candidate.research_focus.items.slice(0, 3).map((item, itemIndex) => {
                   const reportUrl = item.source_kind === "리포트" ? safeCandidateResearchUrl(item.source_url, "report") : undefined;
                   const href = reportUrl ?? safeCandidateResearchUrl(item.search_url, "search");

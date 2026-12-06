@@ -11,6 +11,7 @@ const tabRoutes: Record<DailyTab, string> = {
 
 export function dailyTabFromPathname(pathname: string): DailyTab | null {
   if (pathname === "/") return "main";
+  if (pathname === "/watch") return "watch";
   if (pathname.endsWith("/main")) return "main";
   if (pathname.endsWith("/candidates")) return "watch";
   if (pathname.endsWith("/chart")) return "chart";
@@ -19,7 +20,7 @@ export function dailyTabFromPathname(pathname: string): DailyTab | null {
 }
 
 export function isDailyTabPage(pathname: string): boolean {
-  return pathname === "/" || /^\/daily\/\d{4}-\d{2}-\d{2}\/(?:main|candidates|stocks|chart)$/.test(pathname);
+  return pathname === "/" || pathname === "/watch" || /^\/daily\/\d{4}-\d{2}-\d{2}\/(?:main|candidates|stocks|chart)$/.test(pathname);
 }
 
 export function dailyTabHref(date: string, tab: DailyTab, search: string, pathname: string): string {
@@ -38,5 +39,8 @@ export function dailyTabHref(date: string, tab: DailyTab, search: string, pathna
     params.set("limit", String(parseDailyStockLimit(limits[0])));
   }
   const suffix = params.size ? `?${params}` : "";
+  if ((pathname === "/" || pathname === "/watch") && (tab === "main" || tab === "watch")) {
+    return (tab === "watch" ? "/watch" : "/") + suffix;
+  }
   return `/daily/${date}/${tabRoutes[tab]}${suffix}`;
 }

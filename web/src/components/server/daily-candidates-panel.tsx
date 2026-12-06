@@ -8,6 +8,8 @@ import SelectedStockPanel from "@/components/server/selected-stock-panel";
 import type { DailyTabWorkspace } from "@/server/daily-tab-workspace";
 import PreviousCandidatePanel from "@/components/server/previous-candidate-panel";
 import type { CandidateTrackingPreview } from "@/server/previous-candidate-tracking";
+import UsOvernightIssues from "@/components/client/us-overnight-issues";
+import type { OvernightIssues } from "@/server/overnight-issues";
 
 function Message({ children }: Readonly<{ children: React.ReactNode }>) {
   return <p className="message">{children}</p>;
@@ -19,20 +21,24 @@ export default async function CandidateEvidencePage({
   workspace,
   tracking = null,
   selectedObservationId = null,
+  roundup,
 }: Readonly<{
   params: Promise<{ date: string }>;
   searchParams: Promise<{ stock?: string | string[] }>;
   workspace: DailyTabWorkspace;
   tracking?: CandidateTrackingPreview | null;
   selectedObservationId?: string | null;
+  roundup: OvernightIssues;
 }>) {
   const [{ date }, query] = await Promise.all([params, searchParams]);
   if (!isBusinessDate(date)) notFound();
 
+  const overnight = <UsOvernightIssues roundup={roundup} />;
   const payload: unknown = workspace.candidates;
   if (!payload) {
     return (
       <main>
+        {overnight}
         <section className="daily-briefing watch-candidate-panel" aria-labelledby="watch-candidates-heading">
           <div className="section-header"><h1 id="watch-candidates-heading">오늘의 관찰 후보 ({date})</h1><span className="status-pill">우선 확인</span></div>
           <Message>저장 후보 근거를 불러오지 못했습니다. 잠시 후 다시 확인해 주세요.</Message>
@@ -45,6 +51,7 @@ export default async function CandidateEvidencePage({
   if (!isCandidateEvidenceSnapshot(payload, date)) {
     return (
       <main>
+        {overnight}
         <section className="daily-briefing watch-candidate-panel" aria-labelledby="watch-candidates-heading">
           <div className="section-header"><h1 id="watch-candidates-heading">오늘의 관찰 후보 ({date})</h1><span className="status-pill">우선 확인</span></div>
           <Message>후보 근거 응답 형식을 확인할 수 없습니다.</Message>
@@ -61,6 +68,7 @@ export default async function CandidateEvidencePage({
 
   return (
     <main>
+      {overnight}
       <section className="daily-briefing watch-candidate-panel" aria-labelledby="watch-candidates-heading">
         <div className="section-header">
           <h1 id="watch-candidates-heading">오늘의 관찰 후보 <span className="secondary">({payload.business_date})</span></h1>

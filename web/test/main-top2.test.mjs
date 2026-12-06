@@ -9,6 +9,9 @@ import {
   isTossMarketContextSnapshot,
   indicatorHistoryStatusLabel,
   indicatorPriceChartBars,
+  mainCandidateRangeChange,
+  mainCandidateReason,
+  mainCandidateReasonLabels,
   priceThresholdState,
 } from "../src/domain/main-top2.ts";
 
@@ -136,4 +139,106 @@ test("indicator history status keeps cursor and page-limit gaps explicit", () =>
   assert.equal(indicatorHistoryStatusLabel("cursor_not_provided"), "추가 이력 cursor 미제공");
   assert.equal(indicatorHistoryStatusLabel("page_limit_reached"), "800봉 요청 상한");
   assert.equal(indicatorHistoryStatusLabel("unknown"), "이력 상태 미확인");
+});
+
+const upwardTargetReason = "\uc77c\uc790 \uc9d1\uacc4 \ubaa9\ud45c\uac00 \ubc94\uc704 \uc0c1\ud5a5";
+const priorReportTarget = {
+  available: true,
+  current_min: 44000,
+  current_max: 44000,
+  previous_date: "2026-11-30",
+  previous_min: 38000,
+  previous_max: 38000,
+  direction: "up",
+  direction_label: "\uc0c1\ud5a5",
+};
+const candidateWithTarget = {
+  business_date: "2026-12-04",
+  why_notable: ["\ub9ac\ud3ec\ud2b8 \uc9d1\uc911", upwardTargetReason],
+  target_price_revision: priorReportTarget,
+};
+
+test("Main labels each side of the visible upward report-date comparison", () => {
+  const comparison = { previous: ["3.8만 원"], current: ["4.4만 원"] };
+  assert.deepEqual(mainCandidateReason(candidateWithTarget), {
+    parts: ["리포트 집중", comparison],
+    basis: "리포트 일자 집계",
+  });
+  assert.deepEqual(mainCandidateReason({ ...candidateWithTarget, why_notable: ["목표가 범위 상향"] }), {
+    parts: [comparison],
+    basis: "리포트 일자 집계",
+  });
+  assert.equal(candidateWithTarget.why_notable[1], upwardTargetReason);
+});
+
+test("Main exposes exact endpoint groups for single, narrow, and long target ranges", () => {
+  for (const [bounds, previous, current] of [
+    [{ current_max: 48000 }, ["3.8만 원"], ["4.4만", "4.8만 원"]],
+    [{ previous_max: 42000 }, ["3.8만", "4.2만 원"], ["4.4만 원"]],
+    [{ previous_min: 38000, previous_max: 45000, current_min: 38000, current_max: 47000 },
+      ["3.8만", "4.5만 원"], ["3.8만", "4.7만 원"]],
+    [{ previous_min: 38000, previous_max: 45000, current_min: 40000, current_max: 45000 },
+      ["3.8만", "4.5만 원"], ["4만", "4.5만 원"]],
+    [{ previous_min: 9998, previous_max: 9998, current_min: 9999, current_max: 10003 },
+      ["9,998원"], ["9,999원", "1.0003만 원"]],
+    [{ previous_min: 185123, previous_max: 262789, current_min: 185124, current_max: 262791 },
+      ["18.5123만", "26.2789만 원"], ["18.5124만", "26.2791만 원"]],
+    [{ previous_min: 9007199254740989, previous_max: 9007199254740989,
+        current_min: 9007199254740990, current_max: 9007199254740991 },
+      ["9007199254740989원"], ["9007199254740990", "9007199254740991원"]],
+  ]) {
+    const reason = mainCandidateReason({
+      ...candidateWithTarget,
+      target_price_revision: { ...priorReportTarget, ...bounds },
+    });
+    assert.deepEqual(reason.parts[1], { previous, current });
+  }
+});
+
+test("Main keeps stored reasons when target evidence is absent, incomparable or outside the visible reasons", () => {
+  for (const revision of [
+    undefined,
+    { ...priorReportTarget, available: false },
+    { ...priorReportTarget, direction: "flat" },
+    { ...priorReportTarget, previous_date: null },
+    { ...priorReportTarget, previous_date: "2026-12-04" },
+    { ...priorReportTarget, previous_date: "2026-12-05" },
+    { ...priorReportTarget, current_min: null },
+    { ...priorReportTarget, previous_min: 0 },
+    { ...priorReportTarget, previous_min: 42000, previous_max: 40000 },
+    { ...priorReportTarget, current_min: 38000, current_max: 38000 },
+  ]) {
+    assert.deepEqual(mainCandidateReason({ ...candidateWithTarget, target_price_revision: revision }), {
+      parts: candidateWithTarget.why_notable, basis: null,
+    });
+  }
+  assert.deepEqual(mainCandidateReason({ ...candidateWithTarget,
+    why_notable: ["리포트 집중", "수급 전환 지속", upwardTargetReason],
+  }), { parts: ["리포트 집중", "수급 전환 지속"], basis: null });
+  assert.deepEqual(mainCandidateReason({ ...candidateWithTarget, why_notable: [] }),
+    { parts: ["저장 후보 근거"], basis: null });
+});
+
+test("Main labels opposing endpoints by the spread without rewriting the stored midpoint direction", () => {
+  for (const [bounds, direction, stored, marker] of [
+    [{ previous_max: 42000, current_min: 37000, current_max: 48000 }, "up", "상향", "확대"],
+    [{ previous_max: 44000, current_min: 36000, current_max: 46000 }, "flat", "유지", "확대"],
+    [{ previous_max: 45000, current_min: 43000, current_max: 43500 }, "up", "상향", "축소"],
+    [{ previous_max: 49000, current_min: 39000, current_max: 46000 }, "down", "하향", "축소"],
+  ]) {
+    const before = `일자 집계 목표가 범위 ${stored}`;
+    const after = `일자 집계 목표가 범위 ${marker}`;
+    const labels = ["리포트 집중", before];
+    const row = {
+      ...candidateWithTarget,
+      why_notable: labels,
+      target_price_revision: { ...priorReportTarget, ...bounds, direction, direction_label: stored },
+    };
+    assert.equal(mainCandidateRangeChange(row), marker);
+    assert.deepEqual(mainCandidateReason(row), { parts: ["리포트 집중", after], basis: null });
+    assert.deepEqual(mainCandidateReasonLabels(row, ["다른 근거", before]), ["다른 근거", after]);
+    assert.equal(row.why_notable[1], before);
+    assert.equal(row.target_price_revision.direction, direction);
+    assert.equal(row.target_price_revision.direction_label, stored);
+  }
 });

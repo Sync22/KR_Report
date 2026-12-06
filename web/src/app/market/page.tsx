@@ -4,6 +4,8 @@ import {
   isFlowTrendSnapshot,
   type FlowTrendSnapshot,
 } from "@/domain/market";
+import { notFound } from "next/navigation";
+import { isBusinessDate } from "@/domain/daily";
 import { getFlowTrendSnapshot } from "@/server/flow-trend";
 import { getMarketSnapshot } from "@/server/market-snapshot";
 import PublicPageHeader from "@/components/server/public-page-header";
@@ -34,10 +36,12 @@ function text(value: unknown): string {
   return typeof value === "string" && value ? value : "자료 없음";
 }
 
-export default async function MarketPage() {
+export default async function MarketPage({ searchParams }: Readonly<{ searchParams: Promise<{ date?: string | string[] }> }>) {
+  const { date } = await searchParams;
+  if (date !== undefined && (typeof date !== "string" || !isBusinessDate(date))) notFound();
   let raw: unknown;
   try {
-    raw = getMarketSnapshot();
+    raw = getMarketSnapshot(date);
   } catch {
     return <><PublicPageHeader current="market" /><main className="market-page"><p className="eyebrow">저장 시장 데이터</p><h1>저장 시장</h1><Message>저장된 시장 데이터를 불러오지 못했습니다.</Message></main></>;
   }
@@ -46,10 +50,11 @@ export default async function MarketPage() {
   }
   const market = raw;
   let flow: FlowTrendSnapshot | null = null;
-  if (market.snapshot_date) {
+  const flowDate = date ?? market.snapshot_date;
+  if (flowDate) {
     try {
-      const candidate: unknown = getFlowTrendSnapshot(market.snapshot_date, 5);
-      if (isFlowTrendSnapshot(candidate, market.snapshot_date)) flow = candidate;
+      const candidate: unknown = getFlowTrendSnapshot(flowDate, 5);
+      if (isFlowTrendSnapshot(candidate, flowDate)) flow = candidate;
     } catch { /* Keep market data visible if the separate stored-flow read is unavailable. */ }
   }
   const updatedAt = new Intl.DateTimeFormat("ko-KR", { dateStyle: "medium", timeStyle: "short", timeZone: market.timezone }).format(new Date(market.now));
@@ -60,6 +65,7 @@ export default async function MarketPage() {
         <div>
           <p className="eyebrow">저장 시장 데이터</p>
           <h1>저장 시장</h1>
+          {date ? <p className="updated">선택일 <time dateTime={date}>{date}</time></p> : null}
           <p className="updated">조회 시각 <time dateTime={market.now}>{updatedAt} KST</time> · 실시간 조회 없음</p>
         </div>
         <div className="overview-count" aria-label={`Toss 저장 기준일 ${market.snapshot_date ?? "자료 없음"}`}>

@@ -1,4 +1,84 @@
+import type { CandidateEvidenceRow } from "./candidate-evidence.ts";
 import { isBusinessDate } from "./daily.ts";
+
+const won = new Intl.NumberFormat("ko-KR");
+function compactTargetPrice(price: number): { amount: string; unit: "원" | " 원" } {
+  if (price < 10_000) return { amount: won.format(price), unit: "원" };
+  // At this scale exact whole won uses fewer characters than a grouped decimal in ten-thousands.
+  if (price >= 1_000_000_000_000) return { amount: String(price), unit: "원" };
+  const remainder = price % 10_000;
+  const whole = won.format((price - remainder) / 10_000);
+  const fraction = remainder ? "." + String(remainder).padStart(4, "0").replace(/0+$/, "") : "";
+  return { amount: `${whole}${fraction}만`, unit: " 원" };
+}
+
+export type MainTargetRangeText = [lower: string, upper?: string];
+type MainTargetComparison = { previous: MainTargetRangeText; current: MainTargetRangeText };
+
+type MainCandidateTarget = Pick<CandidateEvidenceRow, "business_date" | "why_notable" | "target_price_revision">;
+
+function mainTargetBounds(candidate: MainCandidateTarget) {
+  const revision = candidate.target_price_revision;
+  if (!revision?.available || !isBusinessDate(revision.previous_date) || revision.previous_date >= candidate.business_date) return null;
+  const { previous_min: beforeLow, previous_max: beforeHigh, current_min: afterLow, current_max: afterHigh } = revision;
+  if (!validTargetPrice(beforeLow) || !validTargetPrice(beforeHigh) ||
+    !validTargetPrice(afterLow) || !validTargetPrice(afterHigh) || beforeLow > beforeHigh || afterLow > afterHigh) return null;
+  return { beforeLow, beforeHigh, afterLow, afterHigh };
+}
+
+export function mainCandidateRangeChange(candidate: MainCandidateTarget): "확대" | "축소" | null {
+  const bounds = mainTargetBounds(candidate);
+  if (!bounds) return null;
+  const { beforeLow, beforeHigh, afterLow, afterHigh } = bounds;
+  // Opposing endpoints describe a change in the spread even when the midpoint moves.
+  if (afterLow < beforeLow && afterHigh > beforeHigh) return "확대";
+  if (afterLow > beforeLow && afterHigh < beforeHigh) return "축소";
+  return null;
+}
+
+export function mainCandidateReasonLabels(candidate: MainCandidateTarget, labels = candidate.why_notable): string[] {
+  const change = mainCandidateRangeChange(candidate);
+  const stored = candidate.target_price_revision?.direction_label;
+  if (!change || !stored) return labels;
+  return labels.map((label) => label === `일자 집계 목표가 범위 ${stored}` || label === `목표가 범위 ${stored}`
+    ? `일자 집계 목표가 범위 ${change}` : label);
+}
+
+export function mainCandidateReason(candidate: MainCandidateTarget): {
+  parts: (string | MainTargetComparison)[];
+  basis: string | null;
+} {
+  const reasons = mainCandidateReasonLabels(candidate).slice(0, 2);
+  const reasonIndex = reasons.findIndex((reason) =>
+    reason === "목표가 범위 상향" || reason === "일자 집계 목표가 범위 상향");
+  const bounds = mainTargetBounds(candidate);
+  if (reasonIndex >= 0 && candidate.target_price_revision?.direction === "up" && bounds) {
+    const { beforeLow, beforeHigh, afterLow, afterHigh } = bounds;
+    if (afterLow >= beforeLow && afterHigh >= beforeHigh && (afterLow > beforeLow || afterHigh > beforeHigh)) {
+      const comparison = {
+        previous: targetRangeText(beforeLow, beforeHigh),
+        current: targetRangeText(afterLow, afterHigh),
+      };
+      return {
+        parts: reasons.map((reason, index) => index === reasonIndex ? comparison : reason),
+        basis: "리포트 일자 집계",
+      };
+    }
+  }
+  return { parts: reasons.join(" · ") ? reasons : ["저장 후보 근거"], basis: null };
+}
+
+function validTargetPrice(price: number | null): price is number {
+  return price !== null && Number.isSafeInteger(price) && price > 0;
+}
+
+function targetRangeText(low: number, high: number): MainTargetRangeText {
+  const upper = compactTargetPrice(high);
+  const upperText = upper.amount + upper.unit;
+  if (low === high) return [upperText];
+  const lower = compactTargetPrice(low);
+  return [lower.amount + (lower.unit === upper.unit ? "" : lower.unit), upperText];
+}
 
 type RecordValue = Record<string, unknown>;
 

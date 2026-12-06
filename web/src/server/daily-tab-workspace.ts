@@ -8,11 +8,13 @@ import { isStockDetailSnapshot, type StockDetailSnapshot } from "../domain/stock
 import { buildCandidateEvidenceSnapshotFromDatabase } from "./candidate-evidence.ts";
 import { buildDailySnapshotFromDatabase } from "./daily-snapshot.ts";
 import { withReadOnlyDatabase } from "./sqlite.ts";
+import { buildMarketAtGlanceFromDatabase, type MarketAtGlance } from "./market-at-a-glance.ts";
 import { buildStockDetailSnapshotFromDatabase } from "./stock-detail.ts";
 import { buildDailyStockSummarySnapshotFromDatabase } from "./stock-summary.ts";
 
 export type DailyTabWorkspace = Readonly<{
   daily: Record<string, unknown> | null;
+  marketAtGlance: MarketAtGlance | null;
   candidates: CandidateEvidenceSnapshot | null;
   stocks: DailyStockSummarySnapshot | null;
   selectedStockDetail: StockDetailSnapshot | null;
@@ -75,15 +77,16 @@ export function buildDailyTabWorkspaceFromDatabase(
     ? rawSelectedStockDetail
     : null;
 
-  return { daily, candidates, stocks, selectedStockDetail };
+  const marketAtGlance = read(() => buildMarketAtGlanceFromDatabase(database, businessDate, now));
+  return { daily, candidates, stocks, selectedStockDetail, marketAtGlance };
 }
 
-export function getDailyTabWorkspace(businessDate: string, selectedStockCode: string | null): DailyTabWorkspace {
+export function getDailyTabWorkspace(businessDate: string, selectedStockCode: string | null, now = new Date()): DailyTabWorkspace {
   if (!isBusinessDate(businessDate)) throw new RangeError("Invalid daily tab date");
   return withReadOnlyDatabase((database) => {
     database.exec("BEGIN");
     try {
-      const workspace = buildDailyTabWorkspaceFromDatabase(database, businessDate, selectedStockCode);
+      const workspace = buildDailyTabWorkspaceFromDatabase(database, businessDate, selectedStockCode, now);
       database.exec("COMMIT");
       return workspace;
     } catch (error) {

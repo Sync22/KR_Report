@@ -14,8 +14,13 @@ import { headers } from "next/headers";
 import { isChartLabLocalHost } from "@/server/chart-lab-local";
 import { getPreviousCandidateTrackingPreview, isPreviousCandidateTrackingPreviewEnabled } from "@/server/previous-candidate-tracking";
 
+import { adjacentTradingDay, localDateTime } from "@/server/market-at-a-glance";
+import { buildOvernightIssues } from "@/server/overnight-issues";
+import { readSessionBriefing } from "@/server/session-briefing";
+
 export type DailyTabPageProps = Readonly<{
   params: Promise<{ date: string }>;
+  currentWatch?: boolean;
   searchParams: Promise<{
     stock?: string | string[];
     q?: string | string[];
@@ -27,18 +32,23 @@ export type DailyTabPageProps = Readonly<{
   }>;
 }>;
 
-export default async function DailyTabPage({ params, searchParams }: DailyTabPageProps) {
+export default async function DailyTabPage({ params, searchParams, currentWatch = false }: DailyTabPageProps) {
   const [{ date }, query] = await Promise.all([params, searchParams]);
   if (!isBusinessDate(date)) notFound();
   const requestHeaders = await headers();
   const chartLabEnabled = isChartLabLocalHost(requestHeaders.get("host"), requestHeaders.get("x-forwarded-host"));
   const candidateTrackingEnabled = isPreviousCandidateTrackingPreviewEnabled(requestHeaders.get("host"), requestHeaders.get("x-forwarded-host"));
   const selectedStockCode = typeof query.stock === "string" ? query.stock : null;
+  const now = new Date();
+  const briefing = readSessionBriefing(date, now, currentWatch);
+  const today = localDateTime(now, "Asia/Seoul");
+  const roundupDate = currentWatch ? (today.time < "15:30:00" ? adjacentTradingDay(today.date, -1) ?? today.date : today.date) : date;
+  const roundup = buildOvernightIssues(roundupDate, now, undefined, undefined, briefing);
   let workspace: DailyTabWorkspace;
   try {
-    workspace = getDailyTabWorkspace(date, selectedStockCode);
+    workspace = getDailyTabWorkspace(date, selectedStockCode, now);
   } catch {
-    workspace = { daily: null, candidates: null, stocks: null, selectedStockDetail: null };
+    workspace = { daily: null, candidates: null, stocks: null, selectedStockDetail: null, marketAtGlance: null };
   }
   const panelParams = Promise.resolve({ date });
   const panelQuery = Promise.resolve(query);
@@ -49,8 +59,8 @@ export default async function DailyTabPage({ params, searchParams }: DailyTabPag
   const chartTimeframe = isChartExplorerTimeframe(query.timeframe) ? query.timeframe : "1d";
 
   return <DailyTabPanels
-    main={<MainPanel params={panelParams} workspace={workspace} tracking={previousCandidateTracking} />}
-    watch={<CandidatePanel params={panelParams} searchParams={panelQuery} workspace={workspace} tracking={previousCandidateTracking} selectedObservationId={selectedObservationId} />}
+    main={<MainPanel params={panelParams} workspace={workspace} tracking={previousCandidateTracking} now={now} currentWatch={currentWatch} briefing={briefing} />}
+    watch={<CandidatePanel params={panelParams} searchParams={panelQuery} workspace={workspace} tracking={previousCandidateTracking} selectedObservationId={selectedObservationId} roundup={roundup} />}
     stock={<StockPanel params={panelParams} searchParams={panelQuery} workspace={workspace} />}
     chart={chartLabEnabled ? <ChartExplorerPanel businessDate={date} initialSymbol={initialSymbol} initialTimeframe={chartTimeframe} /> : null}
   />;

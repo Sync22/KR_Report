@@ -74,7 +74,7 @@ function placeholders(count: number): string {
   return Array.from({ length: count }, () => "?").join(", ");
 }
 
-function dateShift(value: string, days: number): string {
+export function dateShift(value: string, days: number): string {
   const [year, month, day] = value.split("-").map(Number);
   const date = new Date(0);
   date.setUTCHours(0, 0, 0, 0);

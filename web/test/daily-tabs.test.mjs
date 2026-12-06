@@ -21,7 +21,11 @@ test("daily tab state follows the legacy route aliases", () => {
 
 test("tab changes keep one selected six-digit stock and drop unrelated search state", () => {
   assert.equal(dailyTabHref("2026-10-08", "main", "", "/"), "/");
-  assert.equal(dailyTabHref("2026-10-08", "watch", "", "/"), "/daily/2026-10-08/candidates");
+  assert.equal(dailyTabHref("2026-10-08", "watch", "", "/"), "/watch");
+  assert.equal(dailyTabFromPathname("/watch"), "watch");
+  assert.equal(isDailyTabPage("/watch"), true);
+  assert.equal(dailyTabHref("2026-10-08", "main", "", "/watch"), "/");
+  assert.equal(dailyTabHref("2026-10-08", "watch", "", "/daily/2026-10-08/main"), "/daily/2026-10-08/candidates");
   assert.equal(
     dailyTabHref("2026-10-08", "watch", "?stock=005930&q=Samsung&include_single=1&limit=12", "/daily/2026-10-08/stocks"),
     "/daily/2026-10-08/candidates?stock=005930&include_single=1&limit=12",

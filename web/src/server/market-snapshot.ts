@@ -81,7 +81,7 @@ function etfEvidenceLabel(item: EtfRow): string {
   return parts.length ? parts.join(" · ") : "저장 ETF 일별매매정보";
 }
 
-function latestSnapshotDate(database: DatabaseSync): string | null {
+function latestSnapshotDate(database: DatabaseSync, cutoff = SNAPSHOT_CUTOFF): string | null {
   const row = database.prepare(`
     SELECT MAX(business_date) AS business_date
     FROM (
@@ -105,10 +105,10 @@ function latestSnapshotDate(database: DatabaseSync): string | null {
       WHERE business_date <= ? AND source = ?
     )
   `).get(
-    SNAPSHOT_CUTOFF, SOURCE,
-    SNAPSHOT_CUTOFF, SOURCE,
-    SNAPSHOT_CUTOFF, SOURCE,
-    SNAPSHOT_CUTOFF, SOURCE,
+    cutoff, SOURCE,
+    cutoff, SOURCE,
+    cutoff, SOURCE,
+    cutoff, SOURCE,
   );
   const value = row?.business_date;
   if (value === null || value === undefined) return null;
@@ -198,10 +198,13 @@ export function buildMarketSnapshot(
   database: DatabaseSync,
   now = new Date(),
   timezone = process.env.STOCK_MONITOR_TIMEZONE?.trim() || "Asia/Seoul",
+  selectedDate?: string,
 ): MarketSnapshot {
-  const snapshotDate = latestSnapshotDate(database);
-  const captureState = tossCaptureState(database, snapshotDate);
-  const latestCaptureAttempt = tossCaptureState(database, null);
+  if (selectedDate !== undefined && !isBusinessDate(selectedDate)) throw new RangeError("Invalid market date");
+  const latestDate = latestSnapshotDate(database, selectedDate);
+  const snapshotDate = selectedDate === undefined || latestDate === selectedDate ? latestDate : null;
+  const captureState = tossCaptureState(database, selectedDate ?? snapshotDate);
+  const latestCaptureAttempt = selectedDate === undefined ? tossCaptureState(database, null) : null;
   const stockRows = database.prepare(`
     SELECT business_date, stock_code, stock_name, market, close_price, change_percent, volume, turnover, fetched_at
     FROM stock_market_daily
@@ -253,7 +256,7 @@ export function buildMarketSnapshot(
   };
 }
 
-export function getMarketSnapshot(): MarketSnapshot {
+export function getMarketSnapshot(selectedDate?: string): MarketSnapshot {
   const timezone = process.env.STOCK_MONITOR_TIMEZONE?.trim() || "Asia/Seoul";
-  return withReadOnlyDatabase((database) => buildMarketSnapshot(database, new Date(), timezone));
+  return withReadOnlyDatabase((database) => buildMarketSnapshot(database, new Date(), timezone, selectedDate));
 }
