@@ -25,6 +25,7 @@ def test_runtime_config_loads_dotenv_without_overriding_existing_env(tmp_path, m
 
 
 def test_runtime_config_does_not_mutate_process_environment_from_dotenv(tmp_path, monkeypatch) -> None:
+    monkeypatch.chdir(tmp_path)
     dotenv_path = tmp_path / ".env"
     dotenv_path.write_text(
         "\n".join(

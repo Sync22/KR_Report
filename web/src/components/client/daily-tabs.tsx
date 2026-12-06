@@ -1,9 +1,9 @@
 "use client";
 
 import { createContext, useContext, useEffect, useState, type ReactNode } from "react";
-import { usePathname } from "next/navigation";
+import { usePathname, useRouter } from "next/navigation";
 
-import { dailyTabFromPathname, dailyTabHref, isDailyTabPage, type DailyTab } from "@/components/client/daily-tab-state";
+import { dailyTabFromPathname, dailyTabHref, isCurrentDailyTabPath, isDailyTabPage, type DailyTab } from "@/components/client/daily-tab-state";
 
 type DailyTabsContextValue = Readonly<{
   activeTab: DailyTab | null;
@@ -16,6 +16,7 @@ const DailyTabsContext = createContext<DailyTabsContextValue | null>(null);
 
 export function DailyTabsProvider({ businessDate, chartLabEnabled, children }: Readonly<{ businessDate: string; chartLabEnabled: boolean; children: ReactNode }>) {
   const pathname = usePathname();
+  const router = useRouter();
   const routeTab = dailyTabFromPathname(pathname);
   const [activeTab, setActiveTab] = useState(routeTab);
   const canSwitchTabs = isDailyTabPage(pathname);
@@ -24,8 +25,14 @@ export function DailyTabsProvider({ businessDate, chartLabEnabled, children }: R
 
   function selectTab(tab: DailyTab) {
     if (!canSwitchTabs || tab === activeTab || (tab === "chart" && !chartLabEnabled)) return;
-    const href = dailyTabHref(businessDate, tab, window.location.search, window.location.pathname);
-    if (href !== `${window.location.pathname}${window.location.search}`) window.history.pushState(null, "", href);
+    const current = window.location.pathname;
+    const href = dailyTabHref(businessDate, tab, window.location.search, current);
+    const destination = href.split("?", 1)[0];
+    if (isCurrentDailyTabPath(current) !== isCurrentDailyTabPath(destination)) {
+      router.push(href);
+      return;
+    }
+    if (href !== `${current}${window.location.search}`) window.history.pushState(null, "", href);
     setActiveTab(tab);
   }
 

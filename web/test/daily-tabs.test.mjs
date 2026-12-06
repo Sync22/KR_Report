@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { dailyTabFromPathname, dailyTabHref, isDailyTabPage } from "../src/components/client/daily-tab-state.ts";
+import { dailyTabFromPathname, dailyTabHref, isCurrentDailyTabPath, isDailyTabPage } from "../src/components/client/daily-tab-state.ts";
 
 test("daily tab state follows the legacy route aliases", () => {
   assert.equal(dailyTabFromPathname("/"), "main");
@@ -17,6 +17,15 @@ test("daily tab state follows the legacy route aliases", () => {
   assert.equal(isDailyTabPage("/daily/2026-10-08/stocks"), true);
   assert.equal(isDailyTabPage("/daily/2026-10-08/chart"), true);
   assert.equal(isDailyTabPage("/daily/2026-10-08/stocks/005930"), false);
+});
+
+test("current Main and Watch differ from dated tabs even when they display the same stored date", () => {
+  assert.equal(isCurrentDailyTabPath("/"), true);
+  assert.equal(isCurrentDailyTabPath("/watch"), true);
+  const dates = ["/daily/2026-12-04/main", "/daily/2026-12-04/candidates", "/daily/2026-12-04/stocks"];
+  assert.ok(dates.every((pathname) => !isCurrentDailyTabPath(pathname)));
+  assert.equal(dailyTabHref("2026-12-04", "stock", "", "/watch"), dates[2]);
+  assert.equal(dailyTabHref("2026-12-04", "main", "", dates[2]), dates[0]);
 });
 
 test("tab changes keep one selected six-digit stock and drop unrelated search state", () => {

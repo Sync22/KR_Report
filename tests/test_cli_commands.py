@@ -3812,7 +3812,8 @@ def test_dev_fixture_db_parser_accepts_visible_product_flow_output_and_overwrite
     assert args.json is True
 
 
-def test_dev_fixture_db_visible_product_flow_creates_browser_and_briefing_fixture(tmp_path, capsys) -> None:
+def test_dev_fixture_db_visible_product_flow_creates_browser_and_briefing_fixture(tmp_path, capsys, monkeypatch) -> None:
+    monkeypatch.chdir(tmp_path)
     output_path = tmp_path / "visible-product-flow.db"
 
     exit_code = cli_module._run_dev_fixture_db(
@@ -17638,6 +17639,7 @@ def test_krx_flow_sample_scaffold_refuses_overwrite(tmp_path, capsys) -> None:
     assert "Refusing to overwrite existing KRX flow sample manifest" in output
 
 
+@pytest.mark.confirmed_source_fixture
 def test_krx_flow_sample_scaffold_can_use_local_candidates(tmp_path, capsys) -> None:
     from datetime import date
 
@@ -18287,6 +18289,7 @@ def test_krx_flow_import_samples_refuses_warning_rows(tmp_path, capsys) -> None:
     assert repository.list_market_investor_flow_daily(datetime(2026, 5, 8).date(), market="STK") == []
 
 
+@pytest.mark.confirmed_source_fixture
 def test_krx_flow_candidates_preview_uses_filtered_leadership_signals(tmp_path, capsys) -> None:
     from datetime import date
 
@@ -18387,6 +18390,7 @@ def test_krx_flow_candidates_preview_uses_filtered_leadership_signals(tmp_path, 
     assert "--stock-code 005930 --request-only" in output
 
 
+@pytest.mark.confirmed_source_fixture
 def test_krx_flow_backfill_can_select_report_mention_threshold(tmp_path, capsys) -> None:
     from stock_monitor.models import Report
 
@@ -21062,6 +21066,7 @@ def test_category_snapshot_from_cache_dry_run_does_not_write(tmp_path, capsys) -
     assert repository.list_category_catalog() == []
 
 
+@pytest.mark.confirmed_source_fixture
 def test_category_snapshot_status_reports_dated_snapshot_and_fallback(tmp_path, capsys) -> None:
     from stock_monitor.models import CategoryCatalogItem, CategoryMembershipSnapshot, Report
 
@@ -21147,6 +21152,7 @@ def test_category_snapshot_status_reports_dated_snapshot_and_fallback(tmp_path, 
     assert "2026-05-07 | summaries=1 | sector=fallback | theme=fallback" in output
 
 
+@pytest.mark.confirmed_source_fixture
 def test_category_snapshot_status_json_is_read_only(tmp_path, capsys) -> None:
     from stock_monitor.models import Report
 
@@ -21193,6 +21199,7 @@ def test_category_snapshot_status_json_is_read_only(tmp_path, capsys) -> None:
     assert repository.count_category_membership_snapshots() == 0
 
 
+@pytest.mark.confirmed_source_fixture
 def test_category_snapshot_status_can_filter_fallback_dates(tmp_path, capsys) -> None:
     from stock_monitor.models import CategoryCatalogItem, CategoryMembershipSnapshot, Report
 
@@ -21242,6 +21249,7 @@ def test_category_snapshot_status_can_filter_fallback_dates(tmp_path, capsys) ->
     assert "2026-05-08" not in output
 
 
+@pytest.mark.confirmed_source_fixture
 def test_category_snapshot_plan_lists_fallback_dates_without_writing(tmp_path, capsys) -> None:
     from stock_monitor.models import CategoryCatalogItem, CategoryMembershipSnapshot, Report
 
@@ -21304,6 +21312,7 @@ def test_category_snapshot_plan_lists_fallback_dates_without_writing(tmp_path, c
     assert repository.count_category_membership_snapshots() == 2
 
 
+@pytest.mark.confirmed_source_fixture
 def test_category_snapshot_plan_json_lists_missing_types_and_dated_dry_run_commands(tmp_path, capsys) -> None:
     from stock_monitor.models import CategoryCatalogItem, CategoryMembershipSnapshot, Report
 
@@ -21370,6 +21379,7 @@ def test_category_snapshot_plan_json_lists_missing_types_and_dated_dry_run_comma
     assert repository.count_category_membership_snapshots() == 3
 
 
+@pytest.mark.confirmed_source_fixture
 def test_category_snapshot_plan_summary_counts_source_date_refresh_commands(tmp_path, capsys) -> None:
     from stock_monitor.models import CategoryCatalogItem, Report
 

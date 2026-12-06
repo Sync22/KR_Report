@@ -149,13 +149,13 @@ export default async function MarketAtGlancePanel({ date, market, now, currentWa
           </p>
         </section>
         <section className="market-glance-block" aria-labelledby="market-glance-next">
-          <h3 id="market-glance-next">다음 개장 관전</h3>
+          <h3 id="market-glance-next">{currentWatch ? "다음 개장 관전" : "선택일 이후 개장 관전"}</h3>
           {nextDate ? <>
             <p className="market-glance-watch"><strong>{watchQuestion}</strong></p>
             {watchCheck ? <p className="market-glance-watch">{watchCheck}</p> : null}
             {!briefing ? <p className="market-glance-watch">{watchHold}</p> : null}
             <p className="market-glance-open">
-              <span>{briefing ? "대상 한국장" : currentWatch ? "한국장" : "선택일 기준"}</span>{" "}
+              <span>{briefing ? "대상 한국장" : currentWatch ? "한국장" : "다음 한국장"}</span>{" "}
               <time dateTime={nextDate}>{nextDate}</time>{localWatch ? " · 로컬 관전 예시" : null}
             </p>
             <p className="market-glance-evidence">

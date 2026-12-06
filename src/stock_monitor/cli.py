@@ -53,6 +53,7 @@ from stock_monitor.config import (
     DEFAULT_MARKET_HOLIDAYS,
     DEFAULT_MARKET_HOLIDAY_COVERAGE_YEARS,
     RuntimeConfig,
+    require_test_workspace_path,
 )
 from stock_monitor.db.repository import StockMonitorRepository
 from stock_monitor.fetch.naver_research import (
@@ -23542,7 +23543,7 @@ def _run_dev_fixture_db(
 ) -> int:
     if scenario != "visible-product-flow":
         raise ValueError(f"Unsupported fixture scenario: {scenario}")
-    resolved_output = output_path.expanduser().resolve()
+    resolved_output = require_test_workspace_path(output_path.expanduser().resolve())
     if resolved_output.exists():
         if not overwrite:
             raise FileExistsError(f"Fixture DB already exists: {resolved_output}")

@@ -60,7 +60,7 @@ export default async function DailyTabPage({ params, searchParams, currentWatch 
 
   return <DailyTabPanels
     main={<MainPanel params={panelParams} workspace={workspace} tracking={previousCandidateTracking} now={now} currentWatch={currentWatch} briefing={briefing} />}
-    watch={<CandidatePanel params={panelParams} searchParams={panelQuery} workspace={workspace} tracking={previousCandidateTracking} selectedObservationId={selectedObservationId} roundup={roundup} />}
+    watch={<CandidatePanel params={panelParams} searchParams={panelQuery} workspace={workspace} tracking={previousCandidateTracking} selectedObservationId={selectedObservationId} currentWatch={currentWatch} roundup={roundup} />}
     stock={<StockPanel params={panelParams} searchParams={panelQuery} workspace={workspace} />}
     chart={chartLabEnabled ? <ChartExplorerPanel businessDate={date} initialSymbol={initialSymbol} initialTimeframe={chartTimeframe} /> : null}
   />;

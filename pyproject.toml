@@ -23,6 +23,7 @@ dev = [
 [tool.pytest.ini_options]
 pythonpath = ["src"]
 testpaths = ["tests"]
+markers = ["confirmed_source_fixture: replay the original fixture rows only within the isolated pytest workspace"]
 
 [tool.setuptools.package-dir]
 "" = "src"

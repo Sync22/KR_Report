@@ -13,6 +13,7 @@ from typing import Iterator
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
+from stock_monitor.config import require_test_workspace_path
 from stock_monitor.db.schema import (
     SCHEMA_VERSION,
     SchemaMigrationStatus,
@@ -55,6 +56,7 @@ from stock_monitor.models import (
     WorkerState,
     collapse_whitespace,
 )
+from stock_monitor.report_source_integrity import is_confirmed_fixture_market_snapshot, is_confirmed_fixture_report
 from stock_monitor.summary import build_daily_summary_groups
 
 
@@ -71,7 +73,7 @@ class InsertResult:
 
 class StockMonitorRepository:
     def __init__(self, db_path: Path, *, timezone: str = "Asia/Seoul") -> None:
-        self.db_path = db_path
+        self.db_path = require_test_workspace_path(db_path)
         self.timezone = timezone
         self._active_read_connection: ContextVar[sqlite3.Connection | None] = ContextVar(
             "active_read_connection",
@@ -85,7 +87,7 @@ class StockMonitorRepository:
             yield active_connection
             return
 
-        connection = sqlite3.connect(self.db_path, timeout=30.0)
+        connection = sqlite3.connect(require_test_workspace_path(self.db_path), timeout=30.0)
         connection.row_factory = sqlite3.Row
         connection.execute("PRAGMA foreign_keys = ON")
         connection.execute("PRAGMA busy_timeout = 30000")
@@ -115,7 +117,7 @@ class StockMonitorRepository:
 
     def enable_wal_mode(self) -> str:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        connection = sqlite3.connect(self.db_path, timeout=30.0)
+        connection = sqlite3.connect(require_test_workspace_path(self.db_path), timeout=30.0)
         try:
             mode = connection.execute("PRAGMA journal_mode = WAL").fetchone()[0]
             connection.execute("PRAGMA synchronous = NORMAL")
@@ -643,6 +645,8 @@ class StockMonitorRepository:
 
     def insert_reports(self, reports: list[Report], *, queue_intraday_alerts: bool = False) -> InsertResult:
         normalized = [report.with_identity() for report in reports]
+        if any(is_confirmed_fixture_report(report) for report in normalized):
+            raise RuntimeError("Report insert refused: confirmed test fixture in input")
         inserted = 0
         inserted_reports: list[Report] = []
         intraday_batch_ids: list[str] = []
@@ -766,6 +770,10 @@ class StockMonitorRepository:
             connection.execute("BEGIN IMMEDIATE")
             date_key = business_date.isoformat()
             reports = self._list_reports_for_business_date(connection, business_date)
+            if any(is_confirmed_fixture_report(report) for report in reports):
+                raise RuntimeError(
+                    f"Report publication refused for {date_key}: confirmed test fixture in stored reports"
+                )
             published_at = datetime.now(ZoneInfo(self.timezone))
             groups = build_daily_summary_groups(reports, generated_at=published_at)
             summaries = [summary for summary, _ in groups]
@@ -784,60 +792,71 @@ class StockMonitorRepository:
                     for summary in previous_summaries
                 ):
                     return previous_summaries
-            connection.execute("DELETE FROM daily_stock_summaries WHERE business_date = ?", (date_key,))
-            connection.executemany(
-                """
-                INSERT INTO daily_stock_summaries (
-                    business_date,
-                    stock_name,
-                    stock_code,
-                    mention_count,
-                    broker_display,
-                    target_price_min,
-                    target_price_max,
-                    dominant_opinion,
-                    generated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                [
-                    (
-                        summary.business_date.isoformat(),
-                        summary.stock_name,
-                        summary.stock_code,
-                        summary.mention_count,
-                        summary.broker_display,
-                        summary.target_price_min,
-                        summary.target_price_max,
-                        summary.dominant_opinion,
-                        summary.generated_at.isoformat(),
-                    )
-                    for summary in summaries
-                ],
-            )
-            connection.execute("DELETE FROM report_membership_days WHERE business_date = ?", (date_key,))
-            connection.execute(
-                "INSERT INTO report_membership_days (business_date, generated_at) VALUES (?, ?)",
-                (date_key, published_at.isoformat()),
-            )
-            members = []
-            for summary, group in groups:
-                for report in group:
-                    if report.stock_code:
-                        method = "direct_code"
-                    elif summary.stock_code:
-                        method = "same_day_exact_name"
-                    else:
-                        method = "unlinked"
-                    members.append((date_key, report.identity_key, summary.stock_code, summary.stock_name, method))
-            connection.executemany(
-                """
-                INSERT INTO report_membership_members (
-                    business_date, identity_key, stock_code, stock_name, match_method
-                ) VALUES (?, ?, ?, ?, ?)
-                """,
-                members,
-            )
+            self._publish_daily_report_groups(connection, business_date, groups, published_at)
         return summaries
+
+    @staticmethod
+    def _publish_daily_report_groups(
+        connection: sqlite3.Connection,
+        business_date: date,
+        groups: list[tuple[DailyStockSummary, list[Report]]],
+        published_at: datetime,
+    ) -> None:
+        date_key = business_date.isoformat()
+        summaries = [summary for summary, _ in groups]
+        connection.execute("DELETE FROM daily_stock_summaries WHERE business_date = ?", (date_key,))
+        connection.executemany(
+            """
+            INSERT INTO daily_stock_summaries (
+                business_date,
+                stock_name,
+                stock_code,
+                mention_count,
+                broker_display,
+                target_price_min,
+                target_price_max,
+                dominant_opinion,
+                generated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            [
+                (
+                    summary.business_date.isoformat(),
+                    summary.stock_name,
+                    summary.stock_code,
+                    summary.mention_count,
+                    summary.broker_display,
+                    summary.target_price_min,
+                    summary.target_price_max,
+                    summary.dominant_opinion,
+                    summary.generated_at.isoformat(),
+                )
+                for summary in summaries
+            ],
+        )
+        connection.execute("DELETE FROM report_membership_days WHERE business_date = ?", (date_key,))
+        connection.execute(
+            "INSERT INTO report_membership_days (business_date, generated_at) VALUES (?, ?)",
+            (date_key, published_at.isoformat()),
+        )
+        members = []
+        for summary, group in groups:
+            for report in group:
+                if report.stock_code:
+                    method = "direct_code"
+                elif summary.stock_code:
+                    method = "same_day_exact_name"
+                else:
+                    method = "unlinked"
+                members.append((date_key, report.identity_key, summary.stock_code, summary.stock_name, method))
+        connection.executemany(
+            """
+            INSERT INTO report_membership_members (
+                business_date, identity_key, stock_code, stock_name, match_method
+            ) VALUES (?, ?, ?, ?, ?)
+            """,
+            members,
+        )
 
     @staticmethod
     def _report_summary_group_key(summary: DailyStockSummary) -> tuple[str, str]:
@@ -3073,6 +3092,8 @@ class StockMonitorRepository:
     def upsert_stock_market_daily(self, snapshots: list[StockMarketDailySnapshot]) -> int:
         if not snapshots:
             return 0
+        if any(is_confirmed_fixture_market_snapshot(snapshot) for snapshot in snapshots):
+            raise RuntimeError("Stock market snapshot insert refused: confirmed test fixture in input")
         with self.connect() as connection:
             with connection:
                 connection.executemany(

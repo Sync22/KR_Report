@@ -87,7 +87,27 @@ DEFAULT_MARKET_HOLIDAYS = (
 DEFAULT_MARKET_HOLIDAY_COVERAGE_YEARS = frozenset({2024, 2025, 2026})
 
 
+def _test_workspace() -> Path | None:
+    value = os.environ.get("STOCK_MONITOR_TEST_WORKSPACE")
+    if not value:
+        return None
+    workspace = Path(value)
+    if not workspace.is_absolute():
+        raise RuntimeError("STOCK_MONITOR_TEST_WORKSPACE must be an absolute path")
+    return workspace.resolve()
+
+
+def require_test_workspace_path(path: Path) -> Path:
+    workspace = _test_workspace()
+    if workspace is not None and not path.resolve().is_relative_to(workspace):
+        raise RuntimeError("Runtime path is outside the isolated test workspace")
+    return path
+
+
 def _read_dotenv(dotenv_path: Path) -> dict[str, str]:
+    workspace = _test_workspace()
+    if workspace is not None and not dotenv_path.resolve().is_relative_to(workspace):
+        return {}
     values: dict[str, str] = {}
     if not dotenv_path.exists():
         return values
@@ -179,11 +199,18 @@ class RuntimeConfig:
         db_path: Path | None = None,
         headless: bool | None = None,
     ) -> "RuntimeConfig":
-        project_root = root_dir or Path(__file__).resolve().parents[2]
+        workspace = _test_workspace()
+        default_root = workspace / "runtime" if workspace is not None else Path(__file__).resolve().parents[2]
+        project_root = root_dir or default_root
+        if workspace is not None:
+            project_root = project_root.resolve()
+            if not project_root.is_relative_to(workspace):
+                project_root = default_root
         env = _merged_env(project_root / ".env")
         data_dir = project_root / "data"
         env_db_path = env.get("STOCK_MONITOR_DB_PATH")
         resolved_db_path = db_path or (Path(env_db_path) if env_db_path else data_dir / "stock_monitor.db")
+        require_test_workspace_path(resolved_db_path)
         control_state_path = data_dir / "telegram_control_state.json"
         env_rotation_overlay_coordinates_path = env.get("STOCK_MONITOR_ROTATION_OVERLAY_COORDINATES_PATH")
         rotation_overlay_coordinates_path = (
@@ -201,6 +228,9 @@ class RuntimeConfig:
             if env_access_code_path
             else data_dir / "access_code.json"
         )
+        require_test_workspace_path(data_dir)
+        require_test_workspace_path(rotation_overlay_coordinates_path)
+        require_test_workspace_path(access_code_path)
         resolved_headless = headless if headless is not None else _parse_bool(
             env.get("STOCK_MONITOR_HEADLESS"),
             True,

@@ -72,6 +72,7 @@ def test_kronos_rejects_the_operating_database(tmp_path, monkeypatch, lab, confi
     if configuration == "environment":
         monkeypatch.setenv("STOCK_MONITOR_DB_PATH", str(operating))
     if configuration == "dotenv":
+        monkeypatch.chdir(project_root)
         (project_root / ".env").write_text("STOCK_MONITOR_DB_PATH=custom.db\n", encoding="utf-8")
     with pytest.raises(ValueError, match="operating database"):
         lab._connect(operating)

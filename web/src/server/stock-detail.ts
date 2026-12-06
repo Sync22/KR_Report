@@ -8,6 +8,7 @@ import { isBusinessDate } from "../domain/daily.ts";
 import { withReadOnlyDatabase } from "./sqlite.ts";
 import { reportEvidenceForStock, reportRowsSource } from "./report-evidence.ts";
 import { evaluateTargetObservation } from "./target-observation.ts";
+import confirmedReportFixtures from "./confirmed-report-fixtures.json" with { type: "json" };
 
 type DbRow = Record<string, unknown>;
 type SummaryRow = {
@@ -49,12 +50,16 @@ type FlowRow = {
   source: string;
 };
 type ReportRow = {
+  id: number;
   business_date: string;
   stock_name: string;
   broker_name: string;
   published_at: string;
   collected_at: string | null;
   target_price_value: number;
+  membership_verified: 0 | 1;
+  source_id: string | null;
+  source_url: string | null;
 };
 type NewsRow = {
   run_id: string;
@@ -304,11 +309,33 @@ function targetRevisionSummary(current: number | null, previous: number | null, 
 
 function targetReportRows(database: DatabaseSync, businessDate: string, stockCode: string): ReportRow[] {
   return database.prepare(`
-    SELECT business_date, stock_name, broker_name, published_at, collected_at, target_price_value
+    SELECT id, business_date, stock_name, broker_name, published_at, collected_at, target_price_value,
+           membership_verified, source_id, source_url
     FROM ${reportRowsSource(database)} r
     WHERE stock_code = ? AND business_date <= ? AND target_price_value IS NOT NULL
     ORDER BY business_date DESC, published_at DESC, broker_name ASC, id DESC
   `).all(stockCode, businessDate) as unknown as ReportRow[];
+}
+
+function confirmedFixtureReportIds(database: DatabaseSync, businessDate: string, stockCode: string): Set<number> {
+  const fixtures = new Map(confirmedReportFixtures
+    .filter((fixture) => fixture.stock_code === stockCode && fixture.business_date <= businessDate)
+    .map((fixture) => [fixture.identity_key, fixture]));
+  if (!fixtures.size) return new Set();
+
+  const rows = database.prepare(`
+    SELECT * FROM reports WHERE identity_key IN (${[...fixtures.keys()].map(() => "?").join(", ")})
+  `).all(...fixtures.keys());
+  const matchingIds = rows.filter((row) => {
+    const fixture = fixtures.get(String(row.identity_key));
+    return fixture && Object.entries(fixture).every(([field, expected]) => row[field] === expected);
+  }).map((row) => Number(row.id));
+  return new Set(matchingIds);
+}
+
+function traceableResearchId(row: ReportRow): string | null {
+  const id = row.source_id;
+  return id && /^\d+$/.test(id) && row.source_url === `https://stock.naver.com/research/company/${id}` ? id : null;
 }
 
 function normalizeBroker(broker: string): string {
@@ -324,7 +351,10 @@ function comparableBrokerTarget(row: ReportRow, rows: ReportRow[]): ReportRow | 
   const previous = sameBroker.find((candidate) => candidate.business_date < row.business_date);
   if (!previous || sameBroker.some((candidate) => candidate.business_date === previous.business_date &&
     candidate.target_price_value !== previous.target_price_value)) return undefined;
-  return previous;
+  if (row.membership_verified && previous.membership_verified) return previous;
+  const currentId = traceableResearchId(row);
+  const previousId = traceableResearchId(previous);
+  return currentId && previousId && currentId !== previousId ? previous : undefined;
 }
 
 function targetPriceTrail(
@@ -356,10 +386,14 @@ function targetPriceTrail(
   const latestRow = rows[0];
   const latest = latestRow?.target_price_value ?? null;
   const isSelectedDateComparison = latestRow?.business_date === businessDate &&
-    (evidence.status === "published" || (evidence.status === "legacy_unverified" && evidence.summary_count === null));
-  const latestPrevious = isSelectedDateComparison ? comparableBrokerTarget(latestRow, rows) : undefined;
-  const previousTarget = latestPrevious?.target_price_value ?? null;
-  const [direction, directionLabel] = targetRevisionDirection(latest, previousTarget);
+    (evidence.status === "published" || evidence.status === "legacy_unverified");
+  const highlighted = isSelectedDateComparison
+    ? reportItems.find((item) => item.business_date === businessDate && item.direction !== null)
+    : undefined;
+  const previousDate = highlighted?.previous_business_date ?? null;
+  const previousTarget = highlighted?.previous_target_price_value ?? null;
+  const direction = highlighted?.direction ?? null;
+  const directionLabel = highlighted?.direction_label ?? null;
   const attainment = currentPrice !== null && latest !== null && latest !== 0
     ? roundHalfEven(currentPrice / latest * 100, 1)
     : null;
@@ -399,8 +433,8 @@ function targetPriceTrail(
     recommendation: false,
     business_date: businessDate,
     stock_code: stockCode,
-    summary: latestPrevious
-      ? `${latestRow.broker_name} · ${latestPrevious.business_date} 대비 · ${targetRevisionSummary(latest, previousTarget, direction)}`
+    summary: highlighted && previousDate
+      ? `${highlighted.broker_name} · ${previousDate} 대비 · ${targetRevisionSummary(highlighted.target_price_value, previousTarget, direction)}`
       : isSelectedDateComparison
         ? targetRevisionSummary(latest, previousTarget, direction)
         : "선택일 목표가 조정 비교 근거를 확인할 수 없습니다.",
@@ -1071,16 +1105,19 @@ function relatedContext(database: DatabaseSync, businessDate: string, stockCode:
 
 export function buildStockDetailSnapshotFromDatabase(database: DatabaseSync, businessDate: string, stockCode: string): Record<string, unknown> {
   validInputs(businessDate, stockCode);
-  const reports = database.prepare(`
-    SELECT stock_name, stock_code, title, broker_name, published_at,
+  const knownFixtures = confirmedFixtureReportIds(database, businessDate, stockCode);
+  const storedReports = database.prepare(`
+    SELECT id, stock_name, stock_code, title, broker_name, published_at,
            target_price_value, opinion_normalized, source_url
     FROM ${reportRowsSource(database)} r
     WHERE business_date = ? AND stock_code = ?
     ORDER BY published_at DESC, broker_name ASC, title ASC, id ASC
   `).all(businessDate, stockCode) as unknown as {
-    stock_name: string; stock_code: string; title: string; broker_name: string; published_at: string;
+    id: number; stock_name: string; stock_code: string; title: string; broker_name: string; published_at: string;
     target_price_value: number | null; opinion_normalized: string | null; source_url: string | null;
   }[];
+  const reports = storedReports.filter((report) => !knownFixtures.has(report.id));
+  const fixtureCount = storedReports.length - reports.length;
   const marketRow = database.prepare(`
     SELECT business_date, stock_code, stock_name, market, close_price, change_percent,
            high_price, volume, turnover, fetched_at, source
@@ -1100,6 +1137,10 @@ export function buildStockDetailSnapshotFromDatabase(database: DatabaseSync, bus
     ORDER BY mention_count DESC, stock_name ASC LIMIT 1
   `).get(businessDate, stockCode) as unknown as SummaryRow | undefined;
   const reportEvidence = reportEvidenceForStock(database, businessDate, stockCode, summary?.mention_count ?? null, reports.length);
+  if (fixtureCount > 0) {
+    const fixtureMessage = `확인된 테스트 자료 ${fixtureCount}건은 저장 리포트 목록과 목표가 비교에서 제외했습니다.`;
+    reportEvidence.message = reportEvidence.message ? `${reportEvidence.message} ${fixtureMessage}` : fixtureMessage;
+  }
   const stockName = summary?.stock_name ?? reports[0]?.stock_name ?? marketRow?.stock_name ??
     krxMetadata?.stock_name ?? stockMetadata?.stock_name ?? null;
   const current = new Date();
@@ -1107,7 +1148,7 @@ export function buildStockDetailSnapshotFromDatabase(database: DatabaseSync, bus
   const flow = investorFlow(database, businessDate, stockCode);
   const flowTabsDto = flowTabs(database, businessDate, stockCode);
   const news = newsObservationDetail(database, businessDate, stockCode, stockName);
-  const targetRows = targetReportRows(database, businessDate, stockCode);
+  const targetRows = targetReportRows(database, businessDate, stockCode).filter((report) => !knownFixtures.has(report.id));
   const progress = targetProgress(database, businessDate, stockCode, summary ?? null, marketRow ?? null);
   const trail = targetPriceTrail(targetRows, businessDate, stockCode, marketRow?.close_price ?? null, reportEvidence);
   const journey = targetJourney(database, targetRows, businessDate, stockCode);

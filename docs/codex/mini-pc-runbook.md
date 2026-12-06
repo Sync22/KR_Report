@@ -950,6 +950,26 @@ Current DB retention/backup policy:
 | Cleanup command | Use `python -m stock_monitor db-cleanup --dry-run --retention-days 183` first. Actual deletion requires `--confirm` when rows are affected. |
 | VACUUM | Use `python -m stock_monitor db-vacuum --dry-run` monthly or after large cleanup. Actual VACUUM requires `--confirm`; do not run it weekly by default. |
 
+
+### Exact Source-Fixture Audit and Rehearsal
+
+Pytest clears inherited runtime settings at startup, uses its temporary workspace for default application data, and rejects database and control paths that resolve outside that workspace. Use a disposable folder for an explicit `--basetemp`. The web unit-test command clears the inherited runtime settings before loading unit tests. Approved fixtures configure their own data. The operator runtime keeps the normal DB and credential configuration.
+
+Confirmed report fixtures cause an insert or dated summary publication to fail before mutating the batch or replacing a prior generation. A confirmed KRX price fixture is rejected at snapshot insertion. The preventive release has no schema migration or historical repair step. It can be rolled back by restoring the previous compatible Python and Next builds, without switching the database or editing delivery state.
+
+Use an explicit, absolute SQLite path with the intended project Python. The audit opens that path read-only and does not load runtime configuration.
+
+```powershell
+python -m stock_monitor.report_source_integrity_audit --db "C:\path\to\reviewed-backup.sqlite"
+python -m stock_monitor.report_source_integrity_audit --db "C:\path\to\reviewed-backup.sqlite" --simulation-copy "C:\path\to\new-rehearsal.sqlite"
+```
+
+The audit recognizes ten exact report records and one exact KRX price record from the documented May 7–8, 2026 test fixtures. Compare raw, summary and published counts per date and stock. A missing publication appears as null. A matching identity or date/stock/source key with differing values is reported for review. Missing URLs alone do not classify a report.
+
+The second command uses SQLite Backup to create a new disposable schema 14 copy. It retains the original report rows and republishes the affected dates with only confirmed report fixtures excluded. The copy keeps the exact KRX row in a separate rehearsal quarantine table, with no replacement price. The command checks that report, news, delivery, intraday batch and worker-state table contents stay the same. It refuses incomplete raw coverage or changes to unrelated summary groups on the same dates. Existing publications also require unrelated report identities and group assignments to agree.
+
+Use the JSON before and after counts and the copy's stored views for review. Some baseline readers still query the preserved raw report rows. Use the rehearsal to assess the dated publication scope; separately review any historical baseline or research result that bypasses membership before production remediation. The rehearsal does not recalculate retrospective candidate ranks, replay a backtest or revise previously delivered messages. Retain the verified source backup, keep the rehearsal copy out of scheduler and production paths, and discard the copy to reverse the rehearsal. Production remediation requires a separate reviewed backup, scope decision and recovery plan. The tool has no production apply command.
+
 ## Mini PC Operation Profile Decisions
 
 Before leaving the mini PC unattended, decide and record:

@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 import test from "node:test";
 
 import { isStockDetailSnapshot } from "../src/domain/stocks.ts";
+import confirmedReportFixtures from "../src/server/confirmed-report-fixtures.json" with { type: "json" };
 
 const businessDate = "2026-10-08";
 const stockCode = "005930";
@@ -198,8 +199,10 @@ test("stock detail shares dated report evidence and preserves the Python DTO's m
     assert.equal(legacyEvidence.status, "legacy_unverified");
     assert.equal(legacyEvidence.summary_count, 2);
     assert.equal(legacyEvidence.stored_count, 2);
-    assert.equal(snapshot.target_price_trail.direction, null);
-    assert.match(snapshot.target_price_trail.summary, /선택일 목표가 조정 비교 근거/);
+    assert.equal(snapshot.target_price_trail.direction, "up");
+    assert.match(snapshot.target_price_trail.summary, /NH투자증권 · 2026-10-07 대비 · 목표가 ↑ 95,000 → 110,000/);
+    assert.equal(snapshot.target_price_trail.items[0].direction, snapshot.target_price_trail.direction);
+    assert.equal(snapshot.target_price_trail.items[0].previous_business_date, "2026-10-07");
     const { now: _pythonEmptyNow, target_price_trail: _pythonEmptyTrail, report_empty_state: _pythonEmptyState, ...expectedEmpty } = pythonEmptySnapshot;
     const { now: _nextEmptyNow, target_price_trail: _nextEmptyTrail, report_empty_state: _nextEmptyState,
       report_evidence: emptyEvidence, ...actualEmpty } = emptySnapshot;
@@ -261,6 +264,48 @@ test("stock detail shares dated report evidence and preserves the Python DTO's m
         const stamp = date + "T11:00:00";
         rawReport.run(key, code, key, stamp, date, target, stamp);
       };
+      const updateSource = database.prepare("UPDATE reports SET source_url = ?, source_id = ? WHERE identity_key = ?");
+      updateSource.run("https://stock.naver.com.evil.invalid/research/company/3", "3", "detail-3");
+      const wrongHost = service.getStockDetailSnapshot(businessDate, stockCode);
+      assert.equal(wrongHost.target_price_trail.direction, null);
+      assert.equal(wrongHost.target_price_trail.items[0].direction, null);
+      updateSource.run("https://stock.naver.com/research/company/31", "3", "detail-3");
+      assert.equal(service.getStockDetailSnapshot(businessDate, stockCode).target_price_trail.direction, null);
+      updateSource.run(null, "3", "detail-3");
+      assert.equal(service.getStockDetailSnapshot(businessDate, stockCode).target_price_trail.direction, null);
+      updateSource.run("https://stock.naver.com/research/company/3", "3", "detail-3");
+      addReport("unmatched-latest", stockCode, businessDate, 130000);
+      database.prepare("UPDATE reports SET broker_name = '비교 대상 없는 증권사' WHERE identity_key = ?").run("unmatched-latest");
+      updateSource.run("https://stock.naver.com/research/company/4", "4", "unmatched-latest");
+      database.exec("UPDATE report_membership_legacy_boundary SET last_report_id = (SELECT MAX(id) FROM reports)");
+      const newerDifferentBroker = service.getStockDetailSnapshot(businessDate, stockCode);
+      assert.equal(newerDifferentBroker.report_evidence.status, "legacy_unverified");
+      assert.equal(newerDifferentBroker.target_price_trail.current_target_price, 130000);
+      assert.equal(newerDifferentBroker.target_price_trail.items[0].direction, null);
+      assert.match(newerDifferentBroker.target_price_trail.summary, /NH투자증권.*95,000 → 110,000/);
+      database.prepare("DELETE FROM reports WHERE identity_key = ?").run("unmatched-latest");
+
+      const stockReportFixture = confirmedReportFixtures.find((report) => report.stock_code === stockCode &&
+        report.business_date === "2026-05-08" && report.target_price_value !== null);
+      assert.ok(stockReportFixture);
+      const fixtureFields = Object.keys(stockReportFixture);
+      database.prepare(`INSERT INTO reports (${fixtureFields.join(", ")})
+                        VALUES (${fixtureFields.map(() => "?").join(", ")})`).run(...Object.values(stockReportFixture));
+      addReport("url-less-unclassified", stockCode, "2026-05-08", 121000);
+      database.exec("UPDATE report_membership_legacy_boundary SET last_report_id = (SELECT MAX(id) FROM reports)");
+      const fixtureDay = service.getStockDetailSnapshot("2026-05-08", stockCode);
+      assert.deepEqual(fixtureDay.reports.map((item) => item.title), ["url-less-unclassified"]);
+      assert.match(fixtureDay.report_evidence.message, /확인된 테스트 자료 1건/);
+      assert.equal(fixtureDay.target_price_trail.current_target_price, 121000);
+      assert.equal(fixtureDay.target_price_trail.items.length, 1);
+      assert.equal(fixtureDay.target_price_trail.direction, null);
+      database.prepare("UPDATE reports SET collected_at = ? WHERE identity_key = ?")
+        .run("2026-05-08T18:00:01", stockReportFixture.identity_key);
+      const nearMatch = service.getStockDetailSnapshot("2026-05-08", stockCode);
+      assert.equal(nearMatch.reports.length, 2);
+      assert.doesNotMatch(nearMatch.report_evidence.message, /확인된 테스트 자료/);
+      database.prepare("DELETE FROM reports WHERE identity_key IN (?, ?)")
+        .run(stockReportFixture.identity_key, "url-less-unclassified");
       database.prepare(`
         INSERT INTO daily_stock_summaries (business_date, stock_name, stock_code, mention_count, broker_display,
                                           target_price_min, target_price_max, dominant_opinion, generated_at)

@@ -60,7 +60,7 @@ export default async function DailyPage({ params }: Readonly<{ params: Promise<{
       <div className="overview-actions">
         <section className="overview-action-card overview-action-primary" aria-labelledby="overview-first-heading">
           <p className="eyebrow">먼저 확인</p>
-          <h2 id="overview-first-heading">오늘의 관찰 후보</h2>
+          <h2 id="overview-first-heading">선택일 관찰 후보</h2>
           <p>Main Top2와 저장된 관찰 후보의 근거를 확인합니다.</p>
           <div className="page-action-row">
             <a className="action-primary" href={`/daily/${date}/main`}>Main Top2 보기 <span aria-hidden="true">→</span></a>

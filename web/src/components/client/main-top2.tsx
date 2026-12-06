@@ -26,6 +26,7 @@ import {
 
 type Props = {
   businessDate: string;
+  heading: string;
   briefingHeadline: string | null;
   marketAtGlance: React.ReactNode;
   reportCount: number | null;
@@ -186,7 +187,7 @@ function safeCandidateResearchUrl(value: string | undefined, kind: "search" | "r
   }
 }
 
-export default function MainTop2Client({ businessDate, briefingHeadline, marketAtGlance, reportCount, summaryStockCount, candidates, marketReferences, canOverlapIntradayMarketTop, intradayMarketTopReason }: Props) {
+export default function MainTop2Client({ businessDate, heading, briefingHeadline, marketAtGlance, reportCount, summaryStockCount, candidates, marketReferences, canOverlapIntradayMarketTop, intradayMarketTopReason }: Props) {
   const codes = candidates.map((item) => item.stock_code);
   const [quoteLoading, setQuoteLoading] = useState(false);
   const [quoteError, setQuoteError] = useState("");
@@ -264,7 +265,7 @@ export default function MainTop2Client({ businessDate, briefingHeadline, marketA
       <header className="main-edition-heading">
         <div className="main-edition-title">
           <p className="eyebrow">MAIN / 저장 리서치</p>
-          <h1>오늘의 관찰</h1>
+          <h1>{heading}</h1>
         </div>
         <div className="main-edition-headline-row">
           <p className="main-edition-headline">{briefingHeadline || "선택 날짜의 저장 리포트 요약입니다."}</p>

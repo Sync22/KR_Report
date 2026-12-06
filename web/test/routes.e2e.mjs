@@ -34,6 +34,25 @@ test("root opens the latest Main view without an access-code", async () => {
   assert.doesNotMatch(html, /입장코드|로그인/i);
 });
 
+test("current routes and explicit-date routes identify their observation windows", async () => {
+  const archive = await (await fetch(new URL("/api/archive?limit=1", origin))).json();
+  assert.match(archive.latest_business_date, /^\d{4}-\d{2}-\d{2}$/);
+  const date = archive.latest_business_date;
+  const cases = [
+    ["/", /<h1>오늘의 관찰<\/h1>/, /<h3 id="market-glance-next">다음 개장 관전<\/h3>/],
+    ["/watch", /<h1 id="watch-candidates-heading">오늘의 관찰 후보/, /<h3 id="market-glance-next">다음 개장 관전<\/h3>/],
+    [`/daily/${date}/main`, /<h1>선택일 관찰 기록<\/h1>/, /<h3 id="market-glance-next">선택일 이후 개장 관전<\/h3>/],
+    [`/daily/${date}/candidates`, /<h1 id="watch-candidates-heading">선택일 관찰 후보/, /<h3 id="market-glance-next">선택일 이후 개장 관전<\/h3>/],
+  ];
+  for (const [pathname, heading, marketHeading] of cases) {
+    const response = await fetch(new URL(pathname, origin));
+    assert.equal(response.status, 200, pathname);
+    const html = await response.text();
+    assert.match(html, heading, pathname);
+    assert.match(html, marketHeading, pathname);
+  }
+});
+
 test("V2 renders the independent date, candidate, evidence, and stock-detail screen", async () => {
   const response = await fetch(new URL("/v2?date=2026-10-08", origin), { redirect: "manual" });
   assert.equal(response.status, 200);

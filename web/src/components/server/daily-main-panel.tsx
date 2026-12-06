@@ -37,11 +37,12 @@ export default async function MainTop2Page({ params, workspace, tracking = null,
 }>) {
   const { date } = await params;
   if (!isBusinessDate(date)) notFound();
+  const heading = currentWatch ? "오늘의 관찰" : "선택일 관찰 기록";
   const marketAtGlance = <MarketAtGlancePanel date={date} market={workspace.marketAtGlance} now={now} currentWatch={currentWatch} briefing={briefing} />;
   const payload: unknown = workspace.candidates;
   const dailySnapshot: unknown = workspace.daily;
-  if (!payload) return <main><p className="eyebrow">Stock Monitor · 공개 web-view</p><h1>Main · 우선 확인</h1>{marketAtGlance}<Message>저장된 후보를 불러오지 못했습니다.</Message><PreviousCandidatePanel tracking={tracking} headingId="main-previous-candidate-heading" detail={false} /></main>;
-  if (!isCandidateEvidenceSnapshot(payload, date)) return <main><p className="eyebrow">Stock Monitor · 공개 web-view</p><h1>Main · 우선 확인</h1>{marketAtGlance}<Message>후보 응답 형식을 확인할 수 없습니다.</Message><PreviousCandidatePanel tracking={tracking} headingId="main-previous-candidate-heading" detail={false} /></main>;
+  if (!payload) return <main><p className="eyebrow">Stock Monitor · 공개 web-view</p><h1>{heading}</h1>{marketAtGlance}<Message>저장된 후보를 불러오지 못했습니다.</Message><PreviousCandidatePanel tracking={tracking} headingId="main-previous-candidate-heading" detail={false} /></main>;
+  if (!isCandidateEvidenceSnapshot(payload, date)) return <main><p className="eyebrow">Stock Monitor · 공개 web-view</p><h1>{heading}</h1>{marketAtGlance}<Message>후보 응답 형식을 확인할 수 없습니다.</Message><PreviousCandidatePanel tracking={tracking} headingId="main-previous-candidate-heading" detail={false} /></main>;
   const candidates = payload.rows.filter((row) => row.selected).slice(0, 2);
   const daily = isDailySnapshot(dailySnapshot, date) ? dailySnapshot : null;
   const mainFreshnessItems = daily?.source_freshness_summary.items.filter((item) => item.key !== "toss_etf" && item.key !== "toss_openapi") ?? [];
@@ -79,8 +80,9 @@ export default async function MainTop2Page({ params, workspace, tracking = null,
   }));
   return (
     <main className="main-board">
-      {!candidates.length ? <section className="main-priority-card"><h1>오늘의 관찰</h1>{marketAtGlance}<Message>선택일 저장 후보가 없습니다.</Message></section> : <MainTop2Client
+      {!candidates.length ? <section className="main-priority-card"><h1>{heading}</h1>{marketAtGlance}<Message>선택일 저장 후보가 없습니다.</Message></section> : <MainTop2Client
         businessDate={date}
+        heading={heading}
         briefingHeadline={briefingHeadline}
         marketAtGlance={marketAtGlance}
         reportCount={daily?.report_count ?? null}
