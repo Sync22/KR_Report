@@ -46,7 +46,7 @@ export default async function DailyTabPage({ params, searchParams, currentWatch 
   const roundup = buildOvernightIssues(roundupDate, now, undefined, undefined, briefing);
   let workspace: DailyTabWorkspace;
   try {
-    workspace = getDailyTabWorkspace(date, selectedStockCode, now);
+    workspace = getDailyTabWorkspace(date, selectedStockCode, now, currentWatch);
   } catch {
     workspace = { daily: null, candidates: null, stocks: null, selectedStockDetail: null, marketAtGlance: null };
   }

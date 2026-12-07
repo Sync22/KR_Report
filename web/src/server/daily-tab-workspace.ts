@@ -33,6 +33,7 @@ export function buildDailyTabWorkspaceFromDatabase(
   businessDate: string,
   selectedStockCode: string | null,
   now = new Date(),
+  current = false,
 ): DailyTabWorkspace {
   if (!isBusinessDate(businessDate)) throw new RangeError("Invalid daily tab date");
 
@@ -77,16 +78,18 @@ export function buildDailyTabWorkspaceFromDatabase(
     ? rawSelectedStockDetail
     : null;
 
-  const marketAtGlance = read(() => buildMarketAtGlanceFromDatabase(database, businessDate, now));
+  const marketAtGlance = read(() => buildMarketAtGlanceFromDatabase(database, businessDate, now, current));
   return { daily, candidates, stocks, selectedStockDetail, marketAtGlance };
 }
 
-export function getDailyTabWorkspace(businessDate: string, selectedStockCode: string | null, now = new Date()): DailyTabWorkspace {
+export function getDailyTabWorkspace(
+  businessDate: string, selectedStockCode: string | null, now = new Date(), current = false,
+): DailyTabWorkspace {
   if (!isBusinessDate(businessDate)) throw new RangeError("Invalid daily tab date");
   return withReadOnlyDatabase((database) => {
     database.exec("BEGIN");
     try {
-      const workspace = buildDailyTabWorkspaceFromDatabase(database, businessDate, selectedStockCode, now);
+      const workspace = buildDailyTabWorkspaceFromDatabase(database, businessDate, selectedStockCode, now, current);
       database.exec("COMMIT");
       return workspace;
     } catch (error) {

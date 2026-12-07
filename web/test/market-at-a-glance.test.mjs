@@ -52,12 +52,14 @@ test("selected date uses the stored Toss returns and confirms a comparable forei
   flow(thursday, -99, { market: "KOSDAQ" });
   flow(thursday, -99, { investor: "기관" });
   assert.deepEqual(buildMarketAtGlanceFromDatabase(db, friday, weekendNow), {
-    kospi: -5.01, kosdaq: -5.92,
+    marketDate: friday, indexDate: friday, kospi: -5.01, kosdaq: -5.92,
     indexComparison: { direction: "down", gapPp: 0.91, widerMarket: "코스닥" },
     turnoverChangePercent: 22.5,
     foreignFlow: -1_430_000_000_000, foreignFlowChange: -2_380_000_000_000,
     institutionFlow: 580_000_000_000, flowStoredAt: `${friday}T20:00:00+09:00`,
-    comparisonDate: thursday, previousFlow: { date: thursday, amount: 950_000_000_000 }, reversal: true,
+    comparisonDate: thursday,
+    previousFlow: { date: thursday, amount: 950_000_000_000, storedAt: `${thursday}T20:00:00+09:00` },
+    olderFlow: null, reversal: true,
   });
   assert.equal(buildMarketAtGlanceFromDatabase(db, saturday, weekendNow), null);
 });
@@ -75,12 +77,97 @@ test("missing previous trading day, mismatched units and post-date arrivals neve
   flow(thursday, 400, { fetchedAt: "2026-12-04T00:01:00+09:00" });
   flow(friday, -100);
   assert.deepEqual(buildMarketAtGlanceFromDatabase(db, friday, weekendNow), {
-    kospi: 0, kosdaq: null, indexComparison: null, turnoverChangePercent: null,
+    marketDate: friday, indexDate: friday, kospi: 0, kosdaq: null, indexComparison: null, turnoverChangePercent: null,
     foreignFlow: -100, foreignFlowChange: null, institutionFlow: null, flowStoredAt: `${friday}T20:00:00+09:00`,
-    comparisonDate: thursday, previousFlow: null, reversal: false,
+    comparisonDate: thursday, previousFlow: null, olderFlow: null, reversal: false,
   });
   assert.equal(buildMarketAtGlanceFromDatabase(db, friday, new Date("2026-12-04T19:59:00+09:00")).foreignFlow, null);
   assert.equal(buildMarketAtGlanceFromDatabase(db, thursday, weekendNow).foreignFlow, null);
+});
+
+test("current Main advances indices and flow independently while historical selections stay exact", (t) => {
+  const { db, index, flow } = fixture(t);
+  const morning = new Date("2026-12-07T10:00:00+09:00");
+  const receipt = `${monday}T09:30:00+09:00`;
+  index(friday, "KOSPI", -5.01);
+  index(friday, "KOSDAQ", -5.92);
+  flow(friday, -1_430_000_000_000);
+  index(saturday, "KOSPI", 49);
+  flow(saturday, 49);
+  index(monday, "KOSDAQ", 55, { fetchedAt: `${monday}T10:30:00+09:00` });
+  index(monday, "KOSPI", 55, { source: "krx", fetchedAt: receipt });
+  flow(monday, 55, { market: "KOSDAQ", fetchedAt: receipt });
+  flow(monday, 55, { unit: "백만원", fetchedAt: receipt });
+  flow(monday, 55, { source: "krx", fetchedAt: receipt });
+  flow(monday, 55, { fetchedAt: `${monday}T10:30:00+09:00` });
+
+  const read = () => buildMarketAtGlanceFromDatabase(db, monday, morning, true);
+  const initial = read();
+  assert.equal(initial.marketDate, monday);
+  assert.equal(initial.indexDate, friday);
+  assert.deepEqual([initial.kospi, initial.kosdaq], [-5.01, -5.92]);
+  assert.equal(initial.foreignFlow, null);
+  assert.equal(initial.previousFlow?.amount, -1_430_000_000_000);
+  assert.equal(initial.foreignFlowChange, null);
+  assert.equal(initial.reversal, false);
+  assert.deepEqual(buildMarketAtGlanceFromDatabase(db, friday, morning, true), initial);
+
+  const dated = buildMarketAtGlanceFromDatabase(db, monday, morning);
+  assert.equal(dated.indexDate, null);
+  assert.equal(dated.foreignFlow, null);
+  assert.equal(dated.previousFlow?.date, friday);
+
+  index(monday, "KOSPI", 0, { fetchedAt: receipt });
+  const partial = read();
+  assert.equal(partial.indexDate, monday);
+  assert.deepEqual([partial.kospi, partial.kosdaq], [0, null]);
+  assert.equal(partial.indexComparison, null);
+  assert.deepEqual(partial.previousFlow, initial.previousFlow);
+  assert.equal(partial.foreignFlow, null);
+
+  index(monday, "KOSDAQ", 0, { fetchedAt: receipt });
+  flow(monday, 0, { fetchedAt: receipt });
+  flow(monday, 300, { investor: "기관", fetchedAt: receipt });
+  const complete = read();
+  assert.equal(complete.indexComparison?.direction, "flat");
+  assert.equal(complete.foreignFlow, 0);
+  assert.equal(complete.institutionFlow, 300);
+  assert.equal(complete.foreignFlowChange, 1_430_000_000_000);
+  assert.equal(complete.reversal, false);
+  assert.equal(complete.flowStoredAt, receipt);
+  const past = buildMarketAtGlanceFromDatabase(db, friday, morning);
+  assert.equal(past.indexDate, friday);
+  assert.equal(past.foreignFlow, -1_430_000_000_000);
+});
+
+test("older foreign cash remains separately dated when the previous trading day is missing", (t) => {
+  const { db, index, flow } = fixture(t);
+  const morning = new Date("2026-12-07T10:00:00+09:00");
+  index(friday, "KOSPI", -1);
+  index(friday, "KOSDAQ", -2, { fetchedAt: `${friday}T20:05:00+09:00` });
+  flow(thursday, -100);
+  flow(friday, 30, { investor: "기관" });
+  index(monday, "KOSPI", "missing", { fetchedAt: `${monday}T09:30:00+09:00` });
+  flow(friday, "missing");
+
+  const current = buildMarketAtGlanceFromDatabase(db, monday, morning, true);
+  assert.equal(current.indexDate, friday);
+  assert.equal(current.indexComparison, null);
+  assert.equal(current.previousFlow, null);
+  assert.equal(current.foreignFlow, null);
+  assert.equal(current.olderFlow?.date, thursday);
+  assert.equal(current.olderFlow?.amount, -100);
+  assert.equal(current.institutionFlow, null);
+  assert.equal(current.foreignFlowChange, null);
+  assert.equal(buildMarketAtGlanceFromDatabase(db, monday, morning).olderFlow, null);
+
+  flow(monday, 300, { fetchedAt: `${monday}T09:35:00+09:00` });
+  const fresh = buildMarketAtGlanceFromDatabase(db, monday, morning, true);
+  assert.equal(fresh.indexDate, friday);
+  assert.equal(fresh.foreignFlow, 300);
+  assert.equal(fresh.foreignFlowChange, null);
+  assert.equal(fresh.reversal, false);
+  assert.equal(fresh.olderFlow, null);
 });
 
 test("Toss flow at zero and two periods of net selling are not reversals", (t) => {

@@ -29,10 +29,14 @@ function finiteNumber(value: unknown): number | null {
   return typeof value === "number" && Number.isFinite(value) ? value : null;
 }
 
-type StoredIndexRows = ReadonlyArray<Record<string, unknown>>;
+type StoredRows = ReadonlyArray<Record<string, unknown>>;
 
-function combinedTurnover(rows: StoredIndexRows): number | null {
-  if (rows.length !== 2 || rows[0]?.fetched_at !== rows[1]?.fetched_at) return null;
+function sameIndexReceipt(rows: StoredRows): boolean {
+  return rows.length === 2 && rows[0].fetched_at === rows[1].fetched_at;
+}
+
+function combinedTurnover(rows: StoredRows): number | null {
+  if (!sameIndexReceipt(rows)) return null;
   const kospi = finiteNumber(rows.find(row => row.index_series === "KOSPI")?.turnover);
   const kosdaq = finiteNumber(rows.find(row => row.index_series === "KOSDAQ")?.turnover);
   return kospi !== null && kospi >= 0 && kosdaq !== null && kosdaq >= 0 ? kospi + kosdaq : null;
@@ -48,7 +52,33 @@ function compareIndexMoves(kospi: number | null, kosdaq: number | null) {
   return { direction, gapPp: Math.abs(gap), widerMarket: gap > 0 ? "코스피" : gap < 0 ? "코스닥" : null } as const;
 }
 
+type StoredFlow = { date: string; amount: number; storedAt: string };
+
+const SNAPSHOT_WINDOW = `
+  julianday(fetched_at) >= julianday(business_date || 'T00:00:00+09:00')
+  AND julianday(fetched_at) < julianday(business_date || 'T00:00:00+09:00', '+1 day')
+  AND julianday(fetched_at) <= julianday(?)
+`;
+
+function latestTradingSnapshot(rows: Iterable<Record<string, unknown>>): string | null {
+  for (const row of rows) {
+    const date = row.business_date;
+    if (finiteNumber(row.value) !== null && typeof date === "string" &&
+        isTradingCalendarDateSupported(date) && isTradingBusinessDay(date)) return date;
+  }
+  return null;
+}
+
+function storedForeignFlow(date: string, rows: StoredRows): StoredFlow | null {
+  const row = rows.find(item => item.investor_type === "외국인");
+  const amount = finiteNumber(row?.net_buy_amount);
+  return amount !== null && typeof row?.fetched_at === "string"
+    ? { date, amount, storedAt: row.fetched_at } : null;
+}
+
 export type MarketAtGlance = {
+  marketDate: string;
+  indexDate: string | null;
   kospi: number | null;
   kosdaq: number | null;
   indexComparison: ReturnType<typeof compareIndexMoves>;
@@ -57,61 +87,80 @@ export type MarketAtGlance = {
   foreignFlowChange: number | null;
   institutionFlow: number | null;
   flowStoredAt: string | null;
-  previousFlow: { date: string; amount: number } | null;
+  previousFlow: StoredFlow | null;
+  olderFlow: StoredFlow | null;
   comparisonDate: string | null;
   reversal: boolean;
 };
 
-export function buildMarketAtGlanceFromDatabase(database: DatabaseSync, date: string, now: Date): MarketAtGlance | null {
-  if (!isTradingBusinessDay(date) || date > localDateTime(now, SEOUL).date) return null;
+export function buildMarketAtGlanceFromDatabase(
+  database: DatabaseSync, date: string, now: Date, current = false,
+): MarketAtGlance | null {
+  const today = localDateTime(now, SEOUL).date;
+  if (!isBusinessDate(date) || date > today || (!current && !isTradingBusinessDay(date))) return null;
 
+  const marketDate = current ? today : date;
   const asOf = now.toISOString();
-  const comparisonDate = adjacentTradingDay(date, -1);
+  const comparisonDate = adjacentTradingDay(marketDate, -1);
+  const indexFilter = `
+    source = 'toss_openapi' AND index_class = 'toss'
+    AND ((index_series = 'KOSPI' AND index_name = '코스피') OR (index_series = 'KOSDAQ' AND index_name = '코스닥'))
+    AND ${SNAPSHOT_WINDOW}
+  `;
   const indexQuery = database.prepare(`
     SELECT index_series, change_percent, turnover, fetched_at
-    FROM market_index_daily
-    WHERE business_date = ? AND source = 'toss_openapi' AND index_class = 'toss'
-      AND ((index_series = 'KOSPI' AND index_name = '코스피') OR (index_series = 'KOSDAQ' AND index_name = '코스닥'))
-      AND julianday(fetched_at) >= julianday(business_date || 'T00:00:00+09:00')
-      AND julianday(fetched_at) < julianday(business_date || 'T00:00:00+09:00', '+1 day')
-      AND julianday(fetched_at) <= julianday(?)
+    FROM market_index_daily WHERE business_date = ? AND ${indexFilter}
   `);
-  const indices = indexQuery.all(date, asOf);
-  const kospi = finiteNumber(indices.find((row) => row.index_series === "KOSPI")?.change_percent);
-  const kosdaq = finiteNumber(indices.find((row) => row.index_series === "KOSDAQ")?.change_percent);
+  const storedIndexDate = current ? latestTradingSnapshot(database.prepare(`
+    SELECT business_date, change_percent AS value FROM market_index_daily
+    WHERE business_date <= ? AND change_percent IS NOT NULL AND ${indexFilter}
+    ORDER BY business_date DESC
+  `).iterate(marketDate, asOf)) : marketDate;
+  const indices = storedIndexDate ? indexQuery.all(storedIndexDate, asOf) : [];
+  const kospi = finiteNumber(indices.find(row => row.index_series === "KOSPI")?.change_percent);
+  const kosdaq = finiteNumber(indices.find(row => row.index_series === "KOSDAQ")?.change_percent);
+  const indexDate = kospi !== null || kosdaq !== null ? storedIndexDate : null;
   const turnover = combinedTurnover(indices);
-  const previousTurnover = turnover !== null && comparisonDate
-    ? combinedTurnover(indexQuery.all(comparisonDate, asOf)) : null;
-  const flow = database.prepare(`
+  const previousIndexDate = storedIndexDate && adjacentTradingDay(storedIndexDate, -1);
+  const previousTurnover = turnover !== null && previousIndexDate
+    ? combinedTurnover(indexQuery.all(previousIndexDate, asOf)) : null;
+
+  const flowFilter = `
+    source = 'toss_openapi' AND market = 'KOSPI'
+    AND investor_type IN ('외국인', '기관') AND amount_unit = '원'
+    AND ${SNAPSHOT_WINDOW}
+  `;
+  const flowQuery = database.prepare(`
     SELECT investor_type, net_buy_amount, fetched_at
-    FROM market_investor_flow_daily
-    WHERE business_date = ? AND source = 'toss_openapi' AND market = 'KOSPI'
-      AND investor_type IN ('외국인', '기관') AND amount_unit = '원'
-      AND julianday(fetched_at) >= julianday(business_date || 'T00:00:00+09:00')
-      AND julianday(fetched_at) < julianday(business_date || 'T00:00:00+09:00', '+1 day')
-      AND julianday(fetched_at) <= julianday(?)
+    FROM market_investor_flow_daily WHERE business_date = ? AND ${flowFilter}
   `);
-  const flowRows = flow.all(date, asOf);
-  const foreign = flowRows.find(row => row.investor_type === "외국인");
+  const flowRows = isTradingBusinessDay(marketDate) ? flowQuery.all(marketDate, asOf) : [];
+  const foreign = storedForeignFlow(marketDate, flowRows);
   const institution = flowRows.find(row => row.investor_type === "기관");
-  const foreignFlow = finiteNumber(foreign?.net_buy_amount);
-  const flowStoredAt = typeof foreign?.fetched_at === "string" ? foreign.fetched_at : null;
-  const previousAmount = foreignFlow !== null && comparisonDate
-    ? finiteNumber(flow.all(comparisonDate, asOf).find(row => row.investor_type === "외국인")?.net_buy_amount) : null;
+  const previousFlow = comparisonDate
+    ? storedForeignFlow(comparisonDate, flowQuery.all(comparisonDate, asOf)) : null;
+  const olderDate = current && !foreign && !previousFlow ? latestTradingSnapshot(database.prepare(`
+    SELECT business_date, net_buy_amount AS value FROM market_investor_flow_daily
+    WHERE business_date < ? AND investor_type = '외국인' AND net_buy_amount IS NOT NULL AND ${flowFilter}
+    ORDER BY business_date DESC
+  `).iterate(marketDate, asOf)) : null;
+
   return {
+    marketDate,
+    indexDate,
     kospi,
     kosdaq,
-    indexComparison: compareIndexMoves(kospi, kosdaq),
+    indexComparison: sameIndexReceipt(indices) ? compareIndexMoves(kospi, kosdaq) : null,
     turnoverChangePercent: turnover !== null && previousTurnover !== null && previousTurnover > 0
       ? (turnover - previousTurnover) / previousTurnover * 100 : null,
-    foreignFlow,
-    foreignFlowChange: foreignFlow !== null && previousAmount !== null ? foreignFlow - previousAmount : null,
-    institutionFlow: flowStoredAt !== null && institution?.fetched_at === flowStoredAt
-      ? finiteNumber(institution.net_buy_amount) : null,
-    flowStoredAt,
+    foreignFlow: foreign?.amount ?? null,
+    foreignFlowChange: foreign && previousFlow ? foreign.amount - previousFlow.amount : null,
+    institutionFlow: foreign && institution?.fetched_at === foreign.storedAt ? finiteNumber(institution.net_buy_amount) : null,
+    flowStoredAt: foreign?.storedAt ?? null,
     comparisonDate,
-    previousFlow: previousAmount !== null && comparisonDate ? { date: comparisonDate, amount: previousAmount } : null,
-    reversal: previousAmount !== null && foreignFlow !== null && previousAmount * foreignFlow < 0,
+    previousFlow,
+    olderFlow: olderDate ? storedForeignFlow(olderDate, flowQuery.all(olderDate, asOf)) : null,
+    reversal: !!foreign && !!previousFlow && previousFlow.amount * foreign.amount < 0,
   };
 }
 

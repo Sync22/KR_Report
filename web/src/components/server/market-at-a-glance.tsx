@@ -67,17 +67,22 @@ export default async function MarketAtGlancePanel({ date, market, now, currentWa
   const kospi = market?.kospi ?? null;
   const kosdaq = market?.kosdaq ?? null;
   const flow = market?.foreignFlow ?? null;
-  const previous = market?.previousFlow?.amount ?? null;
+  const marketDate = market?.marketDate ?? date;
+  const indexDate = market?.indexDate ?? null;
+  const previousReference = market?.previousFlow ?? market?.olderFlow ?? null;
+  const previous = previousReference?.amount ?? null;
+  const flowDate = flow !== null ? marketDate : previousReference?.date ?? null;
   const flowChange = market?.foreignFlowChange ?? null;
   const institution = market?.institutionFlow ?? null;
   const turnoverChange = market?.turnoverChangePercent ?? null;
-  const storedFlowTime = market?.flowStoredAt ? new Intl.DateTimeFormat("ko-KR", {
+  const flowStoredAt = market?.flowStoredAt ?? previousReference?.storedAt ?? null;
+  const storedFlowTime = flowStoredAt ? new Intl.DateTimeFormat("ko-KR", {
     timeZone: "Asia/Seoul", hour: "2-digit", minute: "2-digit", hourCycle: "h23",
-  }).format(new Date(market.flowStoredAt)) : null;
+  }).format(new Date(flowStoredAt)) : null;
   const alignedFlow = flow !== null && flow !== 0 && institution !== null && institution !== 0
     ? Math.sign(flow) === Math.sign(institution) ? "외국인과 같은 방향" : "외국인과 반대" : null;
-  const previousDate = market?.previousFlow?.date ?? market?.comparisonDate ?? null;
-  const stored = kospi !== null || kosdaq !== null || flow !== null;
+  const previousDate = previousReference?.date ?? market?.comparisonDate ?? null;
+  const stored = indexDate !== null || flowDate !== null;
   const { nextDate: fallbackDate, sox, jobs } = buildNextKoreaOpenWatch(date, now, currentWatch);
   const nextDate = briefing?.targetDate ?? fallbackDate;
   const localInput = process.env.STOCK_MONITOR_LOCAL_SEMICONDUCTOR_WATCH;
@@ -104,11 +109,14 @@ export default async function MarketAtGlancePanel({ date, market, now, currentWa
       <header className="market-glance-header">
         <h2 id="market-at-glance-heading">시장 한눈에</h2>
         <p>선택일 <time dateTime={date}>{date}</time> · {stored ? "Toss 저장 기준" : "Toss 저장값 없음"}{hasClock ? " · KST" : null}</p>
-        <Link href={`/market?date=${date}`} prefetch={false}>저장 시장 →</Link>
+        <Link href={`/market?date=${indexDate ?? marketDate}`} prefetch={false}>저장 시장 →</Link>
       </header>
       <div className="market-glance-sections">
         <section className="market-glance-block" aria-labelledby="market-glance-domestic">
           <h3 id="market-glance-domestic">국내장 요약</h3>
+          {indexDate ? <p className="market-glance-evidence">
+            <time dateTime={indexDate}>{indexDate}</time> · Toss 저장값
+          </p> : null}
           <dl className="market-glance-values">
             <div><dt>코스피</dt><dd className={changeClass(kospi)}>{percent(kospi)}</dd></div>
             <div><dt>코스닥</dt><dd className={changeClass(kosdaq)}>{percent(kosdaq)}</dd></div>
@@ -127,26 +135,29 @@ export default async function MarketAtGlancePanel({ date, market, now, currentWa
           </header>
           <dl className="market-glance-values">
             <div>
-              <dt>전 거래일 {previousDate ? <time dateTime={previousDate}>{previousDate.slice(5).replace("-", "/")}</time> : null}</dt>
+              <dt>{market?.olderFlow ? "최근 저장" : "전 거래일"} {previousDate ? <time dateTime={previousDate}>{previousDate.slice(5).replace("-", "/")}</time> : null}</dt>
               <dd className={changeClass(previous)}>{flowAmount(previous)}</dd>
             </div>
             <div>
-              <dt>선택일 <time dateTime={date}>{date.slice(5).replace("-", "/")}</time></dt>
+              <dt>{currentWatch ? "당일" : "선택일"} <time dateTime={marketDate}>{marketDate.slice(5).replace("-", "/")}</time></dt>
               <dd className={changeClass(flow)}>{previous !== null && flow !== null ? <span className="market-glance-arrow" aria-hidden="true">→</span> : null}{flowAmount(flow)}</dd>
             </div>
           </dl>
-          {flow !== null ? <p className="market-glance-interpretation">
+          {flow !== null && previous !== null ? <p className="market-glance-interpretation">
             <strong>{flowInterpretation(flow, previous, market?.reversal ?? false)}</strong>
             {flowChange !== null ? <span> · 순매매 변화 {flowAmount(flowChange)}</span> : null}
-            {previous === null ? <span> · {previousDate ? "전 거래일 비교값 없음" : "전 거래일 확인 필요"}</span> : null}
-          </p> : null}
-          <p className="market-glance-interpretation">
+          </p> : flow !== null ? <p className="market-glance-interpretation">전 거래일 비교값 없음</p> : null}
+          {flow !== null ? <p className="market-glance-interpretation">
             {institution === null ? "기관 동일 시점 비교값 없음" : <>
               기관 {flowDirection(institution)} <strong className={changeClass(institution)}>{flowAmount(institution)}</strong>
               {alignedFlow ? ` · ${alignedFlow}` : null}
             </>}
-            {storedFlowTime && market?.flowStoredAt ? <> · <time dateTime={market.flowStoredAt}>{storedFlowTime} 저장</time></> : null}
-          </p>
+          </p> : null}
+          {flowDate ? <p className="market-glance-evidence">
+            <time dateTime={flowDate}>{flowDate}</time> · Toss 저장값
+            {storedFlowTime && flowStoredAt ? <> · <time dateTime={flowStoredAt}>{storedFlowTime}</time></> : null}
+            {flowDate !== indexDate ? <> · <Link href={`/market?date=${flowDate}#flow-heading`} prefetch={false}>저장 수급 →</Link></> : null}
+          </p> : null}
         </section>
         <section className="market-glance-block" aria-labelledby="market-glance-next">
           <h3 id="market-glance-next">{currentWatch ? "다음 개장 관전" : "선택일 이후 개장 관전"}</h3>
