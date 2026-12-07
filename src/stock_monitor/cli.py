@@ -24000,13 +24000,13 @@ def _build_market_briefing_message(
         toss_quote_provider=toss_quote_provider,
         candidate_rows=candidate_rows,
     )
-    if scheduled_at is not None and slot == "lunch":
+    if scheduled_at is not None and slot in {"lunch", "preclose"}:
         local_time = _market_briefing_datetime_kst(scheduled_at)
         assert local_time is not None
         sections = [
             [f"{MARKET_BRIEFING_SLOT_LABELS[slot]} · {local_time.strftime('%y.%m.%d %H:%M')} · KST"],
-            _build_market_briefing_lunch_market_lines(effective_toss_context, business_date),
-            [f"당일 누적 리포트 {report_count}건 / {len(summaries)}종목"],
+            _build_market_briefing_compact_market_lines(effective_toss_context, business_date, preclose=slot == "preclose"),
+            [f"당일 누적 리포트 {report_count}건 / {len(summaries)}종목"] if slot == "lunch" else [],
             _build_market_briefing_priority_candidate_lines(
                 candidate_rows,
                 toss_context=effective_toss_context,
@@ -24015,7 +24015,7 @@ def _build_market_briefing_message(
                 naver_quote_fetcher=naver_quote_fetcher,
                 timeout_seconds=config.telegram_timeout_seconds,
                 show_timezone=False,
-                compact=True,
+                compact_slot=slot,
             ),
             [
                 f"후보·뉴스 근거 https://report.kr-stock.site/daily/{business_date.isoformat()}/candidates",
@@ -24397,8 +24397,9 @@ def _build_market_briefing_priority_candidate_lines(
     naver_quote_fetcher: Callable[..., StockQuoteSnapshot] | None,
     timeout_seconds: float,
     show_timezone: bool = True,
-    compact: bool = False,
+    compact_slot: str | None = None,
 ) -> list[str]:
+    compact = compact_slot is not None
     if not candidate_rows:
         return []
     quote_fetcher = naver_quote_fetcher or fetch_stock_quote_snapshot
@@ -24444,10 +24445,12 @@ def _build_market_briefing_priority_candidate_lines(
         if compact and has_current_toss_quote:
             quote_time = _market_briefing_datetime_kst(toss_quote.get("timestamp"))
             fetched_at = _market_briefing_datetime_kst(toss_payload.get("fetched_at"))
-            has_current_toss_quote = quote_time is not None and fetched_at is not None and quote_time <= fetched_at
-            if has_current_toss_quote:
+            if quote_time is not None and fetched_at is not None and quote_time <= fetched_at:
                 lines.append(f"- {stock_name} · Toss {toss_price:,}원 · 조회 {fetched_at:%H:%M}")
                 continue
+            # Keep the preclose slot's existing Naver fallback trigger.
+            if compact_slot == "lunch":
+                has_current_toss_quote = False
 
         if compact:
             reference = "장중 시세 확인 불가"
@@ -24725,7 +24728,7 @@ def _market_briefing_toss_quote_row_is_current(quote: dict[str, object], *, busi
     return timestamp is not None and timestamp.date() == business_date
 
 
-def _finite_lunch_number(value: object) -> float | None:
+def _finite_toss_number(value: object) -> float | None:
     try:
         number = float(str(value))
     except ValueError:
@@ -24733,8 +24736,8 @@ def _finite_lunch_number(value: object) -> float | None:
     return number if math.isfinite(number) else None
 
 
-def _build_market_briefing_lunch_market_lines(
-    toss_context: dict[str, object], business_date: date,
+def _build_market_briefing_compact_market_lines(
+    toss_context: dict[str, object], business_date: date, *, preclose: bool = False,
 ) -> list[str]:
     payload = toss_context.get("market_context")
     if not isinstance(payload, dict) or not _market_briefing_toss_payload_is_current(
@@ -24754,13 +24757,16 @@ def _build_market_briefing_lunch_market_lines(
                 continue
             row = matches[0]
             observed_at = _market_briefing_datetime_kst(row.get("timestamp"))
-            price = _finite_lunch_number(row.get("lastPrice"))
+            price = _finite_toss_number(row.get("lastPrice"))
             if observed_at is None or not open_at <= observed_at <= fetched_at or price is None or price <= 0:
                 continue
             change = changes.get(symbol) if isinstance(changes, dict) else None
-            rate = _finite_lunch_number(change.get("change_rate")) if isinstance(change, dict) else None
+            rate = _finite_toss_number(change.get("change_rate")) if isinstance(change, dict) else None
             rate_pct = rate * 100 if rate is not None else None
-            value = f"{rate_pct:+.2f}%" if rate_pct is not None and math.isfinite(rate_pct) else f"{price:,.2f}p"
+            level = f"{price:,.2f}p"
+            value = level
+            if rate_pct is not None and math.isfinite(rate_pct):
+                value = f"{level} ({rate_pct:+.2f}%)" if preclose else f"{rate_pct:+.2f}%"
             lines.append(f"{name} {value} · 시세 기준 {observed_at:%H:%M}")
 
     investor_flow = payload.get("investor_flow")
@@ -24774,11 +24780,14 @@ def _build_market_briefing_lunch_market_lines(
             if buy is not None and sell is not None and min(buy, sell) >= 0:
                 net = buy - sell
                 amount = f"{abs(net) / 100_000_000:,.0f}억 원" if abs(net) >= 100_000_000 else f"{abs(net):,}원"
+                if preclose and abs(net) >= 1_000_000_000_000:
+                    amount = f"{_format_krx_flow_amount(net)} 원"
                 direction = f"순매도 {amount}" if net < 0 else f"순매수 {amount}" if net > 0 else "순매매 0원"
                 lines.append(f"코스피 외국인 {direction} · 잠정 {updated_at:%H:%M}")
     if not lines:
         return ["확인된 당일 지수·외국인 수급 없음"]
-    return [f"Toss 장중 시장 · 조회 {fetched_at:%H:%M}", *lines]
+    status = "장중 잠정" if preclose else "장중 시장"
+    return [f"Toss {status} · 조회 {fetched_at:%H:%M}", *lines]
 
 
 def _build_market_briefing_live_toss_market_context_lines(

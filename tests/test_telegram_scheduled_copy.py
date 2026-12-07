@@ -345,13 +345,20 @@ def test_market_slots_send_time_qualified_core_first(transport, monkeypatch, cap
     assert after.splitlines()[0].endswith(f"26.12.03 {hour:02}:{minute:02} · KST")
     assert after.count("KST") == 1
     assert "확인 포인트" not in after
-    if slot == "lunch":
-        assert after.splitlines()[2:6] == [
+    if slot in {"lunch", "preclose"}:
+        expected_core = [
             "Toss 장중 시장 · 조회 12:00",
             "코스피 +0.40% · 시세 기준 11:59",
             "코스닥 -0.20% · 시세 기준 11:59",
             "코스피 외국인 순매도 900억 원 · 잠정 11:59",
+        ] if slot == "lunch" else [
+            "Toss 장중 잠정 · 조회 15:15",
+            "코스피 3,010.00p (+0.40%) · 시세 기준 15:14",
+            "코스닥 901.00p (-0.20%) · 시세 기준 15:14",
+            "코스피 외국인 순매도 900억 원 · 잠정 15:14",
         ]
+        assert after.splitlines()[2:6] == expected_core
+        assert ("당일 누적 리포트" in after) == (slot == "lunch")
         assert "거래대금 상위" not in after and "랭킹 기준" not in after
         assert "저장 종가·수급 참고" not in after and "26.12.02" not in after
         assert "https://report.kr-stock.site/daily/2026-12-03/candidates" in after
@@ -366,14 +373,14 @@ def test_market_slots_send_time_qualified_core_first(transport, monkeypatch, cap
         config, repository, business_date=NEXT_DAY, limit=5, slot=slot, scheduled_at=now,
     )
     assert "3010.00" not in stale
-    if slot == "lunch":
+    if slot in {"lunch", "preclose"}:
         assert "확인된 당일 지수·외국인 수급 없음" in stale and "26.12.02" not in stale
         context["market_context"].update(reference_date=NEXT_DAY.isoformat(), market_prices=[], investor_flow={})
         missing = cli._build_market_briefing_message(
             config, repository, business_date=NEXT_DAY, limit=5, slot=slot, scheduled_at=now,
         )
         assert "확인된 당일 지수·외국인 수급 없음" in missing
-        assert "Toss 장중 시장" not in missing and "26.12.02" not in missing
+        assert "Toss 장중" not in missing and "26.12.02" not in missing
     else:
         assert "당일 실시간 시장 데이터 확인 불가" in stale and "26.12.02 Toss 저장값" in stale
     capsys.readouterr()
