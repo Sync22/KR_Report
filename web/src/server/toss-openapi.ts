@@ -277,15 +277,13 @@ export class TossOpenApiClient {
     return { result: page, rateLimit: response.rateLimit };
   }
 
-  async getPriorityInvestorTrading(symbol: string, date: string): Promise<TossReadonlyResponse> {
+  async getPriorityInvestorTrading(symbol: string, date: string, assertOpen?: () => void): Promise<TossReadonlyResponse> {
     if (!this.configured || !/^\d{6}$/.test(symbol) || !isIsoDate(date)) {
       throw new TossOpenApiError("Toss investor-trading request is outside the fixed read-only profile.");
     }
-    const url = new URL(`/api/v1/stocks/${symbol}/investor-trading`, TOSS_OPENAPI_BASE_URL);
-    url.searchParams.set("count", "1");
-    url.searchParams.set("until", date);
-    const response = await this.getWithToken("priority investor-trading", url);
-    const result = response.payload.result;
+    const response = await this.getMarketContextResult("priority investor-trading",
+      `/api/v1/stocks/${symbol}/investor-trading`, { count: "1", until: date }, assertOpen);
+    const result = response.result;
     if (!isRecord(result) || Object.keys(result).some((key) => !["nextUntil", "records"].includes(key)) || !Array.isArray(result.records) || result.records.length > 1) {
       throw new TossOpenApiError("Toss investor-trading response had an unexpected shape.");
     }

@@ -38,6 +38,7 @@ type Props = {
   candidates: CandidateEvidenceRow[];
   marketReferences: { stock_code: string; market_reference: DailyStockMarketReference | null }[];
   priceSession: Top2PriceSession | null;
+  initialNow: number;
   currentWatch: boolean;
   marketSession: Top2PriceSession | null;
   canOverlapIntradayMarketTop: boolean;
@@ -179,6 +180,11 @@ function tossResponseError(response: Response, payload: unknown, label: string):
   return null;
 }
 
+function shareVolume(value: number): string {
+  const sign = value > 0 ? "+" : value < 0 ? "−" : "";
+  return sign + Math.abs(value).toLocaleString("ko-KR") + "주";
+}
+
 function candidateDetailLabel(candidate: CandidateEvidenceRow): string {
   const labels = [
     candidate.report_summary.report_count ? `리포트 ${candidate.report_summary.report_count}건` : null,
@@ -202,11 +208,19 @@ function safeCandidateResearchUrl(value: string | undefined, kind: "search" | "r
   }
 }
 
-export default function MainTop2Client({ businessDate, heading, briefingHeadline, marketAtGlance, reportCount, summaryStockCount, candidates, marketReferences, priceSession, currentWatch, marketSession, canOverlapIntradayMarketTop, intradayMarketTopReason }: Props) {
+export default function MainTop2Client({ businessDate, heading, briefingHeadline, marketAtGlance, reportCount, summaryStockCount, candidates, marketReferences, priceSession, initialNow, currentWatch, marketSession, canOverlapIntradayMarketTop, intradayMarketTopReason }: Props) {
   const codes = candidates.map((item) => item.stock_code);
   const { activeTab } = useDailyTabs();
   const intradayPrices = useTop2IntradayPrices(businessDate, codes, priceSession, activeTab === "main");
-  const priceColumn = priceSession ? "Toss 가격" : "Toss 저장값";
+  const firstTop2ReadFinished = intradayPrices?.snapshot.status === "ok" || intradayPrices?.snapshot.status === "unavailable";
+  const priceColumn = marketSession ? "가격 참고" : "Toss 저장값";
+  const priceNow = intradayPrices?.now ?? initialNow;
+  const closed = !!marketSession && priceNow >= marketSession.end;
+  const priceMissingLabel = closed
+    ? priceNow < Date.parse(businessDate + "T20:05:00+09:00") ? "마감값 저장 전" : "마감 저장값 미확인"
+    : marketSession && priceNow >= marketSession.start
+      ? priceSession && !intradayPrices ? "장중 가격 확인 중" : "장중 가격 미수신"
+      : "저장값 없음";
   const [quoteLoading, setQuoteLoading] = useState(false);
   const [quoteError, setQuoteError] = useState("");
   const [quoteView, setQuoteView] = useState<{ source: "Toss" | "Naver"; data: RecordValue; note?: string } | null>(null);
@@ -302,7 +316,7 @@ export default function MainTop2Client({ businessDate, heading, briefingHeadline
           </div>
         </div>
       </header>
-      <MarketSummaryRefresh.Provider value={marketRefresh + (intradayPrices?.snapshot.status === "ok" ? 0.5 : 0)}>
+      <MarketSummaryRefresh.Provider value={marketRefresh + (firstTop2ReadFinished ? 0.5 : 0)}>
         {marketAtGlance}
       </MarketSummaryRefresh.Provider>
       <div className="candidate-ledger-wrap">
@@ -323,12 +337,14 @@ export default function MainTop2Client({ businessDate, heading, briefingHeadline
           const reason = mainCandidateReason(candidate);
           const storedTime = compactMarketDateTime(marketReference?.fetched_at);
           const savedPrice = marketReference?.close_price == null ? null : amount(marketReference.close_price);
-          const quote = savedPrice ? undefined : intradayPrices?.snapshot.prices.find((price) => price.symbol === candidate.stock_code);
+          const quote = savedPrice ? undefined : intradayPrices?.snapshot.prices.find((price) =>
+            price.symbol === candidate.stock_code && (!closed || price.providerAsOf));
+          const lacksStoredFlow = candidate.missing_information.includes("종목 수급 저장값 없음");
+          const flow = lacksStoredFlow ? intradayPrices?.snapshot.investorFlow?.find((item) => item.symbol === candidate.stock_code) : undefined;
           const gaps = candidate.missing_information
-            .filter((gap) => !quote || gap !== "선택일 Toss 저장값 없음")
-            .map((gap) => currentWatch && gap === "종목 수급 저장값 없음" ? "종목 수급 미확인 · 별도 조회" : gap);
-          const priceOld = quote && intradayPrices && (isTop2PriceOld(quote, intradayPrices.now) ||
-            (priceSession && intradayPrices.now >= priceSession.end));
+            .filter((gap) => !(marketSession && gap === "선택일 Toss 저장값 없음") && !(flow && gap === "종목 수급 저장값 없음"))
+            .map((gap) => (currentWatch || marketSession) && gap === "종목 수급 저장값 없음" ? "종목 수급 미확인 · 별도 조회" : gap);
+          const priceOld = quote && (closed || isTop2PriceOld(quote, priceNow));
           return <tr key={candidate.stock_code}>
             <td className="candidate-ledger-index" data-label="순서"><span>{String(index + 1).padStart(2, "0")}</span></td>
             <td className="candidate-ledger-stock" data-label="종목">
@@ -351,21 +367,27 @@ export default function MainTop2Client({ businessDate, heading, briefingHeadline
               : `Toss 선택일 저장값 없음 · 기준일 ${businessDate}`}>
               {quote ? <>
                 <strong>{amount(quote.price)}</strong>
-                <small>Toss {priceOld ? "이전 장중 조회값" : quote.providerAsOf ? "장중 현재가" : "장중 조회값 · 시세 시각 미확인"}</small>
-                <small>조회 <time dateTime={quote.fetchedAt}>{compactMarketDateTime(quote.fetchedAt)} KST</time></small>
+                <small>{quote.source ?? "Toss"} {closed ? "마지막 장중 관측 · 잠정" : priceOld ? "이전 장중 관측 · 지연" : "장중 가격 참고"}</small>
+                {quote.providerAsOf ? <small>시세 <time dateTime={quote.providerAsOf}>{compactMarketDateTime(quote.providerAsOf)} KST</time></small>
+                  : <small>시세 시각 미확인 · 조회 <time dateTime={quote.fetchedAt}>{compactMarketDateTime(quote.fetchedAt)} KST</time></small>}
+                {closed ? <small>{priceMissingLabel}</small> : null}
               </> : <>
                 {savedPrice ? <strong>{savedPrice}</strong> : <span className="candidate-ledger-secondary">
-                  {intradayPrices && intradayPrices.snapshot.status !== "ineligible" ? "장중 가격 확인 불가" : marketReference ? "저장 가격 없음" : "저장값 없음"}
+                  {marketSession ? priceMissingLabel : marketReference ? "저장 가격 없음" : "저장값 없음"}
                 </span>}
-                <small>{savedPrice && priceSession ? "Toss 저장 · " : ""}기준일 {marketReference?.business_date ?? businessDate}{marketReference ? <>{" · "}{storedTime
+                <small>{savedPrice && marketSession ? "Toss 저장 · " : ""}기준일 {marketReference?.business_date ?? businessDate}{marketReference ? <>{" · "}{storedTime
                   ? <time dateTime={marketReference.fetched_at}>{storedTime} 저장</time>
                   : "저장 시각 없음"}</> : null}</small>
               </>}
             </td>
             <td className="candidate-ledger-gap-cell" data-label="확인 공백">
+              {flow ? <span className="candidate-ledger-secondary">
+                <small>외국인 {flow.foreigner === null ? "미확인" : shareVolume(flow.foreigner)} · 기관 {flow.institution === null ? "미확인" : shareVolume(flow.institution)}</small>
+                <small>Toss KRX·NXT 통합 · {closed ? "장중 관측 · 잠정" : "당일 잠정"} · <time dateTime={flow.updatedAt}>{compactMarketDateTime(flow.updatedAt)} KST</time></small>
+              </span> : null}
               {gaps.length
                 ? <span className="candidate-ledger-gap">{gaps.slice(0, 2).join(" · ")}</span>
-                : <span className="candidate-ledger-secondary">저장 후보 자료에 표시된 누락 항목 없음</span>}
+                : flow ? null : <span className="candidate-ledger-secondary">{marketSession ? "추가 확인 공백 없음" : "저장 후보 자료에 표시된 누락 항목 없음"}</span>}
             </td>
           </tr>;
         })}

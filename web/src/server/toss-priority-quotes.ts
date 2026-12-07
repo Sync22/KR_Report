@@ -62,7 +62,7 @@ function basePayload(date: string, configured: boolean): QuotePayload {
   };
 }
 
-function investorTradingForDate(result: unknown, date: string, symbol: string): Record<string, unknown> | null {
+export function investorTradingForDate(result: unknown, date: string, symbol: string) {
   if (!result || typeof result !== "object" || Array.isArray(result)) return null;
   const records = (result as Record<string, unknown>).records;
   if (!Array.isArray(records)) return null;
@@ -79,7 +79,7 @@ function investorTradingForDate(result: unknown, date: string, symbol: string): 
   return {
     symbol,
     business_date: date,
-    updated_at: record.updatedAt,
+    updated_at: String(record.updatedAt),
     individual_net_buy_volume: netBuyVolume(record.individual),
     foreigner_net_buy_volume: netBuyVolume(record.foreigner),
     institution_net_buy_volume: netBuyVolume(record.institution),

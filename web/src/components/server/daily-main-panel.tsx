@@ -81,8 +81,7 @@ export default async function MainTop2Page({ params, workspace, tracking = null,
     market_reference: daily?.stocks.find((stock) => stock.stock_code === candidate.stock_code)?.market_reference ?? null,
   }));
   const marketSession = allowMarketObservation ? currentTop2PriceSession(date, now) : null;
-  const priceSession = currentWatch && marketReferences.some(({ market_reference }) => market_reference?.close_price == null) &&
-    readTossOpenApiConfig().configured ? currentTop2PriceSession(date, now) : null;
+  const priceSession = readTossOpenApiConfig().configured ? marketSession : null;
   return (
     <main className="main-board">
       {!candidates.length ? <section className="main-priority-card"><h1>{heading}</h1>{marketAtGlance}<Message>선택일 저장 후보가 없습니다.</Message></section> : <MainTop2Client
@@ -95,6 +94,7 @@ export default async function MainTop2Page({ params, workspace, tracking = null,
         candidates={candidates}
         marketReferences={marketReferences}
         priceSession={priceSession}
+        initialNow={now.getTime()}
         currentWatch={currentWatch}
         marketSession={marketSession}
         canOverlapIntradayMarketTop={canOverlapIntradayMarketTop}
