@@ -1,15 +1,16 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
-from datetime import time
+from datetime import date, datetime, time
 from pathlib import Path
 import subprocess
 import sys
 from threading import Event, Lock
+from types import SimpleNamespace
 
 from stock_monitor.config import RuntimeConfig
 from stock_monitor.db.repository import StockMonitorRepository
-from stock_monitor.models import DeliveryLog
+from stock_monitor.models import AppSetting, DeliveryLog, Report
 import stock_monitor.cli as cli_module
 
 
@@ -58,7 +59,7 @@ def _crash_scheduled_slot_after_accept(root: Path, marker: Path) -> None:
     child_code = "\n".join(
         (
             "import os, sys",
-            "from datetime import time",
+            "from datetime import date, datetime, time",
             "from pathlib import Path",
             "sys.path.insert(0, sys.argv[2])",
             "from stock_monitor.config import RuntimeConfig",
@@ -264,3 +265,175 @@ def test_market_briefing_dry_run_does_not_write_attempt_or_lock(tmp_path, monkey
         status = connection.execute("SELECT status FROM delivery_log").fetchone()[0]
     assert status == "sending"
     assert not repository.db_path.with_name(f"{repository.db_path.name}.delivery.lock").exists()
+
+
+def test_scheduled_slot_message_uses_lunch_copy_and_keeps_other_slots(tmp_path, monkeypatch) -> None:
+    config, repository = _config_and_repository(tmp_path, monkeypatch)
+    business_date = date(2026, 12, 7)
+    clocks = {"mood": "09:15", "lunch": "12:00", "preclose": "15:15"}
+    phase = "mood"
+    names = {"111111": "예시A", "222222": "예시B"}
+    kst = cli_module.ZoneInfo(config.timezone)
+
+    class SlotDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            clock = datetime.combine(business_date, time.fromisoformat(clocks[phase]), tzinfo=kst)
+            return clock.astimezone(tz) if tz else clock.replace(tzinfo=None)
+
+    repository.insert_reports([
+        Report(
+            business_date=business_date, stock_code=code, stock_name=name,
+            title=f"{name} 실적 점검", broker_name="예시 증권", source_url=f"https://stock.naver.com/research/company/{code}",
+            published_at=datetime(2026, 12, 7, 9, 1, tzinfo=kst),
+            collected_at=datetime(2026, 12, 7, 9, 2, tzinfo=kst),
+            source_id=f"lunch-source-{code}", identity_key=f"lunch-fixture-{code}",
+        )
+        for code, name in names.items()
+    ])
+    repository.rebuild_daily_summaries(business_date)
+    repository.set_app_setting(
+        AppSetting(
+            setting_key=cli_module.MARKET_BRIEFING_PHONE_REVIEW_SETTING, setting_value="true",
+            value_type="bool", updated_at=datetime(2026, 12, 4, 15, tzinfo=kst),
+            updated_by="test", detail="fake approval", restart_required=False,
+        ),
+        audit_actor="test", audit_detail="fake approval",
+    )
+    for day in (1, 2, 3):
+        repository.record_delivery(DeliveryLog(
+            business_date=date(2026, 12, day), channel=cli_module.MARKET_BRIEFING_DELIVERY_CHANNEL,
+            status="sent", delivered_at=datetime(2026, 12, day, 12, tzinfo=kst),
+            message_id=f"fixture-{day}", detail="source=manual; market briefing",
+        ))
+
+    class FakeToss:
+        def get_quotes(self, *, priority_date, symbols):
+            assert priority_date == business_date
+            assert symbols == tuple(names)
+            as_of, fetched = {
+                "mood": ("09:15", "09:16"), "lunch": ("12:01", "12:02"), "preclose": ("15:15", "15:16"),
+            }[phase]
+            return {
+                "priority_date": business_date.isoformat(), "live_fetch": True,
+                "fetched_at": f"2026-12-07T{fetched}:00+09:00",
+                "quotes": [
+                    {"symbol": code, "lastPrice": price, "timestamp": f"2026-12-07T{as_of}:00+09:00"}
+                    for code, price in zip(symbols, (313_500, 83_400))
+                ],
+            }
+
+        def get_market_context(self, *, reference_date, priority_symbols):
+            assert reference_date == business_date
+            assert priority_symbols == tuple(names)
+            as_of, fetched = {
+                "mood": ("09:15", "09:16"), "lunch": ("12:01", "12:02"), "preclose": ("15:15", "15:16"),
+            }[phase]
+            rates = (0.0071, 0.0145) if phase == "mood" else (0.012, 0.0066)
+            at = f"2026-12-07T{as_of}:00+09:00"
+            symbols = [f"{index:06}" for index in range(100, 109)]
+            return {
+                "live_fetch": True, "reference_date": business_date.isoformat(),
+                "ranked_at": at, "fetched_at": f"2026-12-07T{fetched}:00+09:00",
+                "market_prices": [
+                    {"symbol": "KOSPI", "lastPrice": "5304.54", "timestamp": at},
+                    {"symbol": "KOSDAQ", "lastPrice": "716.10", "timestamp": at},
+                ],
+                "market_price_changes": {"KOSPI": {"change_rate": rates[0]}, "KOSDAQ": {"change_rate": rates[1]}},
+                "investor_flow": {"KOSPI": {"date": str(business_date), "updatedAt": at, "foreigner": {
+                    "buyAmount": 100_000_000_000,
+                    "sellAmount": 334_700_000_000 if phase == "mood" else 716_100_000_000,
+                }}},
+                "rankings": [{"symbol": code} for code in symbols],
+                "stock_names": {code: f"랭킹 {code}" for code in symbols},
+                "etf_symbols": symbols[-1:],
+            }
+
+    monkeypatch.setattr(cli_module, "datetime", SlotDatetime)
+    monkeypatch.setattr(cli_module, "TossPriorityQuoteProvider", lambda **_: FakeToss())
+    monkeypatch.setattr(
+        cli_module, "_collect_scheduled_market_briefing_news_observations",
+        lambda *_, **__: {"ok": True, "target_stock_codes": list(names)},
+    )
+    monkeypatch.setattr(cli_module, "_build_daily_briefing_market_reference_lines", lambda *_: ["전일 저장 지수"])
+    monkeypatch.setattr(cli_module, "_build_market_briefing_news_observation_lines", lambda *_, **__: ["뉴스 관찰", "반복 뉴스"])
+    sends = []
+    monkeypatch.setattr(cli_module, "send_telegram_message", lambda _token, _chat, body, **_: sends.append(body) or "fake")
+
+    for phase in clocks:
+        assert cli_module._run_scheduled_market_briefing_slot(
+            config, repository, slot=phase, dry_run=False, allow_repeat=False, allow_late=False, limit=5,
+        ) == 0
+
+    mood, lunch, preclose = sends
+    assert "당일 지수: KOSPI 5304.54 (+0.71%), KOSDAQ 716.10 (+1.45%)" in mood
+    assert "외국인 순유출 2347억" in mood
+    assert "Toss 현재가: 313,500원 · 조회 26.12.07 09:15" in mood
+    assert "Toss 거래대금 상위 Top8" in mood and "Toss 거래대금 상위 ETF Top1" in mood
+    assert "전일 저장 지수" in mood and "전일 저장 지수" in preclose
+    assert "관찰 사유:" in preclose and "반복 뉴스" in preclose
+    assert "Toss 현재가: 313,500원 · 조회 26.12.07 15:15" in preclose
+    assert lunch.splitlines() == [
+        "국장 점심 브리핑 · 26.12.07 12:00 · KST",
+        "",
+        "Toss 장중 시장 · 조회 12:02",
+        "코스피 +1.20% · 시세 기준 12:01",
+        "코스닥 +0.66% · 시세 기준 12:01",
+        "코스피 외국인 순매도 6,161억 원 · 잠정 12:01",
+        "",
+        "당일 누적 리포트 2건 / 2종목",
+        "",
+        "우선 확인 후보",
+        "- 예시A · Toss 313,500원 · 조회 12:02",
+        "- 예시B · Toss 83,400원 · 조회 12:02",
+        "",
+        "후보·뉴스 근거 https://report.kr-stock.site/daily/2026-12-07/candidates",
+        "저장 시장·ETF https://report.kr-stock.site/market?date=2026-12-07",
+    ]
+    assert "09:15" not in lunch and "→" not in lunch
+    phase = "lunch"
+    assert cli_module._run_scheduled_market_briefing_slot(
+        config, repository, slot=phase, dry_run=False, allow_repeat=False, allow_late=False, limit=5,
+    ) == 0
+    assert len(sends) == 3
+
+    # Ranking freshness is irrelevant to individual noon observations.
+    market = FakeToss().get_market_context(reference_date=business_date, priority_symbols=tuple(names))
+    market.update({"ranked_at": "2026-12-04T15:15:00+09:00"})
+    market["market_prices"][0]["timestamp"] = "2026-12-04T15:15:00+09:00"
+    market["market_prices"][1]["timestamp"] = "2026-12-07T03:01:00Z"
+    market["investor_flow"]["KOSPI"]["updatedAt"] = "2026-12-07T12:03:00+09:00"
+    assert cli_module._build_market_briefing_lunch_market_lines({"market_context": market}, business_date) == [
+        "Toss 장중 시장 · 조회 12:02",
+        "코스닥 +0.66% · 시세 기준 12:01",
+    ]
+    market["cache"] = "stale"
+    assert cli_module._build_market_briefing_lunch_market_lines({"market_context": market}, business_date) == [
+        "확인된 당일 지수·외국인 수급 없음",
+    ]
+
+
+def test_lunch_candidates_keep_valid_naver_fallback_without_placeholder_times() -> None:
+    business_date = date(2026, 12, 7)
+    candidates = [
+        {"stock_code": "111111", "stock_name": "예시A"},
+        {"stock_code": "222222", "stock_name": "예시B"},
+    ]
+    toss = {"payload": {
+        "live_fetch": True, "priority_date": str(business_date),
+        "fetched_at": "2026-12-07T03:02:00Z",
+        "quotes": [{"symbol": "111111", "lastPrice": 95500, "timestamp": "2026-12-07T03:03:00Z"}],
+    }}
+    naver = {
+        "111111": SimpleNamespace(current_price=95100, trade_time=datetime.fromisoformat("2026-12-07T03:01:00Z")),
+        "222222": SimpleNamespace(current_price=60500, trade_time=datetime.fromisoformat("2026-12-06T15:00:00Z")),
+    }
+    lines = cli_module._build_market_briefing_priority_candidate_lines(
+        candidates, toss_context=toss, business_date=business_date, include_live_candidate_quotes=True,
+        naver_quote_fetcher=lambda code, **_: naver[code], timeout_seconds=1, show_timezone=False, compact=True,
+    )
+    assert lines == [
+        "우선 확인 후보",
+        "- 예시A · Naver 참고 95,100원 · 시세 기준 12:01",
+        "- 예시B · 장중 시세 확인 불가",
+    ]

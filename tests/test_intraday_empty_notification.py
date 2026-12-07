@@ -6,6 +6,7 @@ import pytest
 import stock_monitor.cli as cli_module
 from stock_monitor.config import RuntimeConfig
 from stock_monitor.db.repository import StockMonitorRepository
+from stock_monitor.fetch.naver_stock_quote import StockQuoteSnapshot
 from stock_monitor.models import Opinion, Report, StockMetadata
 
 
@@ -544,3 +545,39 @@ def test_manual_poll_rebuilds_summaries_before_intraday_alert_delivery_failure(t
     assert summaries[0].mention_count == 2
     assert "NH" in summaries[0].broker_display
     assert "Meritz" in summaries[0].broker_display
+
+
+def test_hourly_intraday_send_omits_only_midnight_naver_prices(tmp_path, monkeypatch) -> None:
+    config, repository = _config_and_repository(tmp_path, monkeypatch)
+    repository.insert_reports([
+        _report(title="첫 종목 보고서"),
+        replace(
+            _report(title="둘째 종목 보고서", source_id="92005", identity_key="hourly-copy-detail"),
+            stock_name="예시B", stock_code="000660",
+        ),
+    ], queue_intraday_alerts=True)
+    quotes = {
+        code: StockQuoteSnapshot(
+            stock_code=code, stock_name=code, sector_code=None, sector_name=None,
+            current_price=price, market_status="OPEN", trade_time=datetime.fromisoformat(at),
+            prev_close_price=None, prev_change_price=None, prev_change_rate=None, trade_amount=None, trade_volume=None,
+        )
+        for code, price, at in (
+            ("005930", 72_300, "2026-04-23T15:00:30Z"),
+            ("000660", 91_000, "2026-04-24T00:31:00Z"),
+        )
+    }
+    monkeypatch.setattr(cli_module, "_fetch_intraday_quotes_by_stock_code", lambda *_, **__: quotes)
+    sends = []
+    monkeypatch.setattr(cli_module, "send_telegram_message", lambda _token, _chat, body, **_: sends.append(body) or "fake")
+    assert cli_module._run_scheduled_intraday_briefing(
+        config, repository, scheduled_run_at=datetime(2026, 4, 24, 9, 30, tzinfo=cli_module.ZoneInfo(config.timezone)),
+        dry_run=False,
+    ) == 1
+    assert len(sends) == 1
+    body = sends[0]
+    assert "장중 신규 리포트 · 2건" in body and "첫 종목 보고서" in body and "둘째 종목 보고서" in body
+    assert "리포트 목표가 92,000원 · 리포트 의견 매수" in body
+    assert "72,300원" not in body and "00:00" not in body
+    assert "Naver 현재가 참고 91,000원 · 시세 기준 26.04.24 09:31" in body
+    assert repository.count_pending_intraday_alert_batches() == 0

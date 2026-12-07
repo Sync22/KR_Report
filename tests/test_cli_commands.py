@@ -10275,7 +10275,7 @@ def test_midday_market_briefing_leads_with_live_toss_context_and_groups_prior_cl
 
     assert "랭킹 기준 26.07.10 09:15 KST · 조회 26.07.10 09:16 KST" in message
     assert "이전 종가 비교 · 항목별 기준일 표시" in message
-    assert message.index("Toss 거래대금 상위 Top10") < message.index("당일 누적 리포트 흐름")
+    assert message.index("Toss 거래대금 상위 Top1") < message.index("당일 누적 리포트 흐름")
     assert message.index("당일 누적 리포트 흐름") < message.index("이전 종가 비교")
     assert "리포트 2건 / 1종목" in message
     assert "거래대금 참고 · 26.07.08 Toss 저장값" in message
@@ -10312,7 +10312,7 @@ def test_midday_market_briefing_marks_live_context_unavailable_and_keeps_close_d
     assert message.index("당일 누적 리포트 흐름") < message.index("이전 종가 비교")
     assert "리포트 2건 / 1종목" in message
     assert "26.07.08 기준 지수 흐름" in message
-    assert "Toss 거래대금 상위 Top10" not in message
+    assert "Toss 거래대금 상위 Top" not in message
 
 
 @pytest.mark.parametrize(
@@ -10347,7 +10347,7 @@ def test_historical_market_briefing_rejects_live_context_from_another_date(
 
     assert "당일 실시간 시장 데이터 확인 불가" in message
     assert unavailable_reason in message
-    assert "Toss 거래대금 상위 Top10" not in message
+    assert "Toss 거래대금 상위 Top" not in message
     assert "당일 지수:" not in message
     assert "당일 시장 수급 잠정" not in message
     assert "이전 종가 비교 · 항목별 기준일 표시" in message
@@ -10371,7 +10371,7 @@ def test_midday_market_briefing_hides_rankings_without_ranked_at(monkeypatch) ->
 
     assert "당일 실시간 시장 데이터 확인 불가" in message
     assert "거래대금 랭킹 기준일 확인 불가" in message
-    assert "Toss 거래대금 상위 Top10" not in message
+    assert "Toss 거래대금 상위 Top" not in message
     assert "당일 지수:" not in message
 
 
@@ -11070,7 +11070,7 @@ def test_market_briefing_adds_toss_top20_overlap_and_same_day_market_flow_contex
         toss_quote_provider=FakeTossProvider(),
     )
 
-    assert "Toss 거래대금 상위 Top10" in message
+    assert "Toss 거래대금 상위 Top1" in message
     assert "삼성전자" in message
     assert "당일 지수: KOSPI 3120.45" in message
     assert "당일 시장 수급 잠정" in message

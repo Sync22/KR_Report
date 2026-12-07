@@ -175,7 +175,12 @@ def _build_intraday_stock_blocks(
             )
             if evidence:
                 lines.append(evidence)
-            if summary_quote and summary_quote.current_price is not None and summary_quote.trade_time:
+            if (
+                summary_quote
+                and summary_quote.current_price is not None
+                and summary_quote.trade_time
+                and _as_kst(summary_quote.trade_time).strftime("%H:%M") != "00:00"
+            ):
                 lines.append(
                     f"Naver 현재가 참고 {summary_quote.current_price:,}원 · 시세 기준 "
                     f"{_format_short_datetime(summary_quote.trade_time, show_timezone=False)}"
