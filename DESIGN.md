@@ -8,7 +8,7 @@ Source: [VoltAgent/awesome-design-md — Wise](https://github.com/VoltAgent/awes
 
 Use a newsroom “research front page” rather than a repeated card dashboard. Pair a deep-green masthead with warm paper, hard rules, large editorial type, and a compact evidence ledger. The first screen should read in this order: the stored briefing headline, the server-ordered Top2 evidence rows, explicit reference actions, then provenance and news detail.
 
-The Top2 ledger is a comparison surface, not a new analysis. Its rows may only rearrange existing candidate order, reason, saved news state, Toss selected-date baseline, and missing-information labels. Use whitespace and typography to distinguish those facts; do not invent a combined verdict.
+The Top2 ledger is a comparison surface, not a new analysis. Its rows may only rearrange existing candidate order, reason, saved news state, Toss selected-date baseline, a separately labeled Toss price reference when that baseline price is missing on the current Main, and missing-information labels. Use whitespace and typography to distinguish those facts; do not invent a combined verdict.
 
 ## Tokens
 
@@ -33,7 +33,7 @@ Lime is a brand accent for the masthead mark and primary user actions. It never 
 
 - Use one full-width masthead, one editorial headline, and a ruled two-row candidate ledger. Avoid repeating the same rounded container for every section.
 - Keep search guidance on the label row and keep every daily tab aligned to the same 42px control height as the search field.
-- Keep Main current-price, flow, and market calls below the ledger as separate explicit actions. Full multi-symbol chart controls belong to the separate Chart Explorer tab.
+- Keep the manual Main quote, flow, and market calls below the ledger as separate explicit actions. Keep the automatic price reference inside its existing ledger cell. Full multi-symbol chart controls belong to the separate Chart Explorer tab.
 - Show a clear active treatment only while a requested result is displayed. Keep secondary flow values and detailed indicator values in native disclosures so the condition summary and chart remain the first read.
 - Place saved-news matching across the full first row. In the second row, give the reading memo about 60% width and the source/freshness ledger about 40%; stack all three in the same order on mobile, keeping each source and timestamp next to the values it qualifies.
 - Keep the full saved market, ETF, and rotation panels on the selected-date overview or their dedicated reference routes. Main shows a compact saved-market section above the Top2 ledger. Place the domestic summary, investor flow, and next open side by side on desktop and stack them on mobile. Keep the selected date and saved-market link in its header.

@@ -2,6 +2,9 @@
 
 import { Fragment, useState } from "react";
 import Link from "next/link";
+import { useDailyTabs } from "@/components/client/daily-tabs";
+import { useTop2IntradayPrices } from "@/components/client/use-top2-intraday-prices";
+import { isTop2PriceOld, type Top2PriceSession } from "@/domain/top2-intraday-prices";
 
 import type { CandidateEvidenceRow } from "@/domain/candidate-evidence";
 import { dailyStoredTimeLabel, type DailyStockMarketReference } from "@/domain/daily";
@@ -33,6 +36,7 @@ type Props = {
   summaryStockCount: number | null;
   candidates: CandidateEvidenceRow[];
   marketReferences: { stock_code: string; market_reference: DailyStockMarketReference | null }[];
+  priceSession: Top2PriceSession | null;
   canOverlapIntradayMarketTop: boolean;
   intradayMarketTopReason: string;
 };
@@ -187,8 +191,11 @@ function safeCandidateResearchUrl(value: string | undefined, kind: "search" | "r
   }
 }
 
-export default function MainTop2Client({ businessDate, heading, briefingHeadline, marketAtGlance, reportCount, summaryStockCount, candidates, marketReferences, canOverlapIntradayMarketTop, intradayMarketTopReason }: Props) {
+export default function MainTop2Client({ businessDate, heading, briefingHeadline, marketAtGlance, reportCount, summaryStockCount, candidates, marketReferences, priceSession, canOverlapIntradayMarketTop, intradayMarketTopReason }: Props) {
   const codes = candidates.map((item) => item.stock_code);
+  const { activeTab } = useDailyTabs();
+  const intradayPrices = useTop2IntradayPrices(businessDate, codes, priceSession, activeTab === "main");
+  const priceColumn = priceSession ? "Toss 가격" : "Toss 저장값";
   const [quoteLoading, setQuoteLoading] = useState(false);
   const [quoteError, setQuoteError] = useState("");
   const [quoteView, setQuoteView] = useState<{ source: "Toss" | "Naver"; data: RecordValue } | null>(null);
@@ -282,7 +289,7 @@ export default function MainTop2Client({ businessDate, heading, briefingHeadline
         </p>
         <div className="table-wrap candidate-ledger-wrap-table">
           <table className="candidate-ledger" aria-label="Main Top2 저장 후보 근거 원장">
-            <thead><tr><th scope="col">순서</th><th scope="col">종목</th><th scope="col">관찰 이유</th><th scope="col">저장 뉴스</th><th scope="col">Toss 저장값</th><th scope="col">확인 공백</th></tr></thead>
+            <thead><tr><th scope="col">순서</th><th scope="col">종목</th><th scope="col">관찰 이유</th><th scope="col">저장 뉴스</th><th scope="col">{priceColumn}</th><th scope="col">확인 공백</th></tr></thead>
             <tbody>
         {candidates.map((candidate, index) => {
           const marketReference = marketReferences.find((item) => item.stock_code === candidate.stock_code)?.market_reference;
@@ -295,6 +302,9 @@ export default function MainTop2Client({ businessDate, heading, briefingHeadline
           const hasGaps = candidate.missing_information.length > 0;
           const storedTime = compactMarketDateTime(marketReference?.fetched_at);
           const savedPrice = marketReference?.close_price == null ? null : amount(marketReference.close_price);
+          const quote = savedPrice ? undefined : intradayPrices?.snapshot.prices.find((price) => price.symbol === candidate.stock_code);
+          const priceOld = quote && intradayPrices && (isTop2PriceOld(quote, intradayPrices.now) ||
+            (priceSession && intradayPrices.now >= priceSession.end));
           return <tr key={candidate.stock_code}>
             <td className="candidate-ledger-index" data-label="순서"><span>{String(index + 1).padStart(2, "0")}</span></td>
             <td className="candidate-ledger-stock" data-label="종목">
@@ -312,13 +322,21 @@ export default function MainTop2Client({ businessDate, heading, briefingHeadline
               {reason.basis ? <>{" "}<span className="candidate-ledger-basis">· {reason.basis}</span></> : null}
             </td>
             <td className="candidate-ledger-news" data-label="저장 뉴스"><strong>{newsLabel}</strong><small>{newsCounts}</small></td>
-            <td data-label="Toss 저장값" title={marketReference
+            <td data-label={priceColumn} title={quote ? undefined : marketReference
               ? `Toss 선택일 저장 ${savedPrice ?? "가격 없음"} · 기준 ${marketReference.business_date} · ${storedTime ? storedTime + " 저장 (한국시간)" : "저장 시각 없음"} · 등락 ${percent(marketReference.change_percent)}`
               : `Toss 선택일 저장값 없음 · 기준일 ${businessDate}`}>
-              {savedPrice ? <strong>{savedPrice}</strong> : <span className="candidate-ledger-secondary">{marketReference ? "저장 가격 없음" : "저장값 없음"}</span>}
-              <small>기준일 {marketReference?.business_date ?? businessDate}{marketReference ? <>{" · "}{storedTime
-                ? <time dateTime={marketReference.fetched_at}>{storedTime} 저장</time>
-                : "저장 시각 없음"}</> : null}</small>
+              {quote ? <>
+                <strong>{amount(quote.price)}</strong>
+                <small>Toss {priceOld ? "이전 장중 조회값" : quote.providerAsOf ? "장중 현재가" : "장중 조회값 · 시세 시각 미확인"}</small>
+                <small>조회 <time dateTime={quote.fetchedAt}>{compactMarketDateTime(quote.fetchedAt)} KST</time></small>
+              </> : <>
+                {savedPrice ? <strong>{savedPrice}</strong> : <span className="candidate-ledger-secondary">
+                  {intradayPrices && intradayPrices.snapshot.status !== "ineligible" ? "장중 가격 확인 불가" : marketReference ? "저장 가격 없음" : "저장값 없음"}
+                </span>}
+                <small>{savedPrice && priceSession ? "Toss 저장 · " : ""}기준일 {marketReference?.business_date ?? businessDate}{marketReference ? <>{" · "}{storedTime
+                  ? <time dateTime={marketReference.fetched_at}>{storedTime} 저장</time>
+                  : "저장 시각 없음"}</> : null}</small>
+              </>}
             </td>
             <td className="candidate-ledger-gap-cell" data-label="확인 공백">
               {hasGaps

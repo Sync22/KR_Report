@@ -19,7 +19,7 @@ const CACHE_TTL_SECONDS = 30;
 const STALE_TTL_SECONDS = 300;
 const EMPTY_INVESTOR_TRADING = (date: string) => ({ reference_date: date, available: false, items: [] });
 
-function readStoredContext(businessDate: string): StoredPriorityContext {
+export function readStoredContext(businessDate: string): StoredPriorityContext {
   return withReadOnlyDatabase((database) => {
     database.exec("BEGIN");
     try {

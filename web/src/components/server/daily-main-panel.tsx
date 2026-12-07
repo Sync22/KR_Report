@@ -9,6 +9,8 @@ import { mainCandidateReasonLabels } from "@/domain/main-top2";
 import type { DailyTabWorkspace } from "@/server/daily-tab-workspace";
 import MainTop2Client from "@/components/client/main-top2";
 import type { SessionBriefing } from "@/server/session-briefing";
+import { currentTop2PriceSession } from "@/server/toss-top2-intraday-prices";
+import { readTossOpenApiConfig } from "@/server/toss-openapi";
 import MarketAtGlancePanel from "@/components/server/market-at-a-glance";
 import PreviousCandidatePanel from "@/components/server/previous-candidate-panel";
 import type { CandidateTrackingPreview } from "@/server/previous-candidate-tracking";
@@ -78,6 +80,8 @@ export default async function MainTop2Page({ params, workspace, tracking = null,
     stock_code: candidate.stock_code,
     market_reference: daily?.stocks.find((stock) => stock.stock_code === candidate.stock_code)?.market_reference ?? null,
   }));
+  const priceSession = currentWatch && marketReferences.some(({ market_reference }) => market_reference?.close_price == null) &&
+    readTossOpenApiConfig().configured ? currentTop2PriceSession(date, now) : null;
   return (
     <main className="main-board">
       {!candidates.length ? <section className="main-priority-card"><h1>{heading}</h1>{marketAtGlance}<Message>선택일 저장 후보가 없습니다.</Message></section> : <MainTop2Client
@@ -89,6 +93,7 @@ export default async function MainTop2Page({ params, workspace, tracking = null,
         summaryStockCount={daily?.summary_stock_count ?? null}
         candidates={candidates}
         marketReferences={marketReferences}
+        priceSession={priceSession}
         canOverlapIntradayMarketTop={canOverlapIntradayMarketTop}
         intradayMarketTopReason={intradayMarketTopReason}
       />}

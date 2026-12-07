@@ -160,13 +160,13 @@ export class TossOpenApiClient {
     return this.config.configured;
   }
 
-  async getPrices(symbols: readonly string[]): Promise<TossReadonlyResponse> {
+  async getPrices(symbols: readonly string[], assertOpen?: () => void): Promise<TossReadonlyResponse> {
     if (!this.configured || symbols.length < 1 || symbols.length > 2 || symbols.some((symbol) => !/^\d{6}$/.test(symbol))) {
       throw new TossOpenApiError("Toss prices request is outside the fixed read-only profile.");
     }
     const url = new URL("/api/v1/prices", TOSS_OPENAPI_BASE_URL);
     url.searchParams.set("symbols", symbols.join(","));
-    const response = await this.getWithToken("prices", url);
+    const response = await (assertOpen ? this.getPricesOnce(url, assertOpen) : this.getWithToken("prices", url));
     const rows = response.payload.result;
     if (!Array.isArray(rows) || rows.length > symbols.length) throw new TossOpenApiError("Toss prices response had an unexpected shape.");
     const quotes = rows.map((row: unknown) => {
@@ -178,6 +178,18 @@ export class TossOpenApiClient {
       return row;
     });
     return { result: quotes, rateLimit: response.rateLimit };
+  }
+
+  private async getPricesOnce(url: URL, assertOpen: () => void) {
+    assertOpen();
+    const token = await this.getToken();
+    assertOpen();
+    try {
+      return await this.get(url, token.accessToken, "prices");
+    } catch (error) {
+      if (error instanceof TossOpenApiError && error.statusCode === 401 && this.token === token) this.token = null;
+      throw error;
+    }
   }
 
   async getPriorityDailyCandles(symbol: string, before: string, count: 30 | 90 | 180): Promise<TossReadonlyResponse> {
