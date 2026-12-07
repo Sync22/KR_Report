@@ -8,6 +8,8 @@ import CandidatePanel from "@/components/server/daily-candidates-panel";
 import StockPanel from "@/components/server/daily-stocks-panel";
 import ChartExplorerPanel from "@/components/server/chart-explorer-panel";
 import { isBusinessDate } from "@/domain/daily";
+import { isArchiveSnapshot } from "@/domain/archive";
+import { getArchiveSnapshot } from "@/server/archive";
 import { isChartExplorerTimeframe } from "@/domain/chart-explorer";
 import { getDailyTabWorkspace, type DailyTabWorkspace } from "@/server/daily-tab-workspace";
 import { headers } from "next/headers";
@@ -42,6 +44,13 @@ export default async function DailyTabPage({ params, searchParams, currentWatch 
   const now = new Date();
   const briefing = readSessionBriefing(date, now, currentWatch);
   const today = localDateTime(now, "Asia/Seoul");
+  let allowMarketObservation = currentWatch;
+  if (!currentWatch && date === today.date) {
+    try {
+      const archive = getArchiveSnapshot(1);
+      allowMarketObservation = isArchiveSnapshot(archive) && archive.latest_business_date === date;
+    } catch { /* Keep dated Main on its stored values when latest selection cannot be verified. */ }
+  }
   const roundupDate = currentWatch ? (today.time < "15:30:00" ? adjacentTradingDay(today.date, -1) ?? today.date : today.date) : date;
   const roundup = buildOvernightIssues(roundupDate, now, undefined, undefined, briefing);
   let workspace: DailyTabWorkspace;
@@ -59,7 +68,7 @@ export default async function DailyTabPage({ params, searchParams, currentWatch 
   const chartTimeframe = isChartExplorerTimeframe(query.timeframe) ? query.timeframe : "1d";
 
   return <DailyTabPanels
-    main={<MainPanel params={panelParams} workspace={workspace} tracking={previousCandidateTracking} now={now} currentWatch={currentWatch} briefing={briefing} />}
+    main={<MainPanel params={panelParams} workspace={workspace} tracking={previousCandidateTracking} now={now} currentWatch={currentWatch} allowMarketObservation={allowMarketObservation} briefing={briefing} />}
     watch={<CandidatePanel params={panelParams} searchParams={panelQuery} workspace={workspace} tracking={previousCandidateTracking} selectedObservationId={selectedObservationId} currentWatch={currentWatch} roundup={roundup} />}
     stock={<StockPanel params={panelParams} searchParams={panelQuery} workspace={workspace} />}
     chart={chartLabEnabled ? <ChartExplorerPanel businessDate={date} initialSymbol={initialSymbol} initialTimeframe={chartTimeframe} /> : null}

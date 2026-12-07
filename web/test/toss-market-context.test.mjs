@@ -6,8 +6,10 @@ import { delimiter, join, resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
 
-import { TOSS_OPENAPI_BASE_URL, readTossOpenApiConfig } from "../src/server/toss-openapi.ts";
-import { TossMarketContextService } from "../src/server/toss-market-context.ts";
+import { TOSS_OPENAPI_BASE_URL, TossOpenApiClient, readTossOpenApiConfig } from "../src/server/toss-openapi.ts";
+import { projectCachedMarketSummary, TossMarketContextService } from "../src/server/toss-market-context.ts";
+import { isTossMarketContextSnapshot } from "../src/domain/main-top2.ts";
+import { keepMarketObservations, missingCloseMarketLabel, readIntradayMarketSummary } from "../src/domain/intraday-market-summary.ts";
 import * as route from "../src/app/api/toss-market-context/route.ts";
 
 const businessDate = "2026-07-10";
@@ -298,6 +300,7 @@ test("market-context cache matches 30-second freshness, 300-second stale fallbac
   assert.equal(expired.status, 200);
   assert.equal(expired.payload.reason, "upstream_unavailable");
   assert.equal(expired.payload.live_fetch, false);
+  assert.ok(isTossMarketContextSnapshot(expired.payload, businessDate));
 
   let release;
   const gate = new Promise((resolveGate) => { release = resolveGate; });
@@ -328,4 +331,186 @@ test("market-context route requires one date parameter and permits only GET", as
   }
   assert.equal(route.HEAD().status, 405);
   assert.equal(route.OPTIONS().status, 405);
+});
+
+test("only verified same-session observations reach the Main cache projection", () => {
+  const date = "2026-12-07";
+  const makePayload = () => ({
+    reference_date: date,
+    fetched_at: date + "T15:26:00+09:00",
+    live_fetch: true,
+    rankings: [{ secret: "private" }],
+    rate_limit: { secret: "private" },
+    market_prices: [
+      { symbol: "KOSPI", lastPrice: "5229.62", timestamp: date + "T15:25:00+09:00" },
+      { symbol: "KOSDAQ", lastPrice: "708.21", timestamp: date + "T15:25:00+09:00" },
+    ],
+    market_price_changes: {
+      KOSPI: { base_date: "2026-12-04", change_rate: -0.0023 },
+      KOSDAQ: { base_date: "2026-12-04", change_rate: -0.0045 },
+    },
+    investor_flow: { KOSPI: {
+      date, updatedAt: date + "T15:24:00+09:00",
+      foreigner: { buyAmount: 2e12, sellAmount: 3e12 }, institution: { buyAmount: 5, sellAmount: 7 },
+    } },
+  });
+  const at = new Date(date + "T15:28:00+09:00");
+  const payload = makePayload();
+  assert.deepEqual(projectCachedMarketSummary(payload, date, at), {
+    date, kospi: { value: -0.0023 * 100, observedAt: date + "T06:25:00.000Z" },
+    kosdaq: { value: -0.0045 * 100, observedAt: date + "T06:25:00.000Z" },
+    foreignFlow: { value: -1e12, observedAt: date + "T06:24:00.000Z" },
+  });
+  const changed = makePayload();
+  changed.market_price_changes.KOSPI.base_date = "2026-12-03";
+  changed.market_prices[1].timestamp = date + "T15:25:00";
+  changed.investor_flow.KOSPI.foreigner.sellAmount = 2e12;
+  const partial = projectCachedMarketSummary(changed, date, at);
+  assert.equal(partial.kospi, null);
+  assert.equal(partial.kosdaq, null);
+  assert.equal(partial.foreignFlow.value, 0);
+  changed.market_prices.push(payload.market_prices[0]);
+  changed.market_price_changes.KOSPI.base_date = "2026-12-04";
+  changed.investor_flow.KOSPI.updatedAt = date + "T15:27:00+09:00";
+  assert.equal(projectCachedMarketSummary(changed, date, at).kospi, null);
+  assert.equal(projectCachedMarketSummary(changed, date, at).foreignFlow, null);
+  for (const time of ["08:59:59", "15:30:00", "20:05:00"]) {
+    assert.equal(projectCachedMarketSummary(payload, date, new Date(date + "T" + time + "+09:00")), null);
+  }
+  for (const other of ["2026-12-04", "2026-12-06", "2026-12-25"]) {
+    assert.equal(projectCachedMarketSummary({ ...payload, reference_date: other }, other, new Date(other + "T15:28:00+09:00")), null);
+  }
+});
+
+test("the cache-only route and repeated cold reads never invoke the provider or reload Top2", async () => {
+  let tabQueries = 0;
+  let contextReads = 0;
+  let seconds = 0;
+  const requests = [];
+  const service = new TossMarketContextService({
+    config: configured(), fetchImpl: mockFetch(requests), clock: () => seconds,
+    loadContext: () => { contextReads += 1; return { latestBusinessDate: businessDate, symbols: ["005930", "000660"] }; },
+  });
+  const time = new Date(businessDate + "T10:00:00+09:00");
+  for (let i = 0; i < 4; i++) assert.equal(service.getCachedMarketSummary(businessDate, time), null);
+  assert.equal(requests.length, 0);
+  assert.equal(contextReads, 0);
+  const actualDate = globalThis.Date;
+  globalThis.Date = class extends actualDate {
+    constructor(...args) { super(...(args.length ? args : [time.getTime()])); }
+  };
+  try {
+    await service.getMarketContext(businessDate);
+    const count = requests.length;
+    assert.ok(count > 0);
+    const results = await Promise.all(Array.from({ length: 4 }, async () => {
+      tabQueries += 1;
+      return service.getCachedMarketSummary(businessDate, time);
+    }));
+    assert.ok(results.every((item) => item.kospi && item.kosdaq && !item.foreignFlow));
+    assert.equal(tabQueries, 4);
+    assert.equal(contextReads, 1);
+    assert.equal(requests.length, count);
+    seconds = 301;
+    assert.equal(service.getCachedMarketSummary(businessDate, time), null);
+  } finally { globalThis.Date = actualDate; }
+  const request = new Request("http://localhost/api/toss-market-context?date=" + businessDate, {
+    headers: { "x-kr-report-market-summary": "intraday-summary" },
+  });
+  const response = await route.GET(request);
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get("cache-control"), "no-store");
+  assert.equal(await response.json(), null);
+});
+
+
+test("Main retains only same-date prior observations, marks failed/partial refreshes and preserves zero", () => {
+  const date = "2026-12-07";
+  const session = {start: Date.parse(date + "T09:00:00+09:00"), end: Date.parse(date + "T15:30:00+09:00")};
+  const earlier = date + "T06:20:00Z";
+  const later = date + "T06:25:00Z";
+  const prior = {date, kospi: {value: -0.23, observedAt: later}, kosdaq: null, foreignFlow: null};
+  const next = readIntradayMarketSummary({
+    date, kospi: {value: 3, observedAt: earlier}, kosdaq: {value: 10, observedAt: date + "T06:29:00Z"},
+    foreignFlow: {value: 0, observedAt: later},
+  }, date, session, Date.parse(date + "T06:28:00Z"));
+  const current = keepMarketObservations(prior, next, date);
+  assert.deepEqual(current.kospi, {...prior.kospi, stale: true});
+  assert.equal(current.kosdaq, null);
+  assert.equal(current.foreignFlow.value, 0);
+  assert.equal(keepMarketObservations(current, null, date).foreignFlow.stale, true);
+  assert.equal(keepMarketObservations(current, null, "2026-12-08").kospi, null);
+  assert.equal(missingCloseMarketLabel(null, "market_flow", true), "Toss 20:05 저장 전");
+  assert.equal(missingCloseMarketLabel(null, "market_flow", false), "당일 Toss 저장값 미확인");
+  const partial = {capture_status:"partial", missing_domains:["market_indices"]};
+  assert.equal(missingCloseMarketLabel(partial, "market_indices", false), "당일 Toss 저장 누락 확인");
+  assert.equal(missingCloseMarketLabel(partial, "market_flow", false), "당일 Toss 저장값 미확인");
+  assert.equal(missingCloseMarketLabel({capture_status:"failed",missing_domains:[]}, "market_indices", false), "당일 Toss 저장 시도 실패");
+});
+
+
+test("automatic market summary borrows an existing token; multitab coalesces and never requests ranking or a second grant", async () => {
+  const requests = [];
+  let tick = 0;
+  let failPrices = false;
+  let failProviderAuth = false;
+  let wall = new Date(businessDate + "T09:18:00+09:00");
+  const fetchImpl = async (input, init) => {
+    const url = new URL(String(input));
+    requests.push(url.pathname);
+    if (url.pathname === "/oauth2/token") return token();
+    if (url.pathname === "/api/v1/prices") return Response.json({ result: [{
+      symbol: "005930", currency: "KRW", lastPrice: "71000", timestamp: businessDate + "T09:15:00+09:00",
+    }] });
+    if (url.pathname.endsWith("/prices")) {
+      if (failProviderAuth) return new Response("", { status: 401 });
+      if (failPrices) return new Response("", { status: 503 });
+      return Response.json(endpointResult("prices"));
+    }
+    if (url.pathname.endsWith("/investor-trading")) return Response.json({ result: { records: [
+      { date: businessDate, updatedAt: businessDate + "T09:15:00+09:00", foreigner: {buyAmount: 0, sellAmount: 0} },
+    ] } });
+    if (url.pathname.endsWith("/candles")) return Response.json(endpointResult(url.pathname.split("/").at(-2) + "/candles"));
+    throw new Error("unexpected endpoint " + url.pathname);
+  };
+  const client = new TossOpenApiClient(configured(), fetchImpl);
+  let latest = businessDate;
+  const service = new TossMarketContextService({
+    client, clock: () => tick, wallClock: () => wall,
+    loadContext: () => ({ latestBusinessDate: latest, symbols: ["005930"] }),
+  });
+  assert.equal(await service.getIntradaySummary(businessDate), null);
+  assert.deepEqual(requests, []);
+  await client.getPrices(["005930"], () => {});
+  latest = "2026-07-09";
+  assert.equal(await service.getIntradaySummary(businessDate), null);
+  assert.equal(requests.length, 2);
+  latest = businessDate;
+  tick = 61;
+  const initial = await Promise.all(Array.from({ length: 5 }, () => service.getIntradaySummary(businessDate)));
+  assert.ok(initial.every((summary) => summary.kospi && summary.kosdaq && summary.foreignFlow.value === 0));
+  assert.equal(requests.filter((path) => path === "/oauth2/token").length, 1);
+  assert.equal(requests.filter((path) => path.endsWith("/candles")).length, 2);
+  assert.equal(requests.filter((path) => path.endsWith("/investor-trading")).length, 1);
+  assert.ok(!requests.some((path) => path.includes("rankings") || path.includes("KOSDAQ/investor")));
+  assert.equal((await service.getIntradaySummary(businessDate)).foreignFlow.value, 0);
+  assert.equal(requests.length, 6);
+  tick = 361;
+  failPrices = true;
+  const partial = await service.getIntradaySummary(businessDate);
+  assert.equal(partial.kospi.stale, true);
+  assert.equal(partial.foreignFlow.value, 0);
+  assert.equal(requests.length, 8);
+  assert.equal(requests.filter((path) => path.endsWith("/candles")).length, 2);
+  tick = 661;
+  failProviderAuth = true;
+  await Promise.all([service.getIntradaySummary(businessDate), service.getIntradaySummary(businessDate)]);
+  assert.equal(requests.length, 9);
+  tick = 690;
+  await service.getIntradaySummary(businessDate);
+  assert.equal(requests.length, 9);
+  wall = new Date(businessDate + "T15:30:00+09:00");
+  assert.equal(await service.getIntradaySummary(businessDate), null);
+  assert.equal(await service.getIntradaySummary("2026-07-09"), null);
+  assert.equal(requests.length, 9);
 });

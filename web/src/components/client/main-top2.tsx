@@ -3,8 +3,9 @@
 import { Fragment, useState } from "react";
 import Link from "next/link";
 import { useDailyTabs } from "@/components/client/daily-tabs";
+import { MarketSummaryRefresh } from "@/components/client/intraday-market-glance";
 import { useTop2IntradayPrices } from "@/components/client/use-top2-intraday-prices";
-import { isTop2PriceOld, type Top2PriceSession } from "@/domain/top2-intraday-prices";
+import { isTop2PriceOld, isTop2PriceSessionOpen, type Top2PriceSession } from "@/domain/top2-intraday-prices";
 
 import type { CandidateEvidenceRow } from "@/domain/candidate-evidence";
 import { dailyStoredTimeLabel, type DailyStockMarketReference } from "@/domain/daily";
@@ -37,6 +38,8 @@ type Props = {
   candidates: CandidateEvidenceRow[];
   marketReferences: { stock_code: string; market_reference: DailyStockMarketReference | null }[];
   priceSession: Top2PriceSession | null;
+  currentWatch: boolean;
+  marketSession: Top2PriceSession | null;
   canOverlapIntradayMarketTop: boolean;
   intradayMarketTopReason: string;
 };
@@ -168,6 +171,14 @@ async function jsonGet(path: string): Promise<{ response: Response; payload: unk
   return { response, payload };
 }
 
+function tossResponseError(response: Response, payload: unknown, label: string): string | null {
+  if (response.status === 401 || response.status === 403) return `${label} 조회 권한을 확인해 주세요.`;
+  if (response.redirected && payload === null) return `${label} 요청이 다른 페이지로 이동했습니다. 로그인 상태를 확인해 주세요.`;
+  if (!response.ok) return `${label} 연결 오류 (HTTP ${response.status}${payload === null ? ", 데이터 응답 없음" : ""}).`;
+  if (payload === null) return `${label}에서 데이터 응답을 받지 못했습니다.`;
+  return null;
+}
+
 function candidateDetailLabel(candidate: CandidateEvidenceRow): string {
   const labels = [
     candidate.report_summary.report_count ? `리포트 ${candidate.report_summary.report_count}건` : null,
@@ -191,17 +202,18 @@ function safeCandidateResearchUrl(value: string | undefined, kind: "search" | "r
   }
 }
 
-export default function MainTop2Client({ businessDate, heading, briefingHeadline, marketAtGlance, reportCount, summaryStockCount, candidates, marketReferences, priceSession, canOverlapIntradayMarketTop, intradayMarketTopReason }: Props) {
+export default function MainTop2Client({ businessDate, heading, briefingHeadline, marketAtGlance, reportCount, summaryStockCount, candidates, marketReferences, priceSession, currentWatch, marketSession, canOverlapIntradayMarketTop, intradayMarketTopReason }: Props) {
   const codes = candidates.map((item) => item.stock_code);
   const { activeTab } = useDailyTabs();
   const intradayPrices = useTop2IntradayPrices(businessDate, codes, priceSession, activeTab === "main");
   const priceColumn = priceSession ? "Toss 가격" : "Toss 저장값";
   const [quoteLoading, setQuoteLoading] = useState(false);
   const [quoteError, setQuoteError] = useState("");
-  const [quoteView, setQuoteView] = useState<{ source: "Toss" | "Naver"; data: RecordValue } | null>(null);
+  const [quoteView, setQuoteView] = useState<{ source: "Toss" | "Naver"; data: RecordValue; note?: string } | null>(null);
   const [marketLoading, setMarketLoading] = useState(false);
   const [marketError, setMarketError] = useState("");
   const [marketView, setMarketView] = useState<RecordValue | null>(null);
+  const [marketRefresh, setMarketRefresh] = useState(0);
   const [intradayLoading, setIntradayLoading] = useState(false);
   const [intradayError, setIntradayError] = useState("");
   const [intradayView, setIntradayView] = useState<RecordValue | null>(null);
@@ -217,17 +229,19 @@ export default function MainTop2Client({ businessDate, heading, briefingHeadline
       const toss = await jsonGet(`/api/toss-priority-quotes?date=${encodeURIComponent(businessDate)}`);
       const tossData = record(toss.payload);
       if (toss.response.status === 409) throw new Error(`Toss 현재가 조회는 최신 영업일 ${text(tossData.latest_business_date)}만 가능합니다.`);
-      if (!toss.response.ok || !isPriorityQuoteSnapshot(toss.payload, businessDate, codes)) throw new Error("Toss 현재가 응답 형식을 확인할 수 없습니다.");
-      const quotes = tossData.quotes as RecordValue[];
-      if (tossData.configured === true && quotes.length === codes.length) {
+      const upstreamError = tossResponseError(toss.response, toss.payload, "Toss 현재가·수급");
+      if (upstreamError && (toss.response.redirected || ![502, 503, 504].includes(toss.response.status))) throw new Error(upstreamError);
+      if (!upstreamError && !isPriorityQuoteSnapshot(toss.payload, businessDate, codes)) throw new Error("Toss 현재가 응답 형식을 확인할 수 없습니다.");
+      if (!upstreamError && tossData.configured === true && (tossData.quotes as RecordValue[]).length === codes.length) {
         setQuoteView({ source: "Toss", data: tossData });
         return;
       }
+      const note = upstreamError ?? (tossData.configured === false ? "Toss 현재가·수급 연결 설정 없음." : "Toss 후보 전체의 현재가를 확인하지 못했습니다.");
       const naver = await jsonGet(`/api/priority-current-quotes?date=${encodeURIComponent(businessDate)}`);
       const naverData = record(naver.payload);
-      if (naver.response.status === 409) throw new Error(`저장 기준일 ${text(naverData.latest_business_date)}에 한해 현재가 참고를 조회할 수 있습니다.`);
-      if (!naver.response.ok || !isPriorityCurrentQuotesSnapshot(naver.payload, businessDate, codes)) throw new Error("Naver 현재가 참고 응답을 확인할 수 없습니다.");
-      setQuoteView({ source: "Naver", data: naverData });
+      if (naver.response.status === 409) throw new Error(`${note} 저장 기준일 ${text(naverData.latest_business_date)}에 한해 Naver 현재가 참고를 조회할 수 있습니다.`);
+      if (!naver.response.ok || !isPriorityCurrentQuotesSnapshot(naver.payload, businessDate, codes)) throw new Error(`${note} Naver 현재가 참고도 확인하지 못했습니다.`);
+      setQuoteView({ source: "Naver", data: naverData, note });
     } catch (error) { setQuoteError(useNoDataMessage(error)); }
     finally { setQuoteLoading(false); }
   }
@@ -238,10 +252,16 @@ export default function MainTop2Client({ businessDate, heading, briefingHeadline
       const result = await jsonGet(`/api/toss-market-context?date=${encodeURIComponent(businessDate)}`);
       const payload = record(result.payload);
       if (result.response.status === 409) throw new Error(`시장 조회는 최신 영업일 ${text(payload.latest_business_date)}만 가능합니다.`);
-      if (!result.response.ok || !isTossMarketContextSnapshot(result.payload, businessDate)) throw new Error("Toss 시장 참고 응답을 확인할 수 없습니다.");
+      const responseError = tossResponseError(result.response, result.payload, "Toss 시장 참고");
+      if (responseError) throw new Error(responseError);
+      if (!isTossMarketContextSnapshot(result.payload, businessDate)) throw new Error("Toss 시장 참고 응답 형식을 확인할 수 없습니다.");
       if (payload.reason === "not_configured") throw new Error("Toss 시장 참고 연결 설정이 없습니다.");
-      if (payload.reason === "upstream_unavailable") throw new Error("Toss 시장 참고값을 불러오지 못했습니다. 다시 확인해 주세요.");
+      if (payload.reason === "upstream_unavailable") {
+        const outsideSession = marketSession && !isTop2PriceSessionOpen(marketSession, Date.now());
+        throw new Error(`Toss 시장 참고값을 불러오지 못했습니다.${outsideSession ? " 현재는 KRX 정규장 밖입니다." : ""}`);
+      }
       setMarketView(payload);
+      setMarketRefresh((value) => value + 1);
     } catch (error) { setMarketError(useNoDataMessage(error)); }
     finally { setMarketLoading(false); }
   }
@@ -282,7 +302,9 @@ export default function MainTop2Client({ businessDate, heading, briefingHeadline
           </div>
         </div>
       </header>
-      {marketAtGlance}
+      <MarketSummaryRefresh.Provider value={marketRefresh + (intradayPrices?.snapshot.status === "ok" ? 0.5 : 0)}>
+        {marketAtGlance}
+      </MarketSummaryRefresh.Provider>
       <div className="candidate-ledger-wrap">
         <p className="candidate-ledger-kicker">우선 확인 / 저장 후보 근거 원장
           {marketReferences.some(({ market_reference }) => compactMarketDateTime(market_reference?.fetched_at)) ? " · 저장 시각 한국시간" : null}
@@ -299,10 +321,12 @@ export default function MainTop2Client({ businessDate, heading, briefingHeadline
             ? `직접 ${news.direct_count ?? 0} · 주의 ${news.caution_count ?? 0} · 시장 맥락 ${news.market_context_count ?? 0}`
             : news.reason || "저장 뉴스 수집 기록 없음";
           const reason = mainCandidateReason(candidate);
-          const hasGaps = candidate.missing_information.length > 0;
           const storedTime = compactMarketDateTime(marketReference?.fetched_at);
           const savedPrice = marketReference?.close_price == null ? null : amount(marketReference.close_price);
           const quote = savedPrice ? undefined : intradayPrices?.snapshot.prices.find((price) => price.symbol === candidate.stock_code);
+          const gaps = candidate.missing_information
+            .filter((gap) => !quote || gap !== "선택일 Toss 저장값 없음")
+            .map((gap) => currentWatch && gap === "종목 수급 저장값 없음" ? "종목 수급 미확인 · 별도 조회" : gap);
           const priceOld = quote && intradayPrices && (isTop2PriceOld(quote, intradayPrices.now) ||
             (priceSession && intradayPrices.now >= priceSession.end));
           return <tr key={candidate.stock_code}>
@@ -339,8 +363,8 @@ export default function MainTop2Client({ businessDate, heading, briefingHeadline
               </>}
             </td>
             <td className="candidate-ledger-gap-cell" data-label="확인 공백">
-              {hasGaps
-                ? <span className="candidate-ledger-gap">{candidate.missing_information.slice(0, 2).join(" · ")}</span>
+              {gaps.length
+                ? <span className="candidate-ledger-gap">{gaps.slice(0, 2).join(" · ")}</span>
                 : <span className="candidate-ledger-secondary">저장 후보 자료에 표시된 누락 항목 없음</span>}
             </td>
           </tr>;
@@ -423,8 +447,11 @@ export default function MainTop2Client({ businessDate, heading, briefingHeadline
       {marketError ? <Message>{marketError}</Message> : null}
       {intradayError ? <Message>{intradayError}</Message> : null}
       {indicatorError ? <Message>{indicatorError}</Message> : null}
-      {quoteView ? <QuoteReference data={quoteView.data} source={quoteView.source} codes={codes} /> : null}
-      {marketView ? <MarketContext data={marketView} /> : null}
+      {quoteView ? <>
+        {quoteView.note ? <Message>{quoteView.note} 아래는 Naver 현재가 참고입니다. 종목 수급은 미확인입니다.</Message> : null}
+        <QuoteReference data={quoteView.data} source={quoteView.source} codes={codes} />
+      </> : null}
+      {marketView ? <MarketContext data={marketView} outsideSession={!!marketSession && !isTop2PriceSessionOpen(marketSession, Date.now())} /> : null}
       {intradayView ? <IntradayMarketTop data={intradayView} codes={codes} /> : null}
       {indicatorView ? <IndicatorsView payload={indicatorView} range={indicatorRange} series={indicatorSeries} /> : null}
     </section>
@@ -467,7 +494,7 @@ function QuoteReference({ data, source, codes }: Readonly<{ data: RecordValue; s
   </section>;
 }
 
-function MarketContext({ data }: Readonly<{ data: RecordValue }>) {
+function MarketContext({ data, outsideSession }: Readonly<{ data: RecordValue; outsideSession: boolean }>) {
   const prices = Array.isArray(data.market_prices) ? data.market_prices.map(record) : [];
   const flow = record(data.investor_flow);
   const flowMarkets = ["KOSPI", "KOSDAQ"] as const;
@@ -478,7 +505,7 @@ function MarketContext({ data }: Readonly<{ data: RecordValue }>) {
   ] as const;
   const marketName = (key: string) => key === "KOSPI" ? "코스피" : "코스닥";
   return <section id="toss-market-context-result" className="data-section main-reference-result" aria-label="Toss 시장 참고 결과">
-    <p className="data-note">Toss 시장 참고 · 기준일 {text(data.reference_date)} · 확인 {dateTimeLabel(data.fetched_at ?? data.ranked_at)}</p>
+    <p className="data-note">Toss 시장 참고 · 기준일 {text(data.reference_date)} · 확인 {dateTimeLabel(data.fetched_at ?? data.ranked_at)}{outsideSession ? " · KRX 정규장 밖 조회" : ""}</p>
     <h3>시장 지수</h3>
     <div className="table-wrap"><table>
       <thead><tr><th scope="col">지수</th><th scope="col">현재 기준값</th><th scope="col">전일 대비</th></tr></thead>

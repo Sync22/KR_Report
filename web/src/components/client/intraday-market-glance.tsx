@@ -1,0 +1,142 @@
+"use client";
+
+import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from "react";
+import { useDailyTabs } from "./daily-tabs";
+import { compactMarketDateTime } from "@/domain/market-display";
+import {
+  keepMarketObservations, marketSummaryKeys, MARKET_SUMMARY_MODE, MARKET_SUMMARY_HEADER, readIntradayMarketSummary,
+  type IntradayMarketSummary, type MarketObservation,
+} from "@/domain/intraday-market-summary";
+import { isTop2PriceSessionOpen, TOP2_PRICE_INTERVAL_MS, type Top2PriceSession } from "@/domain/top2-intraday-prices";
+
+export const MarketSummaryRefresh = createContext(0);
+
+function formatSigned(value: number, digits: number): string {
+  return `${value > 0 ? "+" : value < 0 ? "−" : ""}${Math.abs(value).toFixed(digits)}`;
+}
+
+function observationLabel(item: MarketObservation, now: number, session: Top2PriceSession) {
+  const old = item.stale || !isTop2PriceSessionOpen(session, now) || now - Date.parse(item.observedAt) >= TOP2_PRICE_INTERVAL_MS;
+  return <>{old ? "이전 장중 관측 · 잠정" : "장중 잠정"} · <time dateTime={item.observedAt}>{compactMarketDateTime(item.observedAt)}</time></>;
+}
+
+function tone(value: number | null) {
+  return value === null ? "market-glance-missing" : value > 0 ? "market-change-positive" : value < 0 ? "market-change-negative" : "";
+}
+
+function flowAmount(value: number) {
+  if (Math.abs(value) >= 1e12) return `${formatSigned(value / 1e12, 2)}조`;
+  if (Math.abs(value) >= 1e8) return `${formatSigned(value / 1e8, 2)}억`;
+  return `${formatSigned(value, 0)}원`;
+}
+
+export default function IntradayMarketGlance({ date, session, initialNow, stored, domesticFallback, flowFallback }: Readonly<{
+  date: string;
+  session: Top2PriceSession;
+  initialNow: number;
+  stored: { kospi: number | null; kosdaq: number | null; foreignFlow: number | null };
+  domesticFallback: ReactNode;
+  flowFallback: ReactNode;
+}>) {
+  const { activeTab } = useDailyTabs();
+  const trigger = useContext(MarketSummaryRefresh);
+  const throttle = useRef({ nextAt: 0, trigger: 0 });
+  const [summary, setSummary] = useState<IntradayMarketSummary | null>(null);
+  const [now, setNow] = useState(initialNow);
+  const recent = summary?.date === date ? summary : null;
+  const { start, end } = session;
+  const nextExpiry = Math.min(Infinity, ...marketSummaryKeys.flatMap((key) => {
+    const item = recent?.[key];
+    const expiry = item && !item.stale ? Date.parse(item.observedAt) + TOP2_PRICE_INTERVAL_MS : 0;
+    return expiry > now ? [expiry] : [];
+  }));
+  const needsMarket = stored.kospi === null || stored.kosdaq === null || stored.foreignFlow === null;
+
+  useEffect(() => {
+    if (activeTab !== "main" || !needsMarket) return;
+    const controller = new AbortController();
+    const regularSession = { start, end };
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let pending = false;
+    const visible = () => document.visibilityState === "visible" &&
+      ["/", `/daily/${date}/main`].includes(window.location.pathname);
+    const wake = () => {
+      clearTimeout(timer);
+      if (controller.signal.aborted || !visible()) return;
+      const time = Date.now();
+      setNow(time);
+      if (time >= end) return;
+      const due = trigger === throttle.current.trigger ? throttle.current.nextAt : 0;
+      if (!pending && time >= Math.max(start, due)) {
+        pending = true;
+        throttle.current = { nextAt: time + TOP2_PRICE_INTERVAL_MS, trigger };
+        void refresh();
+        return;
+      }
+      timer = setTimeout(wake, Math.min(end, pending ? Infinity : Math.max(start, due), nextExpiry > time ? nextExpiry : Infinity) - time);
+    };
+    const refresh = async () => {
+      try {
+        const response = await fetch("/api/toss-market-context?date=" + encodeURIComponent(date), {
+          cache: "no-store",
+          headers: { [MARKET_SUMMARY_HEADER]: MARKET_SUMMARY_MODE },
+          signal: AbortSignal.any([controller.signal, AbortSignal.timeout(15_000)]),
+        });
+        const raw: unknown = response.ok ? await response.json() : null;
+        const time = Date.now();
+        if (controller.signal.aborted || !visible() || !isTop2PriceSessionOpen(regularSession, time)) return;
+        setSummary((prior) => keepMarketObservations(prior, readIntradayMarketSummary(raw, date, regularSession, time), date));
+      } catch {
+        if (!controller.signal.aborted && visible() && isTop2PriceSessionOpen(regularSession, Date.now())) {
+          setSummary((prior) => keepMarketObservations(prior, null, date));
+        }
+      } finally {
+        pending = false;
+        wake();
+      }
+    };
+    timer = setTimeout(wake, 0);
+    document.addEventListener("visibilitychange", wake);
+    return () => {
+      controller.abort();
+      clearTimeout(timer);
+      document.removeEventListener("visibilitychange", wake);
+    };
+  }, [activeTab, date, end, needsMarket, nextExpiry, start, trigger]);
+
+  const indices = ["kospi", "kosdaq"] as const;
+  const showLiveIndices = indices.some((key) => stored[key] === null && recent?.[key]);
+  const flow = stored.foreignFlow === null ? recent?.foreignFlow : null;
+
+  return <>
+    {showLiveIndices ? <section className="market-glance-block" aria-labelledby="market-glance-domestic">
+      <h3 id="market-glance-domestic">국내장 요약</h3>
+      <dl className="market-glance-values">
+        {indices.map((key) => {
+          const item = recent?.[key];
+          const closed = stored[key];
+          const value = closed ?? item?.value ?? null;
+          return <div key={key}>
+            <dt>{key === "kospi" ? "코스피" : "코스닥"}</dt>
+            <dd className={tone(value)}>{value === null ? "자료 없음" : `${formatSigned(value, 2)}%`}</dd>
+          </div>;
+        })}
+      </dl>
+      {indices.map((key) => {
+        const item = recent?.[key];
+        return <p key={key} className="market-glance-evidence">{key === "kospi" ? "코스피" : "코스닥"}{" · "}
+          {stored[key] !== null ? <>Toss 저장값 · <time dateTime={date}>{date}</time></>
+            : item ? <>Toss {observationLabel(item, now, session)}</> : "당일 장중 관측 미확인"}
+        </p>;
+      })}
+    </section> : domesticFallback}
+    {flow ? <section className="market-glance-block" aria-labelledby="market-glance-flow">
+      <header className="market-glance-subhead"><h3 id="market-glance-flow">수급 변화</h3><span>코스피 외국인 현물</span></header>
+      <dl className="market-glance-values"><div>
+        <dt>{flow.value > 0 ? "순매수" : flow.value < 0 ? "순매도" : "순매매"}</dt>
+        <dd className={tone(flow.value)}>{flowAmount(flow.value)}</dd>
+      </div></dl>
+      <p className="market-glance-evidence">Toss {observationLabel(flow, now, session)}</p>
+    </section> : flowFallback}
+  </>;
+}

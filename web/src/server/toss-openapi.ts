@@ -330,10 +330,10 @@ export class TossOpenApiClient {
     return response;
   }
 
-  async getMarketIndicatorPrices(): Promise<TossReadonlyResponse> {
+  async getMarketIndicatorPrices(assertOpen?: () => void): Promise<TossReadonlyResponse> {
     const response = await this.getMarketContextResult("market-indicator prices", "/api/v1/market-indicators/prices", {
       symbols: "KOSPI,KOSDAQ",
-    });
+    }, assertOpen);
     const rows = objectList(response.result, ["symbol", "timestamp", "lastPrice"]);
     if (rows.length > 2 || rows.some((row) => !hasScalarValues(row))) {
       throw new TossOpenApiError("Toss market-indicator price response had an unexpected shape.");
@@ -341,9 +341,9 @@ export class TossOpenApiClient {
     return response;
   }
 
-  async getMarketIndicatorCandles(market: Market): Promise<TossReadonlyResponse> {
+  async getMarketIndicatorCandles(market: Market, assertOpen?: () => void): Promise<TossReadonlyResponse> {
     const response = await this.getMarketContextResult(`market-indicator ${market} candles`,
-      `/api/v1/market-indicators/${market}/candles`, { interval: "1d", count: "2" });
+      `/api/v1/market-indicators/${market}/candles`, { interval: "1d", count: "2" }, assertOpen);
     const page = response.result;
     if (!isRecord(page) || !hasOnlyKeys(page, ["candles", "nextBefore"]) ||
       (page.nextBefore !== undefined && page.nextBefore !== null && typeof page.nextBefore !== "string")) {
@@ -356,10 +356,10 @@ export class TossOpenApiClient {
     return response;
   }
 
-  async getMarketInvestorTrading(market: Market, date: string): Promise<TossReadonlyResponse> {
+  async getMarketInvestorTrading(market: Market, date: string, assertOpen?: () => void): Promise<TossReadonlyResponse> {
     if (!isIsoDate(date)) throw new TossOpenApiError("Toss market-investor date is outside the fixed read-only profile.");
     const response = await this.getMarketContextResult(`market-investor ${market}`,
-      `/api/v1/market-indicators/${market}/investor-trading`, { interval: "1d", count: "1", until: date });
+      `/api/v1/market-indicators/${market}/investor-trading`, { interval: "1d", count: "1", until: date }, assertOpen);
     const result = response.result;
     if (!isRecord(result) || !hasOnlyKeys(result, ["nextUntil", "records"])) {
       throw new TossOpenApiError("Toss market-investor response had an unexpected shape.");
@@ -457,11 +457,29 @@ export class TossOpenApiClient {
     return { result: days.sort((a, b) => a.date.localeCompare(b.date)), rateLimit: response.rateLimit };
   }
 
-  private async getMarketContextResult(action: string, path: string, params: Record<string, string>): Promise<TossReadonlyResponse> {
+  async hasExistingToken(): Promise<boolean> {
+    return (await this.existingToken()) !== null;
+  }
+
+  private async existingToken(): Promise<TossToken | null> {
+    if (this.token && this.token.expiresAt - this.now() > 30_000) return this.token;
+    const pending = await this.tokenRequest;
+    return pending && pending.expiresAt - this.now() > 30_000 ? pending : null;
+  }
+
+  private async getMarketContextResult(action: string, path: string, params: Record<string, string>, assertOpen?: () => void): Promise<TossReadonlyResponse> {
     if (!this.configured) throw new TossOpenApiError("Toss market-context request is not configured.");
     const url = new URL(path, TOSS_OPENAPI_BASE_URL);
     for (const [key, value] of Object.entries(params)) url.searchParams.set(key, value);
-    const response = await this.getWithToken(action, url);
+    if (!assertOpen) {
+      const response = await this.getWithToken(action, url);
+      return { result: response.payload.result, rateLimit: response.rateLimit };
+    }
+    assertOpen();
+    const token = await this.existingToken();
+    assertOpen();
+    if (!token) throw new TossOpenApiError("Existing Toss session is unavailable.");
+    const response = await this.get(url, token.accessToken, action);
     return { result: response.payload.result, rateLimit: response.rateLimit };
   }
 
@@ -582,6 +600,15 @@ async function safeProviderCode(response: Response, privateValues: (string | nul
   } catch {
     return undefined;
   }
+}
+
+// Existing Main price and explicit market requests can mint a token. Automatic
+// market requests only borrow it, including across bundles in the same process.
+const mainTossClientKey = Symbol.for("kr-report.main-toss-client");
+const tossProcess = globalThis as typeof globalThis & { [mainTossClientKey]?: TossOpenApiClient };
+
+export function mainTossClient(): TossOpenApiClient {
+  return tossProcess[mainTossClientKey] ??= new TossOpenApiClient();
 }
 
 function isOffsetDateTime(value: string): boolean {

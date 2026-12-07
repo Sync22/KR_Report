@@ -29,24 +29,24 @@ function latestCollectionLabel(value: string): string {
       : value === "not_collected" ? "수집 기록 없음" : "상태 확인 필요";
 }
 
-export default async function MainTop2Page({ params, workspace, tracking = null, now, currentWatch, briefing }: Readonly<{
+export default async function MainTop2Page({ params, workspace, tracking = null, now, currentWatch, allowMarketObservation, briefing }: Readonly<{
   params: Promise<{ date: string }>;
   workspace: DailyTabWorkspace;
   tracking?: CandidateTrackingPreview | null;
   now: Date;
   currentWatch: boolean;
+  allowMarketObservation: boolean;
   briefing: SessionBriefing | null;
 }>) {
   const { date } = await params;
   if (!isBusinessDate(date)) notFound();
   const heading = currentWatch ? "오늘의 관찰" : "선택일 관찰 기록";
-  const marketAtGlance = <MarketAtGlancePanel date={date} market={workspace.marketAtGlance} now={now} currentWatch={currentWatch} briefing={briefing} />;
+  const daily = isDailySnapshot(workspace.daily, date) ? workspace.daily : null;
+  const marketAtGlance = <MarketAtGlancePanel date={date} market={workspace.marketAtGlance} now={now} currentWatch={currentWatch} allowMarketObservation={allowMarketObservation} briefing={briefing} capture={daily?.toss_context ?? null} />;
   const payload: unknown = workspace.candidates;
-  const dailySnapshot: unknown = workspace.daily;
   if (!payload) return <main><p className="eyebrow">Stock Monitor · 공개 web-view</p><h1>{heading}</h1>{marketAtGlance}<Message>저장된 후보를 불러오지 못했습니다.</Message><PreviousCandidatePanel tracking={tracking} headingId="main-previous-candidate-heading" detail={false} /></main>;
   if (!isCandidateEvidenceSnapshot(payload, date)) return <main><p className="eyebrow">Stock Monitor · 공개 web-view</p><h1>{heading}</h1>{marketAtGlance}<Message>후보 응답 형식을 확인할 수 없습니다.</Message><PreviousCandidatePanel tracking={tracking} headingId="main-previous-candidate-heading" detail={false} /></main>;
   const candidates = payload.rows.filter((row) => row.selected).slice(0, 2);
-  const daily = isDailySnapshot(dailySnapshot, date) ? dailySnapshot : null;
   const mainFreshnessItems = daily?.source_freshness_summary.items.filter((item) => item.key !== "toss_etf" && item.key !== "toss_openapi") ?? [];
   const briefingHeadline = daily?.market_briefing?.time_slot_mood_card?.headline ?? null;
   const canOverlapIntradayMarketTop = daily?.market_commentary?.same_day_report_status?.can_overlap_intraday_market_top ?? false;
@@ -80,6 +80,7 @@ export default async function MainTop2Page({ params, workspace, tracking = null,
     stock_code: candidate.stock_code,
     market_reference: daily?.stocks.find((stock) => stock.stock_code === candidate.stock_code)?.market_reference ?? null,
   }));
+  const marketSession = allowMarketObservation ? currentTop2PriceSession(date, now) : null;
   const priceSession = currentWatch && marketReferences.some(({ market_reference }) => market_reference?.close_price == null) &&
     readTossOpenApiConfig().configured ? currentTop2PriceSession(date, now) : null;
   return (
@@ -94,6 +95,8 @@ export default async function MainTop2Page({ params, workspace, tracking = null,
         candidates={candidates}
         marketReferences={marketReferences}
         priceSession={priceSession}
+        currentWatch={currentWatch}
+        marketSession={marketSession}
         canOverlapIntradayMarketTop={canOverlapIntradayMarketTop}
         intradayMarketTopReason={intradayMarketTopReason}
       />}
@@ -137,8 +140,10 @@ export default async function MainTop2Page({ params, workspace, tracking = null,
           </header>
           <dl className="briefing-ledger">
             <div><dt>관찰 이유</dt><dd>{evidencePoints.join(" / ") || "저장 후보 자료 없음"}</dd></div>
-            <div><dt>확인 공백</dt><dd>{missingPoints.join(" / ") || "저장 후보 자료에 표시된 누락 항목 없음"}</dd></div>
-            {marketPoint ? <div><dt>지수 요약</dt><dd>{marketPoint}</dd></div> : null}
+            {!currentWatch ? <>
+              <div><dt>확인 공백</dt><dd>{missingPoints.join(" / ") || "저장 후보 자료에 표시된 누락 항목 없음"}</dd></div>
+              {marketPoint ? <div><dt>지수 요약</dt><dd>{marketPoint}</dd></div> : null}
+            </> : null}
           </dl>
         </section>
         <aside className="main-proof-rail" aria-labelledby="main-source-heading">

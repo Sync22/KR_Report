@@ -11,7 +11,7 @@ import {
 import { isBusinessDate } from "../domain/daily.ts";
 import { localDateTime } from "./market-at-a-glance.ts";
 import { isTradingBusinessDay } from "./observation-summary.ts";
-import { TossOpenApiClient, TossOpenApiError } from "./toss-openapi.ts";
+import { mainTossClient, type TossOpenApiClient, TossOpenApiError } from "./toss-openapi.ts";
 import { readStoredContext } from "./toss-priority-quotes.ts";
 
 // The verified calendar covers 2024–2026. The first session and CSAT open at 10:00.
@@ -78,7 +78,7 @@ export class TossTop2IntradayPricesService {
   private readonly loadContext: typeof readStoredContext;
   private readonly now: () => number;
 
-  constructor(client = new TossOpenApiClient(), loadContext = readStoredContext, now = Date.now) {
+  constructor(client: TossOpenApiClient = mainTossClient(), loadContext = readStoredContext, now = Date.now) {
     this.client = client;
     this.loadContext = loadContext;
     this.now = now;

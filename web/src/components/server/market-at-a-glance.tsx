@@ -4,6 +4,10 @@ import { headers } from "next/headers";
 import { buildNextKoreaOpenWatch, localDateTime, readLocalSemiconductorWatch, type MarketAtGlance } from "@/server/market-at-a-glance";
 
 import type { SessionBriefing } from "@/server/session-briefing";
+import type { DailyTossContext } from "@/domain/daily";
+import { missingCloseMarketLabel } from "@/domain/intraday-market-summary";
+import { currentTop2PriceSession } from "@/server/toss-top2-intraday-prices";
+import IntradayMarketGlance from "@/components/client/intraday-market-glance";
 
 function signed(value: number, digits: number): string {
   return `${value > 0 ? "+" : value < 0 ? "−" : ""}${Math.abs(value).toFixed(digits)}`;
@@ -57,12 +61,14 @@ function koreanWeekday(date: string): string {
     .format(new Date(`${date}T00:00:00+09:00`));
 }
 
-export default async function MarketAtGlancePanel({ date, market, now, currentWatch, briefing }: Readonly<{
+export default async function MarketAtGlancePanel({ date, market, now, currentWatch, allowMarketObservation, briefing, capture }: Readonly<{
   date: string;
   market: MarketAtGlance | null;
   now: Date;
   currentWatch: boolean;
+  allowMarketObservation: boolean;
   briefing: SessionBriefing | null;
+  capture: DailyTossContext | null;
 }>) {
   const kospi = market?.kospi ?? null;
   const kosdaq = market?.kosdaq ?? null;
@@ -104,14 +110,11 @@ export default async function MarketAtGlancePanel({ date, market, now, currentWa
   const hasClock = storedFlowTime || (nextDate && (briefing || sox || jobs));
   const usEvidence = sox ? `Nasdaq SOX 미 동부 ${sox.sessionDate} 정규장 · 마감 ${sox.closedAt} · 발표 ${sox.publishedAt}` : "";
 
-  return (
-    <section className="market-at-glance" aria-labelledby="market-at-glance-heading">
-      <header className="market-glance-header">
-        <h2 id="market-at-glance-heading">시장 한눈에</h2>
-        <p>선택일 <time dateTime={date}>{date}</time> · {stored ? "Toss 저장 기준" : "Toss 저장값 없음"}{hasClock ? " · KST" : null}</p>
-        <Link href={`/market?date=${indexDate ?? marketDate}`} prefetch={false}>저장 시장 →</Link>
-      </header>
-      <div className="market-glance-sections">
+  const session = allowMarketObservation ? currentTop2PriceSession(date, now) : null;
+  const exactKospi = indexDate === date ? kospi : null;
+  const exactKosdaq = indexDate === date ? kosdaq : null;
+  const beforeCapture = now.getTime() < Date.parse(date + "T20:05:00+09:00");
+  const domesticFallback = (
         <section className="market-glance-block" aria-labelledby="market-glance-domestic">
           <h3 id="market-glance-domestic">국내장 요약</h3>
           {indexDate ? <p className="market-glance-evidence">
@@ -121,13 +124,17 @@ export default async function MarketAtGlancePanel({ date, market, now, currentWa
             <div><dt>코스피</dt><dd className={changeClass(kospi)}>{percent(kospi)}</dd></div>
             <div><dt>코스닥</dt><dd className={changeClass(kosdaq)}>{percent(kosdaq)}</dd></div>
           </dl>
-          <p className="market-glance-interpretation">
+          {session && (exactKospi === null || exactKosdaq === null) ? <p className="market-glance-interpretation">
+            {exactKospi === null && exactKosdaq === null ? "" : "일부 지수 · "}{missingCloseMarketLabel(capture, "market_indices", beforeCapture)}
+          </p> : <p className="market-glance-interpretation">
             <strong>{domesticReading(market?.indexComparison ?? null)}</strong>
-          </p>
+          </p>}
           {kospi !== null || kosdaq !== null ? <p className="market-glance-interpretation">
             {turnoverChange === null ? "거래대금 전 거래일 비교 미확인" : `양 시장 합산 거래대금 · 전 거래일 대비 ${signed(turnoverChange, 1)}%`}
           </p> : null}
         </section>
+  );
+  const flowFallback = (
         <section className="market-glance-block" aria-labelledby="market-glance-flow">
           <header className="market-glance-subhead">
             <h3 id="market-glance-flow">수급 변화</h3>
@@ -153,12 +160,26 @@ export default async function MarketAtGlancePanel({ date, market, now, currentWa
               {alignedFlow ? ` · ${alignedFlow}` : null}
             </>}
           </p> : null}
+          {session && flow === null ? <p className="market-glance-interpretation">{missingCloseMarketLabel(capture, "market_flow", beforeCapture)}</p> : null}
           {flowDate ? <p className="market-glance-evidence">
             <time dateTime={flowDate}>{flowDate}</time> · Toss 저장값
             {storedFlowTime && flowStoredAt ? <> · <time dateTime={flowStoredAt}>{storedFlowTime}</time></> : null}
             {flowDate !== indexDate ? <> · <Link href={`/market?date=${flowDate}#flow-heading`} prefetch={false}>저장 수급 →</Link></> : null}
           </p> : null}
         </section>
+  );
+
+  return (
+    <section className="market-at-glance" aria-labelledby="market-at-glance-heading">
+      <header className="market-glance-header">
+        <h2 id="market-at-glance-heading">시장 한눈에</h2>
+        <p>선택일 <time dateTime={date}>{date}</time> · {session ? "장중·저장 기준 별도" : stored ? "Toss 저장 기준" : "Toss 저장값 없음"}{hasClock || session ? " · KST" : null}</p>
+        <Link href={`/market?date=${indexDate ?? marketDate}`} prefetch={false}>저장 시장 →</Link>
+      </header>
+      <div className="market-glance-sections">
+        {session ? <IntradayMarketGlance key={date} date={date} session={session} initialNow={now.getTime()}
+          stored={{ kospi: exactKospi, kosdaq: exactKosdaq, foreignFlow: flow }}
+          domesticFallback={domesticFallback} flowFallback={flowFallback} /> : <>{domesticFallback}{flowFallback}</>}
         <section className="market-glance-block" aria-labelledby="market-glance-next">
           <h3 id="market-glance-next">{currentWatch ? "다음 개장 관전" : "선택일 이후 개장 관전"}</h3>
           {nextDate ? <>

@@ -3,12 +3,16 @@ import "server-only";
 import type { DatabaseSync } from "node:sqlite";
 
 import { isBusinessDate } from "../domain/daily.ts";
+import { keepMarketObservations, marketSummaryKeys, type IntradayMarketSummary, type MarketObservation } from "../domain/intraday-market-summary.ts";
+import { isTop2PriceSessionOpen } from "../domain/top2-intraday-prices.ts";
+import { adjacentTradingDay } from "./market-at-a-glance.ts";
+import { currentTop2PriceSession } from "./toss-top2-intraday-prices.ts";
 import { buildCandidateEvidenceSnapshotFromDatabase } from "./candidate-evidence.ts";
 import { withReadOnlyDatabase } from "./sqlite.ts";
 import {
   TossOpenApiClient,
   TossOpenApiError,
-  readTossOpenApiConfig,
+  mainTossClient,
   type TossOpenApiConfig,
   type TossReadonlyResponse,
 } from "./toss-openapi.ts";
@@ -19,8 +23,17 @@ type ServiceResult = { status: number; payload: Payload };
 type CacheEntry = { savedAt: number; payload: Payload };
 type Market = "KOSPI" | "KOSDAQ";
 
+type SummaryDay = {
+  date: string;
+  nextAttempt: number;
+  baselines: Partial<Record<Market, unknown>>;
+  summary: IntradayMarketSummary | null;
+  pending: Promise<void> | null;
+};
+
 const CACHE_TTL_SECONDS = 30;
 const STALE_TTL_SECONDS = 300;
+const SUMMARY_FAILURE_SECONDS = 60;
 const MARKET_ORDER: Market[] = ["KOSPI", "KOSDAQ"];
 const MARKET_ENDPOINTS = [
   ["KOSPI", "market-indicator-kospi-daily-candles"],
@@ -133,6 +146,43 @@ function projectMarketPriceChanges(marketPrices: unknown, candleResults: Record<
   return changes;
 }
 
+const OFFSET_TIMESTAMP = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/;
+
+export function projectCachedMarketSummary(payload: Payload, date: string, now: Date): IntradayMarketSummary | null {
+  const session = currentTop2PriceSession(date, now);
+  const end = now.getTime();
+  if (!session || end < session.start || end >= session.end || payload.reference_date !== date || payload.live_fetch !== true) return null;
+  const timestamp = (value: unknown) => typeof value === "string" && OFFSET_TIMESTAMP.test(value) && isBusinessDate(value.slice(0, 10))
+    ? Date.parse(value) : NaN;
+  const fetched = timestamp(payload.fetched_at);
+  if (fetched < session.start || !(fetched <= end)) return null;
+  const observation = (value: number, at: unknown): MarketObservation | null => {
+    const time = timestamp(at);
+    return time >= session.start && time <= fetched ? { value, observedAt: new Date(time).toISOString() } : null;
+  };
+
+  const priorSession = adjacentTradingDay(date, -1);
+  const prices = Array.isArray(payload.market_prices) ? payload.market_prices.map(object) : [];
+  const changes = object(payload.market_price_changes);
+  const index = (market: Market) => {
+    const rows = prices.filter((row) => row?.symbol === market);
+    const change = object(changes?.[market]);
+    const rate = change?.change_rate;
+    const price = providerNumber(rows[0]?.lastPrice);
+    return rows.length === 1 && price !== null && price > 0 && priorSession && change?.base_date === priorSession &&
+      typeof rate === "number" && Number.isFinite(rate * 100) ? observation(rate * 100, rows[0]?.timestamp) : null;
+  };
+
+  const flow = object(object(payload.investor_flow)?.KOSPI);
+  const foreigner = object(flow?.foreigner);
+  const buy = providerNumber(foreigner?.buyAmount);
+  const sell = providerNumber(foreigner?.sellAmount);
+  const foreignFlow = flow?.date === date && buy !== null && sell !== null &&
+    Number.isSafeInteger(buy) && Number.isSafeInteger(sell) && buy >= 0 && sell >= 0
+    ? observation(buy - sell, flow.updatedAt) : null;
+  return { date, kospi: index("KOSPI"), kosdaq: index("KOSDAQ"), foreignFlow };
+}
+
 function rateLimitEntry(response: TossReadonlyResponse): Record<string, string> {
   return response.rateLimit;
 }
@@ -156,6 +206,7 @@ function wrapPayload(payload: Payload, latestBusinessDate: string | null): Servi
 
 function unavailablePayload(date: string, configured: boolean): Payload {
   return {
+    surface: "toss-market-context",
     configured,
     live_fetch: false,
     reference_date: date,
@@ -230,16 +281,122 @@ export class TossMarketContextService {
   private readonly inflight = new Map<string, Promise<CacheEntry>>();
   private readonly loadContext: (date: string) => StoredContext;
   private readonly clock: () => number;
+  private readonly wallClock: () => Date;
+  private summaryDay: SummaryDay | null = null;
 
   constructor(options: {
     config?: TossOpenApiConfig;
     fetchImpl?: typeof fetch;
     loadContext?: (date: string) => StoredContext;
     clock?: () => number;
+    wallClock?: () => Date;
+    client?: TossOpenApiClient;
   } = {}) {
-    this.client = new TossOpenApiClient(options.config ?? readTossOpenApiConfig(), options.fetchImpl);
+    this.client = options.client ?? (options.config || options.fetchImpl
+      ? new TossOpenApiClient(options.config, options.fetchImpl) : mainTossClient());
     this.loadContext = options.loadContext ?? readStoredContextSnapshot;
     this.clock = options.clock ?? (() => performance.now() / 1000);
+    this.wallClock = options.wallClock ?? (() => new Date());
+  }
+
+  getCachedMarketSummary(date: string, now = new Date()): IntradayMarketSummary | null {
+    const checkout = this.clock();
+    let latest: CacheEntry | undefined;
+    for (const [key, entry] of this.cache) {
+      if (key.startsWith(date + ":") && checkout - entry.savedAt <= STALE_TTL_SECONDS &&
+          (!latest || entry.savedAt > latest.savedAt)) latest = entry;
+    }
+    return latest ? projectCachedMarketSummary(latest.payload, date, now) : null;
+  }
+
+  async getIntradaySummary(date: string): Promise<IntradayMarketSummary | null> {
+    const now = this.wallClock();
+    const session = currentTop2PriceSession(date, now);
+    if (!this.client.configured || !session || !isTop2PriceSessionOpen(session, now.getTime())) return null;
+    const assertOpen = () => {
+      if (!isTop2PriceSessionOpen(session, this.wallClock().getTime())) throw new Error("KRX session closed");
+    };
+    if (this.summaryDay?.date !== date) {
+      this.summaryDay = { date, nextAttempt: 0, baselines: {}, summary: null, pending: null };
+    }
+    const daily = this.summaryDay;
+    const manual = this.getCachedMarketSummary(date, now);
+    if (!daily.pending && this.clock() >= daily.nextAttempt && !marketSummaryKeys.every((key) => {
+      const item = manual?.[key];
+      return item && now.getTime() - Date.parse(item.observedAt) < STALE_TTL_SECONDS * 1000;
+    })) {
+      daily.pending = this.refreshIntradaySummary(daily, assertOpen).finally(() => { daily.pending = null; });
+    }
+    await daily.pending;
+    if (!isTop2PriceSessionOpen(session, this.wallClock().getTime())) return null;
+    if (!manual) return daily.summary;
+    if (!daily.summary) return manual;
+    const result = { ...daily.summary };
+    for (const key of marketSummaryKeys) {
+      const old = result[key];
+      const item = manual[key];
+      if (item && (!old || Date.parse(item.observedAt) >= Date.parse(old.observedAt))) result[key] = item;
+    }
+    return result;
+  }
+
+  private async refreshIntradaySummary(daily: SummaryDay, assertOpen: () => void): Promise<void> {
+    const started = this.clock();
+    daily.nextAttempt = started + SUMMARY_FAILURE_SECONDS;
+    try {
+      if (!await this.client.hasExistingToken()) {
+        // A concurrent or subsequent existing Top2 request may still open its normal session.
+        daily.nextAttempt = started;
+        return;
+      }
+      if (this.loadContext(daily.date).latestBusinessDate !== daily.date) {
+        daily.summary = null;
+        return;
+      }
+      let stopped = false;
+      const read = async (fetchMetric: () => Promise<TossReadonlyResponse>) => {
+        if (stopped) return null;
+        try {
+          assertOpen();
+          return (await fetchMetric()).result;
+        } catch (error) {
+          if (error instanceof TossOpenApiError && [401, 403, 429].includes(error.statusCode ?? 0)) {
+            stopped = true;
+            const seconds = Number(error.retryAfter);
+            const retry = Number.isFinite(seconds) ? seconds : (Date.parse(error.retryAfter ?? "") - this.wallClock().getTime()) / 1000;
+            if (Number.isFinite(retry)) daily.nextAttempt = Math.max(daily.nextAttempt, this.clock() + retry);
+          }
+          return null;
+        }
+      };
+      const prices = await read(() => this.client.getMarketIndicatorPrices(assertOpen));
+      const flow = object(await read(() => this.client.getMarketInvestorTrading("KOSPI", daily.date, assertOpen)));
+      const prior = adjacentTradingDay(daily.date, -1);
+      const rows = Array.isArray(prices) ? prices.map(object) : [];
+      for (const market of MARKET_ORDER) {
+        if (daily.baselines[market] || !prior || !rows.some((row) => row?.symbol === market)) continue;
+        const result = object(await read(() => this.client.getMarketIndicatorCandles(market, assertOpen)));
+        const candles = Array.isArray(result?.candles) ? result.candles.map(object) : [];
+        const previous = candles.find((row) => typeof row?.timestamp === "string" && row.timestamp.slice(0, 10) === prior);
+        if (previous && (providerNumber(previous.closePrice) ?? 0) > 0) daily.baselines[market] = { candles: [previous] };
+      }
+      assertOpen();
+      const now = this.wallClock();
+      const result = projectCachedMarketSummary({
+        reference_date: daily.date, live_fetch: true, fetched_at: now.toISOString(),
+        market_prices: prices,
+        market_price_changes: projectMarketPriceChanges(prices, {
+          KOSPI: daily.baselines.KOSPI, KOSDAQ: daily.baselines.KOSDAQ,
+        }, daily.date),
+        investor_flow: { KOSPI: Array.isArray(flow?.records) ? flow.records.find((row) => object(row)?.date === daily.date) : null },
+      }, daily.date, now);
+      if (result && marketSummaryKeys.some((key) => result[key])) {
+        daily.nextAttempt = Math.max(daily.nextAttempt, started + STALE_TTL_SECONDS);
+      }
+      daily.summary = keepMarketObservations(daily.summary, result, daily.date);
+    } catch {
+      daily.summary = keepMarketObservations(daily.summary, null, daily.date);
+    }
   }
 
   async getMarketContext(date: string): Promise<ServiceResult> {
