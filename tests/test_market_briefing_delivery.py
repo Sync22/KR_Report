@@ -87,7 +87,8 @@ def _crash_scheduled_slot_after_accept(root: Path, marker: Path) -> None:
         capture_output=True,
         check=False,
         text=True,
-        timeout=10,
+        # The child imports the full CLI before the simulated send.
+        timeout=30,
     )
     assert result.returncode == 73, result.stdout + result.stderr
     assert marker.read_text(encoding="utf-8") == "accepted"

@@ -253,7 +253,17 @@ def test_new_long_opening_retries_only_failed_fragment(transport, monkeypatch):
     assert all(fragment.status == "sent" for fragment in resumed)
 
 
-def test_hourly_uses_grouped_compact_copy_and_keeps_command_pages(transport, monkeypatch, capsys):
+@pytest.mark.parametrize(
+    "quote_time,expected_quote",
+    [
+        ("2026-12-02T15:00:00+00:00", None),
+        ("2026-12-03T01:25:00+00:00", "Naver 현재가 참고 29,150원 · 시세 기준 26.12.03 10:25"),
+    ],
+    ids=["midnight-hidden", "intraday-retained"],
+)
+def test_hourly_uses_grouped_compact_copy_and_keeps_command_pages(
+    transport, monkeypatch, capsys, quote_time, expected_quote,
+):
     config, repository, messages = transport
     now = _clock(monkeypatch, NEXT_DAY, 10, 30)
     reports = [
@@ -261,7 +271,7 @@ def test_hourly_uses_grouped_compact_copy_and_keeps_command_pages(transport, mon
         _report(1, "신한투자증권", 43_000, day=NEXT_DAY),
         replace(_report(2, "예시 증권사", None, day=NEXT_DAY), stock_name="예시 종목", stock_code="000001"),
     ]
-    quotes = {"006360": _quote()}
+    quotes = {"006360": replace(_quote(), trade_time=datetime.fromisoformat(quote_time))}
     monkeypatch.setattr(cli, "_fetch_intraday_quotes_by_stock_code", lambda *_args, **_kwargs: quotes)
     repository.insert_reports(reports, queue_intraday_alerts=True)
     batch = repository.list_pending_intraday_alert_batches()[0]
@@ -276,7 +286,13 @@ def test_hourly_uses_grouped_compact_copy_and_keeps_command_pages(transport, mon
     assert "나머지 1개 종목 있음" in after and "다음, 전부, 처음" not in after
     assert "상향" not in after and "리포트 영업일 26.12.03" in after
     assert after.splitlines()[1].endswith(" · KST") and after.count("KST") == 1
-    assert "최근 수집 26.12.03 10:02" in after and "시세 기준 26.12.03 00:00" in after
+    assert "최근 수집 26.12.03 10:02" in after
+    assert "리포트 목표가 42,000원 ~ 43,000원 · 리포트 의견 매수" in after
+    if expected_quote is None:
+        assert "29,150원" not in after and "시세 기준" not in after
+        assert "26.12.03 00:00" in legacy
+    else:
+        assert expected_quote in after
     assert cli._run_scheduled_intraday_briefing(config, repository, scheduled_run_at=now, dry_run=False) == 0
     state = cli.TelegramControlState()
     state.set_active_intraday_delivery(batch_id=batch.batch_id, created_at=collected_at, delivered_count=1)
@@ -293,16 +309,23 @@ def test_market_slots_send_time_qualified_core_first(transport, monkeypatch, cap
     config, repository, messages = transport
     now = _clock(monkeypatch, NEXT_DAY, hour, minute)
     prior_snapshot = ["지수 참고 · 26.12.02 Toss 저장값", "- KOSPI 3,000.00 +0.10%"]
+    observed_at = (now - timedelta(minutes=1)).isoformat()
     context = {
         "payload": {},
         "names_by_symbol": {"006360": "GS건설"},
         "market_context": {
             "configured": True, "live_fetch": True, "reference_date": NEXT_DAY.isoformat(),
-            "ranked_at": (now - timedelta(minutes=1)).isoformat(),
+            "ranked_at": observed_at,
             "fetched_at": now.isoformat(),
-            "market_prices": [{"symbol": "KOSPI", "lastPrice": "3010.00"}, {"symbol": "KOSDAQ", "lastPrice": "901.00"}],
+            "market_prices": [
+                {"symbol": "KOSPI", "lastPrice": "3010.00", "timestamp": observed_at},
+                {"symbol": "KOSDAQ", "lastPrice": "901.00", "timestamp": observed_at},
+            ],
             "market_price_changes": {"KOSPI": {"change_rate": 0.004}, "KOSDAQ": {"change_rate": -0.002}},
-            "investor_flow": {"KOSPI": {"foreigner": {"buyAmount": 0, "sellAmount": 90_000_000_000}}},
+            "investor_flow": {"KOSPI": {
+                "date": NEXT_DAY.isoformat(), "updatedAt": observed_at,
+                "foreigner": {"buyAmount": 0, "sellAmount": 90_000_000_000},
+            }},
             "rankings": [{"symbol": "006360"}],
         },
     }
@@ -321,14 +344,22 @@ def test_market_slots_send_time_qualified_core_first(transport, monkeypatch, cap
     after = messages[0]
     assert after.splitlines()[0].endswith(f"26.12.03 {hour:02}:{minute:02} · KST")
     assert after.count("KST") == 1
-    assert after.index("당일 지수") < after.index("거래대금 상위")
-    assert "랭킹 기준 " in after and "조회 " in after
-    assert "KOSPI: 외국인" in after and "당일 시장 수급 잠정" in after
     assert "확인 포인트" not in after
     if slot == "lunch":
+        assert after.splitlines()[2:6] == [
+            "Toss 장중 시장 · 조회 12:00",
+            "코스피 +0.40% · 시세 기준 11:59",
+            "코스닥 -0.20% · 시세 기준 11:59",
+            "코스피 외국인 순매도 900억 원 · 잠정 11:59",
+        ]
+        assert "거래대금 상위" not in after and "랭킹 기준" not in after
         assert "저장 종가·수급 참고" not in after and "26.12.02" not in after
+        assert "https://report.kr-stock.site/daily/2026-12-03/candidates" in after
+        assert "https://report.kr-stock.site/market?date=2026-12-03" in after
     else:
-        assert after.index("거래대금 상위") < after.index("26.12.02 Toss 저장값")
+        assert after.index("당일 지수") < after.index("거래대금 상위") < after.index("26.12.02 Toss 저장값")
+        assert "랭킹 기준 " in after and "조회 " in after
+        assert "KOSPI: 외국인" in after and "당일 시장 수급 잠정" in after
     assert repository.has_successful_delivery(NEXT_DAY, cli._market_briefing_slot_delivery_channel(slot))
     context["market_context"]["reference_date"] = REPORT_DAY.isoformat()
     stale = cli._build_market_briefing_message(
@@ -336,13 +367,13 @@ def test_market_slots_send_time_qualified_core_first(transport, monkeypatch, cap
     )
     assert "3010.00" not in stale
     if slot == "lunch":
-        assert "확인된 당일 지수·수급 없음" in stale and "26.12.02" not in stale
+        assert "확인된 당일 지수·외국인 수급 없음" in stale and "26.12.02" not in stale
         context["market_context"].update(reference_date=NEXT_DAY.isoformat(), market_prices=[], investor_flow={})
         missing = cli._build_market_briefing_message(
             config, repository, business_date=NEXT_DAY, limit=5, slot=slot, scheduled_at=now,
         )
-        assert "확인된 당일 지수·수급 없음" in missing
-        assert "Toss 장중 참고" not in missing and "26.12.02" not in missing
+        assert "확인된 당일 지수·외국인 수급 없음" in missing
+        assert "Toss 장중 시장" not in missing and "26.12.02" not in missing
     else:
         assert "당일 실시간 시장 데이터 확인 불가" in stale and "26.12.02 Toss 저장값" in stale
     capsys.readouterr()
