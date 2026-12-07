@@ -24019,7 +24019,7 @@ def _build_market_briefing_message(
             ),
             [
                 f"후보·뉴스 근거 https://report.kr-stock.site/daily/{business_date.isoformat()}/candidates",
-                f"저장 시장·ETF https://report.kr-stock.site/market?date={business_date.isoformat()}",
+                "최근 저장 시장·ETF https://report.kr-stock.site/market",
             ],
         ]
         message = "\n\n".join("\n".join(section) for section in sections if section)

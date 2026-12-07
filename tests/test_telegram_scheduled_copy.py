@@ -355,7 +355,7 @@ def test_market_slots_send_time_qualified_core_first(transport, monkeypatch, cap
         assert "거래대금 상위" not in after and "랭킹 기준" not in after
         assert "저장 종가·수급 참고" not in after and "26.12.02" not in after
         assert "https://report.kr-stock.site/daily/2026-12-03/candidates" in after
-        assert "https://report.kr-stock.site/market?date=2026-12-03" in after
+        assert "최근 저장 시장·ETF https://report.kr-stock.site/market" in after.splitlines()
     else:
         assert after.index("당일 지수") < after.index("거래대금 상위") < after.index("26.12.02 Toss 저장값")
         assert "랭킹 기준 " in after and "조회 " in after

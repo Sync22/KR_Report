@@ -389,7 +389,7 @@ def test_scheduled_slot_message_uses_lunch_copy_and_keeps_other_slots(tmp_path, 
         "- 예시B · Toss 83,400원 · 조회 12:02",
         "",
         "후보·뉴스 근거 https://report.kr-stock.site/daily/2026-12-07/candidates",
-        "저장 시장·ETF https://report.kr-stock.site/market?date=2026-12-07",
+        "최근 저장 시장·ETF https://report.kr-stock.site/market",
     ]
     assert "09:15" not in lunch and "→" not in lunch
     phase = "lunch"
