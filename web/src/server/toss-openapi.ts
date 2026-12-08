@@ -142,6 +142,7 @@ export class TossOpenApiClient {
   private token: TossToken | null = null;
   private tokenRequest: Promise<TossToken> | null = null;
   private automaticReissueUsed = false;
+  private nextBorrowedSessionInvalidation = 0;
   readonly config: TossOpenApiConfig;
   private readonly fetchImpl: typeof fetch;
   private readonly now: () => number;
@@ -478,8 +479,20 @@ export class TossOpenApiClient {
     const token = await this.existingToken();
     assertOpen();
     if (!token) throw new TossOpenApiError("Existing Toss session is unavailable.");
-    const response = await this.get(url, token.accessToken, action);
-    return { result: response.payload.result, rateLimit: response.rateLimit };
+    try {
+      const response = await this.get(url, token.accessToken, action);
+      return { result: response.payload.result, rateLimit: response.rateLimit };
+    } catch (error) {
+      // Borrowers never grant or retry. Let the next normal price read replace
+      // a rejected session, but don't churn tokens for a persistently denied scope.
+      const now = this.now();
+      if (error instanceof TossOpenApiError && error.statusCode === 401 &&
+          this.token === token && now >= this.nextBorrowedSessionInvalidation) {
+        this.token = null;
+        this.nextBorrowedSessionInvalidation = now + 15 * 60_000;
+      }
+      throw error;
+    }
   }
 
   private async getWithToken(action: string, url: URL, captureProviderCode = false): Promise<{ payload: TossPayload; rateLimit: Record<string, string> }> {

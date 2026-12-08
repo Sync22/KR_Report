@@ -535,10 +535,20 @@ test("automatic market summary borrows an existing token; multitab coalesces and
   tick = 990;
   await service.getIntradaySummary(businessDate);
   assert.equal(requests.length, 16);
+  tick = 1261;
+  wall = new Date(businessDate + "T09:39:00+09:00");
+  failProviderAuth = false;
+  // The next real Top2 cycle opens its ordinary price session. The automatic
+  // market route then recovers without a manual ranking fetch or its own grant.
+  await client.getPrices(["005930"], () => {});
+  const resumed = await service.getIntradaySummary(businessDate);
+  assert.equal(resumed.kospi?.observedAt, "2026-07-10T00:39:00.000Z");
+  assert.equal(requests.filter((path) => path === "/oauth2/token").length, 2);
+  assert.equal(requests.length, 22);
   wall = new Date(businessDate + "T15:30:00+09:00");
   assert.equal(await service.getIntradaySummary(businessDate), null);
   assert.equal(await service.getIntradaySummary("2026-07-09"), null);
-  assert.equal(requests.length, 16);
+  assert.equal(requests.length, 22);
 });
 
 test("domestic index rows switch independently and distinguish the saved date", () => {
@@ -551,4 +561,46 @@ test("domestic index rows switch independently and distinguish the saved date", 
     assert.deepEqual(selectDomesticIndex(live, previous.date, previous[key]), { kind: "live", ...live });
   }
   assert.deepEqual(selectDomesticIndex(null, null, null), { kind: "missing", value: null });
+});
+
+test("a rejected borrowed Toss session is discarded without a grant and resumes after the next normal Top2 read", async () => {
+  let grants = 0;
+  let reject = 429;
+  let now = 1;
+  const marketTokens = [];
+  const client = new TossOpenApiClient(configured(), async (input, init) => {
+    const path = new URL(String(input)).pathname;
+    if (path === "/oauth2/token") return token("session-" + ++grants);
+    if (path === "/api/v1/prices") {
+      return Response.json({ result: [{ symbol: "005930", currency: "KRW", lastPrice: "71000", timestamp: businessDate + "T09:15:00+09:00" }] });
+    }
+    marketTokens.push(new Headers(init.headers).get("Authorization"));
+    if (reject) return new Response("", { status: reject });
+    return Response.json({ result: { records: [] } });
+  }, () => now);
+  const assertOpen = () => {};
+  const read = () => client.getMarketInvestorTrading("KOSPI", businessDate, assertOpen);
+  await client.getPrices(["005930"], assertOpen);
+  await assert.rejects(read, { statusCode: 429 });
+  assert.equal(await client.hasExistingToken(), true, "rate limiting must not discard a valid session");
+  reject = 401;
+  await assert.rejects(read, { statusCode: 401 });
+  assert.equal(await client.hasExistingToken(), false, "the known rejected session is not reused across automatic cycles");
+  await assert.rejects(read, /Existing Toss session is unavailable/);
+  assert.equal(grants, 1, "borrowers never mint a token");
+  reject = 0;
+  await client.getPrices(["005930"], assertOpen);
+  await read();
+  assert.equal(grants, 2);
+  assert.deepEqual(marketTokens, ["Bearer session-1", "Bearer session-1", "Bearer session-2"]);
+  reject = 401;
+  now += 5 * 60_000;
+  await assert.rejects(read, { statusCode: 401 });
+  assert.equal(await client.hasExistingToken(), true, "a persistent 401 must not churn every five-minute session");
+  await client.getPrices(["005930"], assertOpen);
+  assert.equal(grants, 2);
+  now += 10 * 60_000;
+  await assert.rejects(read, { statusCode: 401 });
+  assert.equal(await client.hasExistingToken(), false);
+  assert.equal(grants, 2, "borrowers still never mint a token after cooldown");
 });

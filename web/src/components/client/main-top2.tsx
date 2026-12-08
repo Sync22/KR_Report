@@ -5,7 +5,7 @@ import Link from "next/link";
 import { useDailyTabs } from "@/components/client/daily-tabs";
 import { MarketSummaryRefresh } from "@/components/client/intraday-market-glance";
 import { useTop2IntradayPrices } from "@/components/client/use-top2-intraday-prices";
-import { isTop2PriceOld, isTop2PriceSessionOpen, type Top2PriceSession } from "@/domain/top2-intraday-prices";
+import { isTop2PriceOld, isTop2PriceSessionOpen, TOP2_PRICE_INTERVAL_MS, type Top2PriceSession } from "@/domain/top2-intraday-prices";
 
 import type { CandidateEvidenceRow } from "@/domain/candidate-evidence";
 import { dailyStoredTimeLabel, type DailyStockMarketReference } from "@/domain/daily";
@@ -275,9 +275,15 @@ export default function MainTop2Client({ businessDate, heading, briefingHeadline
         throw new Error(`Toss 시장 참고값을 불러오지 못했습니다.${outsideSession ? " 현재는 KRX 정규장 밖입니다." : ""}`);
       }
       setMarketView(payload);
-      setMarketRefresh((value) => value + 1);
     } catch (error) { setMarketError(useNoDataMessage(error)); }
-    finally { setMarketLoading(false); }
+    finally {
+      // The compact index/flow refresh stays independent of this fuller read
+      // (including its rankings) and still respects the server's cooldown.
+      if (marketSession && isTop2PriceSessionOpen(marketSession, Date.now())) {
+        setMarketRefresh((value) => value + 1);
+      }
+      setMarketLoading(false);
+    }
   }
 
   async function loadIntradayMarketTop() {
@@ -383,7 +389,7 @@ export default function MainTop2Client({ businessDate, heading, briefingHeadline
             <td className="candidate-ledger-gap-cell" data-label="확인 공백">
               {flow ? <span className="candidate-ledger-secondary">
                 <small>외국인 {flow.foreigner === null ? "미확인" : shareVolume(flow.foreigner)} · 기관 {flow.institution === null ? "미확인" : shareVolume(flow.institution)}</small>
-                <small>Toss KRX·NXT 통합 · {closed ? "장중 관측 · 잠정" : "당일 잠정"} · <time dateTime={flow.updatedAt}>{compactMarketDateTime(flow.updatedAt)} KST</time></small>
+                <small>Toss KRX·NXT 통합 · {closed ? "마지막 장중 관측 · 잠정" : priceNow - Date.parse(flow.updatedAt) >= TOP2_PRICE_INTERVAL_MS ? "이전 관측 · 잠정" : "당일 잠정"} · <time dateTime={flow.updatedAt}>{compactMarketDateTime(flow.updatedAt)} KST</time></small>
               </span> : null}
               {gaps.length
                 ? <span className="candidate-ledger-gap">{gaps.slice(0, 2).join(" · ")}</span>
