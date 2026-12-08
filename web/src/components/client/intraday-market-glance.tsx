@@ -17,6 +17,9 @@ function formatSigned(value: number, digits: number): string {
 
 function observationLabel(item: MarketObservation, now: number, session: Top2PriceSession) {
   const old = item.stale || !isTop2PriceSessionOpen(session, now) || now - Date.parse(item.observedAt) >= TOP2_PRICE_INTERVAL_MS;
+  if (item.basis === "retrieved") {
+    return <>{old ? "이전 조회" : "조회"} <time dateTime={item.observedAt}>{compactMarketDateTime(item.observedAt)}</time>{" · 시세 시각 미제공"}</>;
+  }
   return <>{old ? "이전 장중 관측 · 잠정" : "장중 잠정"} · <time dateTime={item.observedAt}>{compactMarketDateTime(item.observedAt)}</time></>;
 }
 

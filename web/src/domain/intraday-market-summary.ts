@@ -5,7 +5,7 @@ export const MARKET_SUMMARY_MODE = "intraday-summary";
 export const marketSummaryKeys = ["kospi", "kosdaq", "foreignFlow"] as const;
 
 type Metric = (typeof marketSummaryKeys)[number];
-export type MarketObservation = { value: number; observedAt: string; stale?: boolean };
+export type MarketObservation = { value: number; observedAt: string; stale?: boolean; basis?: "retrieved" };
 export type IntradayMarketSummary = { date: string } & Record<Metric, MarketObservation | null>;
 
 export function readIntradayMarketSummary(raw: unknown, date: string, session: Top2PriceSession, now: number): IntradayMarketSummary | null {
@@ -27,7 +27,8 @@ export function keepMarketObservations(previous: IntradayMarketSummary | null, i
   for (const key of marketSummaryKeys) {
     const prior = previous?.date === date ? previous[key] : null;
     const next = incoming?.date === date ? incoming[key] : null;
-    if (next && (!prior || Date.parse(next.observedAt) >= Date.parse(prior.observedAt))) result[key] = next;
+    if (next && (!prior || (prior.basis === "retrieved" && next.basis !== "retrieved") ||
+      Date.parse(next.observedAt) >= Date.parse(prior.observedAt))) result[key] = next;
     else if (prior) result[key] = { ...prior, stale: true };
   }
   return result;

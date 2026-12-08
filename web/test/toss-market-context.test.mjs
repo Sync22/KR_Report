@@ -507,38 +507,38 @@ test("automatic market summary borrows an existing token; multitab coalesces and
   const initial = await Promise.all(Array.from({ length: 5 }, () => service.getIntradaySummary(businessDate)));
   assert.ok(initial.every((summary) => summary.kospi?.observedAt === "2026-07-10T00:15:00.000Z" &&
     Math.abs(summary.kospi.value - (3120.45 - 3100) / 3100 * 100) < 1e-10 &&
-    summary.kosdaq === null && summary.foreignFlow.value === 0));
+    summary.kosdaq?.basis === "retrieved" && summary.kosdaq.observedAt === "2026-07-10T00:18:00.000Z" && summary.foreignFlow.value === 0));
   assert.equal(requests.filter((path) => path === "/oauth2/token").length, 1);
   assert.equal(requests.filter((path) => path.endsWith("/candles")).length, 4);
   assert.equal(requests.filter((path) => path.endsWith("/investor-trading")).length, 1);
   assert.ok(!requests.some((path) => path.includes("rankings") || path.includes("KOSDAQ/investor")));
   assert.equal((await service.getIntradaySummary(businessDate)).foreignFlow.value, 0);
-  assert.equal(requests.length, 7);
-  assert.ok(!requests.includes("/api/v1/market-indicators/prices"));
+  assert.equal(requests.length, 8);
+  assert.equal(requests.filter((path) => path === "/api/v1/market-indicators/prices").length, 1);
   tick = 361;
   wall = new Date(businessDate + "T09:24:00+09:00");
   staleKosdaq = false;
   const recovered = await service.getIntradaySummary(businessDate);
   assert.equal(recovered.kosdaq?.observedAt, "2026-07-10T00:23:00.000Z");
-  assert.equal(requests.length, 10);
+  assert.equal(requests.length, 11);
   tick = 661;
   failCandles = true;
   const partial = await service.getIntradaySummary(businessDate);
-  assert.equal(partial.kospi.stale, true);
+  assert.equal(partial.kospi.basis, "retrieved");
   assert.equal(partial.foreignFlow.value, 0);
-  assert.equal(requests.length, 13);
+  assert.equal(requests.length, 15);
   assert.equal(requests.filter((path) => path.endsWith("/candles")).length, 8);
   tick = 961;
   failProviderAuth = true;
   await Promise.all([service.getIntradaySummary(businessDate), service.getIntradaySummary(businessDate)]);
-  assert.equal(requests.length, 14);
+  assert.equal(requests.length, 16);
   tick = 990;
   await service.getIntradaySummary(businessDate);
-  assert.equal(requests.length, 14);
+  assert.equal(requests.length, 16);
   wall = new Date(businessDate + "T15:30:00+09:00");
   assert.equal(await service.getIntradaySummary(businessDate), null);
   assert.equal(await service.getIntradaySummary("2026-07-09"), null);
-  assert.equal(requests.length, 14);
+  assert.equal(requests.length, 16);
 });
 
 test("domestic index rows switch independently and distinguish the saved date", () => {

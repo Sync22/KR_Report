@@ -337,7 +337,7 @@ export class TossMarketContextService {
     for (const key of marketSummaryKeys) {
       const old = result[key];
       const item = manual[key];
-      if (item && (!old || Date.parse(item.observedAt) >= Date.parse(old.observedAt))) result[key] = item;
+      if (item && (!old || old.basis === "retrieved" || Date.parse(item.observedAt) >= Date.parse(old.observedAt))) result[key] = item;
     }
     return result;
   }
@@ -405,6 +405,30 @@ export class TossMarketContextService {
         }, daily.date),
         investor_flow: { KOSPI: Array.isArray(flow?.records) ? flow.records.find((row) => object(row)?.date === daily.date) : null },
       }, daily.date, now);
+      if (result && (!result.kospi || !result.kosdaq)) {
+        const currentPrices = await read(() => this.client.getMarketIndicatorPrices(assertOpen));
+        assertOpen();
+        if (Array.isArray(currentPrices)) {
+          const fetched = this.wallClock();
+          for (const [market, key] of [["KOSPI", "kospi"], ["KOSDAQ", "kosdaq"]] as const) {
+            if (result[key]) continue;
+            const rows = currentPrices.map(object).filter((row) => row?.symbol === market);
+            if (rows.length !== 1) continue;
+            const timestamp = rows[0]?.timestamp;
+            const missingTime = timestamp === null || timestamp === undefined;
+            const quote = { ...rows[0], timestamp: missingTime ? fetched.toISOString() : timestamp };
+            const observed = projectCachedMarketSummary({
+              reference_date: daily.date, live_fetch: true, fetched_at: fetched.toISOString(),
+              market_prices: [quote],
+              market_price_changes: projectMarketPriceChanges([quote], {
+                KOSPI: daily.baselines.KOSPI, KOSDAQ: daily.baselines.KOSDAQ,
+              }, daily.date),
+            }, daily.date, fetched)?.[key];
+            // This clock tracks the age of the retrieval, not when Toss measured the quote.
+            if (observed) result[key] = missingTime ? { ...observed, basis: "retrieved" } : observed;
+          }
+        }
+      }
       if (result && marketSummaryKeys.some((key) => result[key])) {
         daily.nextAttempt = Math.max(daily.nextAttempt, started + STALE_TTL_SECONDS);
       }
