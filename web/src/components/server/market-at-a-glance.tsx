@@ -8,6 +8,9 @@ import type { DailyTossContext } from "@/domain/daily";
 import { missingCloseMarketLabel } from "@/domain/intraday-market-summary";
 import { currentTop2PriceSession } from "@/server/toss-top2-intraday-prices";
 import IntradayMarketGlance from "@/components/client/intraday-market-glance";
+import PreliminaryCloseRefresh from "@/components/client/preliminary-close-refresh";
+import { closeMetric, closeWrap } from "@/domain/preliminary-market-close";
+import { readPreliminaryClose } from "@/server/preliminary-market-close";
 
 function signed(value: number, digits: number): string {
   return `${value > 0 ? "+" : value < 0 ? "−" : ""}${Math.abs(value).toFixed(digits)}`;
@@ -114,6 +117,31 @@ export default async function MarketAtGlancePanel({ date, market, now, currentWa
   const exactKospi = indexDate === date ? kospi : null;
   const exactKosdaq = indexDate === date ? kosdaq : null;
   const beforeCapture = now.getTime() < Date.parse(date + "T20:05:00+09:00");
+  const closeDate = currentWatch ? localDateTime(now, "Asia/Seoul").date : date;
+  const closeSession = allowMarketObservation ? currentTop2PriceSession(closeDate, now) : null;
+  const closed = closeSession !== null && now.getTime() >= closeSession.end;
+  const preliminary = closed ? readPreliminaryClose(closeDate, now) : null;
+  const closeIndices = [
+    { name: "코스피", item: closeMetric(indexDate === closeDate ? kospi : null, preliminary?.kospi), prior: kospi },
+    { name: "코스닥", item: closeMetric(indexDate === closeDate ? kosdaq : null, preliminary?.kosdaq), prior: kosdaq },
+  ];
+  const closeFlow = closeMetric(flowDate === closeDate ? flow : null, preliminary?.foreignFlow);
+  const wrap = closed ? closeWrap(closeIndices[0].item?.value ?? null, closeIndices[1].item?.value ?? null, closeFlow?.value ?? null) : null;
+  const wrapNews = closeSession && closed && briefing?.targetDate === closeDate
+    ? briefing.items.filter((item) => Date.parse(item.publishedAt) <= closeSession.end).slice(0, 2) : [];
+  const wrapProvisional = closeIndices.some(({ item }) => item?.kind === "preliminary") || closeFlow?.kind === "preliminary";
+  const completeClose = closeIndices.every(({ item }) => item?.kind === "saved") && closeFlow?.kind === "saved";
+  const mainBasis = closed ? completeClose ? "당일 Toss 저장 기준" : "장마감 잠정·저장 기준 별도"
+    : session ? "장중·저장 기준 별도" : stored ? "Toss 저장 기준" : "Toss 저장값 없음";
+  const closeEvidence = (item: ReturnType<typeof closeMetric>) => {
+    if (item?.kind === "saved") return <>Toss 당일 저장값 · <time dateTime={closeDate}>{closeDate}</time></>;
+    if (item?.kind === "preliminary") {
+      const stamp = item.sourceAt ?? item.capturedAt;
+      return <>Toss 장마감 잠정 · <time dateTime={stamp}>{kstClock(localDateTime(new Date(stamp), "Asia/Seoul"))}</time> {item.sourceAt ? "기준" : "수집"}</>;
+    }
+    return null;
+  };
+
   const domesticFallback = (
         <section className="market-glance-block" aria-labelledby="market-glance-domestic">
           <h3 id="market-glance-domestic">국내장 요약</h3>
@@ -173,14 +201,39 @@ export default async function MarketAtGlancePanel({ date, market, now, currentWa
     <section className="market-at-glance" aria-labelledby="market-at-glance-heading">
       <header className="market-glance-header">
         <h2 id="market-at-glance-heading">시장 한눈에</h2>
-        <p>선택일 <time dateTime={date}>{date}</time> · {session ? "장중·저장 기준 별도" : stored ? "Toss 저장 기준" : "Toss 저장값 없음"}{hasClock || session ? " · KST" : null}</p>
+        <p>선택일 <time dateTime={date}>{date}</time> · {mainBasis}{closed && closeDate !== date ? <> · 시장 기준 <time dateTime={closeDate}>{closeDate}</time></> : null}{hasClock || session || closed ? " · KST" : null}</p>
         <Link href={`/market?date=${indexDate ?? marketDate}`} prefetch={false}>저장 시장 →</Link>
       </header>
       <div className="market-glance-sections">
-        {session ? <IntradayMarketGlance key={date} date={date} session={session} initialNow={now.getTime()}
+        {closeSession && !completeClose
+          ? <PreliminaryCloseRefresh key={closeDate} date={closeDate} renderedAt={now.getTime()} /> : null}
+        {closed && closeIndices.some(({ item }) => item?.kind === "preliminary") ? (
+          <section className="market-glance-block" aria-labelledby="market-glance-domestic">
+            <h3 id="market-glance-domestic">국내장 요약</h3>
+            <dl className="market-glance-values">{closeIndices.map(({ name, item, prior }) => {
+              const value = item?.value ?? prior;
+              return <div key={name}><dt>{name}</dt><dd className={changeClass(value)}>{percent(value)}</dd></div>;
+            })}</dl>
+            {closeIndices.map(({ name, item, prior }) => <p key={name} className="market-glance-evidence">
+              {name} · {item ? closeEvidence(item)
+                : indexDate && prior !== null ? <>이전 저장값 · <time dateTime={indexDate}>{indexDate}</time></>
+                : "당일 자료 미확인"}
+            </p>)}
+          </section>
+        ) : closed ? domesticFallback : session ? <IntradayMarketGlance key={date} date={date} session={session} initialNow={now.getTime()}
           stored={{ kospi: exactKospi, kosdaq: exactKosdaq, foreignFlow: flow }}
           savedIndices={{ date: indexDate, kospi, kosdaq }}
-          domesticFallback={domesticFallback} flowFallback={flowFallback} /> : <>{domesticFallback}{flowFallback}</>}
+          domesticFallback={domesticFallback} flowFallback={flowFallback} /> : domesticFallback}
+        {closed && closeFlow?.kind === "preliminary" ? (
+          <section className="market-glance-block" aria-labelledby="market-glance-flow">
+            <header className="market-glance-subhead"><h3 id="market-glance-flow">수급 변화</h3><span>코스피 외국인 현물</span></header>
+            <dl className="market-glance-values"><div>
+              <dt>{closeFlow.value === 0 ? "순매매" : flowDirection(closeFlow.value)}</dt>
+              <dd className={changeClass(closeFlow.value)}>{flowAmount(closeFlow.value)}</dd>
+            </div></dl>
+            <p className="market-glance-evidence">{closeEvidence(closeFlow)}</p>
+          </section>
+        ) : closed || !session ? flowFallback : null}
         <section className="market-glance-block" aria-labelledby="market-glance-next">
           <h3 id="market-glance-next">{currentWatch ? "다음 개장 관전" : "선택일 이후 개장 관전"}</h3>
           {nextDate ? <>
@@ -209,6 +262,14 @@ export default async function MarketAtGlancePanel({ date, market, now, currentWa
           </> : <p className="market-glance-open">일정 확인 필요</p>}
         </section>
       </div>
+      {wrap || wrapNews.length ? <section className="market-glance-block" aria-labelledby="market-glance-wrap">
+        <h3 id="market-glance-wrap">금일 한줄평</h3>
+        {wrap ? <p className="market-glance-watch"><strong>{wrap}</strong>{wrapProvisional ? " · 잠정 자료 포함" : ""}</p> : null}
+        {wrapNews.length ? <><p className="market-glance-evidence">아침 브리핑에서</p>
+          {wrapNews.map((item) => <p key={item.sourceUrl} className="market-glance-watch">
+            <a href={item.sourceUrl}>{item.title}</a> · {item.summary}
+          </p>)}</> : null}
+      </section> : null}
     </section>
   );
 }

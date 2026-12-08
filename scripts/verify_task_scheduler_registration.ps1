@@ -70,6 +70,7 @@ function Get-ExpectedScheduledTaskInfo {
 # - StockMonitor-MarketBriefingMood
 # - StockMonitor-MarketBriefingLunch
 # - StockMonitor-MarketBriefingPreclose
+# - StockMonitor-PreliminaryMarketClose
 # - StockMonitor-TossCloseSnapshot
 # - StockMonitor-TelegramCommands
 # - StockMonitor-WebViewHourlyRestart
@@ -79,6 +80,7 @@ $expectedTasks = @(
     @{ Name = "$TaskPrefix-MarketBriefingMood"; Script = "run_scheduled_market_briefing_slot.ps1"; Schedule = @{ Type = "weekly"; Times = @("09:15") } },
     @{ Name = "$TaskPrefix-MarketBriefingLunch"; Script = "run_scheduled_market_briefing_slot.ps1"; Schedule = @{ Type = "weekly"; Times = @("12:00") } },
     @{ Name = "$TaskPrefix-MarketBriefingPreclose"; Script = "run_scheduled_market_briefing_slot.ps1"; Schedule = @{ Type = "weekly"; Times = @("15:15") } },
+    @{ Name = "$TaskPrefix-PreliminaryMarketClose"; Script = "run_scheduled_preliminary_market_close.ps1"; Schedule = @{ Type = "weekly"; Times = @("16:05", "17:05", "18:05", "19:05") } },
     @{ Name = "$TaskPrefix-TossCloseSnapshot"; Script = "run_scheduled_toss_priority_baseline.ps1"; Schedule = @{ Type = "weekly"; Times = @("20:05") } },
     @{ Name = "$TaskPrefix-TelegramCommands"; Script = "run_process_telegram_commands.ps1"; Schedule = @{ Type = "weekly"; Times = @("08:00") } },
     @{ Name = "$TaskPrefix-WebViewHourlyRestart"; Script = "ensure_next_web_view.ps1"; RequiresPython = $false; Schedule = @{ Type = "hourly"; Start = "00:05"; Interval = "PT1H" } }

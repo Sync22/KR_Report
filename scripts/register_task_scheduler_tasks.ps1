@@ -20,6 +20,7 @@ param(
     [switch]$SkipNotify,
     [switch]$SkipMarketBriefing,
     [switch]$SkipTossPriorityBaseline,
+    [switch]$SkipPreliminaryMarketClose,
     [switch]$SkipTelegramCommands,
     [switch]$SkipWebViewRestart,
     [switch]$SkipShutdown
@@ -99,6 +100,7 @@ $notifyTaskName = "$TaskPrefix-Notify"
 $marketBriefingMoodTaskName = "$TaskPrefix-MarketBriefingMood"
 $marketBriefingLunchTaskName = "$TaskPrefix-MarketBriefingLunch"
 $marketBriefingPrecloseTaskName = "$TaskPrefix-MarketBriefingPreclose"
+$preliminaryCloseTaskName = "$TaskPrefix-PreliminaryMarketClose"
 $tossCloseSnapshotTaskName = "$TaskPrefix-TossCloseSnapshot"
 $commandsTaskName = "$TaskPrefix-TelegramCommands"
 $webViewRestartTaskName = "$TaskPrefix-WebViewHourlyRestart"
@@ -163,6 +165,13 @@ if (-not $SkipMarketBriefing) {
     Register-OrUpdateTask -TaskName $marketBriefingPrecloseTaskName -Action $marketBriefingPrecloseAction -Triggers $marketBriefingPrecloseTriggers -StartWhenAvailable $false
 }
 
+if (-not $SkipPreliminaryMarketClose) {
+    $preliminaryCloseScript = Join-Path $PSScriptRoot "run_scheduled_preliminary_market_close.ps1"
+    $preliminaryCloseAction = New-StockMonitorAction -ScriptPath $preliminaryCloseScript -PythonCommand $PythonExe
+    $preliminaryCloseTriggers = @("16:05", "17:05", "18:05", "19:05" | ForEach-Object { New-WeekdayTriggerAt -AtTime $_ })
+    Register-OrUpdateTask -TaskName $preliminaryCloseTaskName -Action $preliminaryCloseAction -Triggers $preliminaryCloseTriggers -StartWhenAvailable $false
+}
+
 if (-not $SkipTossPriorityBaseline) {
     $tossPriorityBaselineAction = New-StockMonitorAction `
         -ScriptPath $tossPriorityBaselineScript `
@@ -206,6 +215,9 @@ if (-not $SkipMarketBriefing) {
     Write-Output "- $marketBriefingMoodTaskName"
     Write-Output "- $marketBriefingLunchTaskName"
     Write-Output "- $marketBriefingPrecloseTaskName"
+}
+if (-not $SkipPreliminaryMarketClose) {
+    Write-Output "- $preliminaryCloseTaskName"
 }
 if (-not $SkipTossPriorityBaseline) {
     Write-Output "- $tossCloseSnapshotTaskName"
