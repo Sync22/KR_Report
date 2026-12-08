@@ -33,6 +33,12 @@ export function keepMarketObservations(previous: IntradayMarketSummary | null, i
   return result;
 }
 
+export function selectDomesticIndex(observation: MarketObservation | null | undefined, savedDate: string | null, savedValue: number | null) {
+  if (observation) return { kind: "live" as const, ...observation };
+  if (savedDate && savedValue !== null) return { kind: "stored" as const, date: savedDate, value: savedValue };
+  return { kind: "missing" as const, value: null };
+}
+
 export function missingCloseMarketLabel(
   capture: { capture_status?: string | null; missing_domains: string[] } | null,
   domain: "market_indices" | "market_flow", beforeCapture: boolean,

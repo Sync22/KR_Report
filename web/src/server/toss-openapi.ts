@@ -339,16 +339,17 @@ export class TossOpenApiClient {
     return response;
   }
 
-  async getMarketIndicatorCandles(market: Market, assertOpen?: () => void): Promise<TossReadonlyResponse> {
+  async getMarketIndicatorCandles(market: Market, assertOpen?: () => void, interval: "1d" | "1m" = "1d"): Promise<TossReadonlyResponse> {
+    const count = interval === "1m" ? 1 : 2;
     const response = await this.getMarketContextResult(`market-indicator ${market} candles`,
-      `/api/v1/market-indicators/${market}/candles`, { interval: "1d", count: "2" }, assertOpen);
+      `/api/v1/market-indicators/${market}/candles`, { interval, count: String(count) }, assertOpen);
     const page = response.result;
     if (!isRecord(page) || !hasOnlyKeys(page, ["candles", "nextBefore"]) ||
       (page.nextBefore !== undefined && page.nextBefore !== null && typeof page.nextBefore !== "string")) {
       throw new TossOpenApiError("Toss market-indicator candle response had an unexpected shape.");
     }
     const rows = objectList(page.candles, MARKET_CANDLE_FIELDS);
-    if (rows.length > 2 || rows.some((row) => !hasScalarValues(row))) {
+    if (rows.length > count || rows.some((row) => !hasScalarValues(row))) {
       throw new TossOpenApiError("Toss market-indicator candle response exceeded its row limit.");
     }
     return response;

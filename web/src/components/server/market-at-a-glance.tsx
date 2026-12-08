@@ -179,6 +179,7 @@ export default async function MarketAtGlancePanel({ date, market, now, currentWa
       <div className="market-glance-sections">
         {session ? <IntradayMarketGlance key={date} date={date} session={session} initialNow={now.getTime()}
           stored={{ kospi: exactKospi, kosdaq: exactKosdaq, foreignFlow: flow }}
+          savedIndices={{ date: indexDate, kospi, kosdaq }}
           domesticFallback={domesticFallback} flowFallback={flowFallback} /> : <>{domesticFallback}{flowFallback}</>}
         <section className="market-glance-block" aria-labelledby="market-glance-next">
           <h3 id="market-glance-next">{currentWatch ? "다음 개장 관전" : "선택일 이후 개장 관전"}</h3>

@@ -4,7 +4,7 @@ import { createContext, useContext, useEffect, useRef, useState, type ReactNode 
 import { useDailyTabs } from "./daily-tabs";
 import { compactMarketDateTime } from "@/domain/market-display";
 import {
-  keepMarketObservations, marketSummaryKeys, MARKET_SUMMARY_MODE, MARKET_SUMMARY_HEADER, readIntradayMarketSummary,
+  keepMarketObservations, marketSummaryKeys, MARKET_SUMMARY_MODE, MARKET_SUMMARY_HEADER, readIntradayMarketSummary, selectDomesticIndex,
   type IntradayMarketSummary, type MarketObservation,
 } from "@/domain/intraday-market-summary";
 import { isTop2PriceSessionOpen, TOP2_PRICE_INTERVAL_MS, type Top2PriceSession } from "@/domain/top2-intraday-prices";
@@ -30,11 +30,12 @@ function flowAmount(value: number) {
   return `${formatSigned(value, 0)}원`;
 }
 
-export default function IntradayMarketGlance({ date, session, initialNow, stored, domesticFallback, flowFallback }: Readonly<{
+export default function IntradayMarketGlance({ date, session, initialNow, stored, savedIndices, domesticFallback, flowFallback }: Readonly<{
   date: string;
   session: Top2PriceSession;
   initialNow: number;
   stored: { kospi: number | null; kosdaq: number | null; foreignFlow: number | null };
+  savedIndices: { date: string | null; kospi: number | null; kosdaq: number | null };
   domesticFallback: ReactNode;
   flowFallback: ReactNode;
 }>) {
@@ -51,6 +52,13 @@ export default function IntradayMarketGlance({ date, session, initialNow, stored
     return expiry > now ? [expiry] : [];
   }));
   const needsMarket = stored.kospi === null || stored.kosdaq === null || stored.foreignFlow === null;
+
+  // Aging a badge must not restart the polling effect or abort a refresh.
+  useEffect(() => {
+    if (activeTab !== "main" || !Number.isFinite(nextExpiry)) return;
+    const timer = setTimeout(() => setNow(Date.now()), Math.max(0, nextExpiry - Date.now()));
+    return () => clearTimeout(timer);
+  }, [activeTab, nextExpiry]);
 
   useEffect(() => {
     if (activeTab !== "main" || !needsMarket) return;
@@ -73,7 +81,7 @@ export default function IntradayMarketGlance({ date, session, initialNow, stored
         void refresh();
         return;
       }
-      timer = setTimeout(wake, Math.min(end, pending ? Infinity : Math.max(start, due), nextExpiry > time ? nextExpiry : Infinity) - time);
+      timer = setTimeout(wake, Math.min(end, pending ? Infinity : Math.max(start, due)) - time);
     };
     const refresh = async () => {
       try {
@@ -102,31 +110,32 @@ export default function IntradayMarketGlance({ date, session, initialNow, stored
       clearTimeout(timer);
       document.removeEventListener("visibilitychange", wake);
     };
-  }, [activeTab, date, end, needsMarket, nextExpiry, start, trigger]);
+  }, [activeTab, date, end, needsMarket, start, trigger]);
 
   const indices = ["kospi", "kosdaq"] as const;
-  const showLiveIndices = indices.some((key) => stored[key] === null && recent?.[key]);
+  const indexRows = indices.map((key) => ({
+    key,
+    item: selectDomesticIndex(stored[key] === null ? recent?.[key] : null, savedIndices.date, savedIndices[key]),
+  }));
+  const showLiveIndices = indexRows.some(({ item }) => item.kind === "live");
   const flow = stored.foreignFlow === null ? recent?.foreignFlow : null;
 
   return <>
     {showLiveIndices ? <section className="market-glance-block" aria-labelledby="market-glance-domestic">
       <h3 id="market-glance-domestic">국내장 요약</h3>
       <dl className="market-glance-values">
-        {indices.map((key) => {
-          const item = recent?.[key];
-          const closed = stored[key];
-          const value = closed ?? item?.value ?? null;
+        {indexRows.map(({ key, item }) => {
+          const { value } = item;
           return <div key={key}>
             <dt>{key === "kospi" ? "코스피" : "코스닥"}</dt>
             <dd className={tone(value)}>{value === null ? "자료 없음" : `${formatSigned(value, 2)}%`}</dd>
           </div>;
         })}
       </dl>
-      {indices.map((key) => {
-        const item = recent?.[key];
+      {indexRows.map(({ key, item }) => {
         return <p key={key} className="market-glance-evidence">{key === "kospi" ? "코스피" : "코스닥"}{" · "}
-          {stored[key] !== null ? <>Toss 저장값 · <time dateTime={date}>{date}</time></>
-            : item ? <>Toss {observationLabel(item, now, session)}</> : "당일 장중 관측 미확인"}
+          {item.kind === "stored" ? <>Toss 저장값 · <time dateTime={item.date}>{item.date}</time></>
+            : item.kind === "live" ? <>Toss {observationLabel(item, now, session)}</> : "당일 장중 관측 미확인"}
         </p>;
       })}
     </section> : domesticFallback}

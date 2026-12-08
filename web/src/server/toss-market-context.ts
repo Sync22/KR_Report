@@ -23,6 +23,8 @@ type ServiceResult = { status: number; payload: Payload };
 type CacheEntry = { savedAt: number; payload: Payload };
 type Market = "KOSPI" | "KOSDAQ";
 
+const marketDayInSeoul = new Intl.DateTimeFormat("sv-SE", { timeZone: "Asia/Seoul", year: "numeric", month: "2-digit", day: "2-digit" });
+
 type SummaryDay = {
   date: string;
   nextAttempt: number;
@@ -369,16 +371,29 @@ export class TossMarketContextService {
           return null;
         }
       };
-      const prices = await read(() => this.client.getMarketIndicatorPrices(assertOpen));
       const flow = object(await read(() => this.client.getMarketInvestorTrading("KOSPI", daily.date, assertOpen)));
       const prior = adjacentTradingDay(daily.date, -1);
-      const rows = Array.isArray(prices) ? prices.map(object) : [];
+      const prices: Payload[] = [];
       for (const market of MARKET_ORDER) {
-        if (daily.baselines[market] || !prior || !rows.some((row) => row?.symbol === market)) continue;
-        const result = object(await read(() => this.client.getMarketIndicatorCandles(market, assertOpen)));
-        const candles = Array.isArray(result?.candles) ? result.candles.map(object) : [];
-        const previous = candles.find((row) => typeof row?.timestamp === "string" && row.timestamp.slice(0, 10) === prior);
-        if (previous && (providerNumber(previous.closePrice) ?? 0) > 0) daily.baselines[market] = { candles: [previous] };
+        if (!prior) break;
+        if (!daily.baselines[market]) {
+          const dailyPage = object(await read(() => this.client.getMarketIndicatorCandles(market, assertOpen)));
+          const candles = Array.isArray(dailyPage?.candles) ? dailyPage.candles.map(object) : [];
+          const previous = candles.find((row) => {
+            const at = row?.timestamp;
+            return typeof at === "string" && OFFSET_TIMESTAMP.test(at) && Number.isFinite(Date.parse(at)) &&
+              marketDayInSeoul.format(new Date(at)) === prior;
+          });
+          if (previous && (providerNumber(previous.closePrice) ?? 0) > 0) {
+            daily.baselines[market] = { candles: [{ ...previous, timestamp: prior }] };
+          }
+        }
+        if (!daily.baselines[market]) continue;
+        // The current-price endpoint can return no provider time; use the actual
+        // latest one-minute candle close, never the request clock as a quote time.
+        const minute = object(await read(() => this.client.getMarketIndicatorCandles(market, assertOpen, "1m")));
+        const bar = Array.isArray(minute?.candles) ? object(minute.candles[0]) : null;
+        if (bar) prices.push({ symbol: market, lastPrice: bar.closePrice, timestamp: bar.timestamp });
       }
       assertOpen();
       const now = this.wallClock();
