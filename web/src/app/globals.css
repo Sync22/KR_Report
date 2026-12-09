@@ -483,6 +483,15 @@ tbody a {
 .market-glance-block:first-child { padding-left: 0; }
 .market-glance-block:last-child { padding-right: 0; }
 .market-glance-block + .market-glance-block { border-left: 1px solid var(--sm-line); }
+.main-sector-brief.market-glance-block { margin-top: 9px; padding: 8px 0 0; border-top: 1px solid var(--sm-line); border-left: 0; }
+.main-sector-list a:hover { text-decoration: underline; }
+.main-sector-list { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 4px 12px; margin: 0; padding: 0; list-style: none; }
+.main-sector-list li { min-width: 0; display: flex; align-items: baseline; flex-wrap: wrap; gap: 2px 8px; font-size: 12px; line-height: 1.4; overflow-wrap: anywhere; }
+.main-sector-list strong { color: var(--sm-ink); }
+.main-sector-list small { color: var(--sm-muted); font-size: 11px; }
+@media (max-width: 680px) {
+  .main-sector-list { grid-template-columns: minmax(0, 1fr); }
+}
 .market-glance-block h3 { margin: 0 0 4px; color: var(--sm-ink); font-size: 13px; line-height: 1.3; }
 .market-glance-subhead { display: flex; flex-wrap: wrap; align-items: baseline; column-gap: 8px; }
 .market-glance-values { display: flex; flex-wrap: wrap; align-items: baseline; gap: 1px 16px; margin: 0; }

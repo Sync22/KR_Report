@@ -9,6 +9,7 @@ import { missingCloseMarketLabel } from "@/domain/intraday-market-summary";
 import { currentTop2PriceSession } from "@/server/toss-top2-intraday-prices";
 import IntradayMarketGlance from "@/components/client/intraday-market-glance";
 import PreliminaryCloseRefresh from "@/components/client/preliminary-close-refresh";
+import MainSectorBrief from "./main-sector-brief";
 import { closeMetric, closeWrap } from "@/domain/preliminary-market-close";
 import { readPreliminaryClose } from "@/server/preliminary-market-close";
 
@@ -64,7 +65,7 @@ function koreanWeekday(date: string): string {
     .format(new Date(`${date}T00:00:00+09:00`));
 }
 
-export default async function MarketAtGlancePanel({ date, market, now, currentWatch, allowMarketObservation, briefing, capture }: Readonly<{
+export default async function MarketAtGlancePanel({ date, market, now, currentWatch, allowMarketObservation, briefing, capture, daily }: Readonly<{
   date: string;
   market: MarketAtGlance | null;
   now: Date;
@@ -72,6 +73,7 @@ export default async function MarketAtGlancePanel({ date, market, now, currentWa
   allowMarketObservation: boolean;
   briefing: SessionBriefing | null;
   capture: DailyTossContext | null;
+  daily: unknown;
 }>) {
   const kospi = market?.kospi ?? null;
   const kosdaq = market?.kosdaq ?? null;
@@ -262,6 +264,7 @@ export default async function MarketAtGlancePanel({ date, market, now, currentWa
           </> : <p className="market-glance-open">일정 확인 필요</p>}
         </section>
       </div>
+      <MainSectorBrief date={date} daily={daily} />
       {wrap || wrapNews.length ? <section className="market-glance-block" aria-labelledby="market-glance-wrap">
         <h3 id="market-glance-wrap">금일 한줄평</h3>
         {wrap ? <p className="market-glance-watch"><strong>{wrap}</strong>{wrapProvisional ? " · 잠정 자료 포함" : ""}</p> : null}

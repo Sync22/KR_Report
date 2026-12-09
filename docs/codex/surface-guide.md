@@ -204,6 +204,7 @@ Source ownership and Korean display naming are fixed in [data-governance.md](dat
 | Category naming | User-facing Korean labels are `업종`, `테마`, and generic `카테고리`; avoid leaking `sector/theme` or calling current category data KRX-owned. |
 | Sector/theme limitation | If a dated category snapshot exists on or before the selected date, use the nearest snapshot per category key; otherwise label it as the latest stored category classification. Never mix future snapshots into older dates. Disabled categories stay hidden. |
 | Category dedupe | Visible sector/theme dedupe is presentation-level and must not be treated as canonical taxonomy history. |
+| Main industry brief | Up to three selected-date stored report sectors, ordered by report count and distinct stocks, with dated or latest stored mapping evidence. Unknown sectors stay unranked. This is not market turnover and has no extra upstream request. |
 | Missing category mapping | Internal placeholders such as `N/A` may remain in raw DTO fields, but user-facing labels must render as `업종 미확인` or `테마 미확인`. |
 | Selected-date KRX | Missing selected-date KRX data must remain missing; do not silently fall back to the latest snapshot. |
 

@@ -43,7 +43,7 @@ export default async function MainTop2Page({ params, workspace, tracking = null,
   if (!isBusinessDate(date)) notFound();
   const heading = currentWatch ? "오늘의 관찰" : "선택일 관찰 기록";
   const daily = isDailySnapshot(workspace.daily, date) ? workspace.daily : null;
-  const marketAtGlance = <MarketAtGlancePanel date={date} market={workspace.marketAtGlance} now={now} currentWatch={currentWatch} allowMarketObservation={allowMarketObservation} briefing={briefing} capture={daily?.toss_context ?? null} />;
+  const marketAtGlance = <MarketAtGlancePanel date={date} market={workspace.marketAtGlance} now={now} currentWatch={currentWatch} allowMarketObservation={allowMarketObservation} briefing={briefing} capture={daily?.toss_context ?? null} daily={workspace.daily} />;
   const payload: unknown = workspace.candidates;
   if (!payload) return <main><p className="eyebrow">Stock Monitor · 공개 web-view</p><h1>{heading}</h1>{marketAtGlance}<Message>저장된 후보를 불러오지 못했습니다.</Message><PreviousCandidatePanel tracking={tracking} headingId="main-previous-candidate-heading" detail={false} /></main>;
   if (!isCandidateEvidenceSnapshot(payload, date)) return <main><p className="eyebrow">Stock Monitor · 공개 web-view</p><h1>{heading}</h1>{marketAtGlance}<Message>후보 응답 형식을 확인할 수 없습니다.</Message><PreviousCandidatePanel tracking={tracking} headingId="main-previous-candidate-heading" detail={false} /></main>;
