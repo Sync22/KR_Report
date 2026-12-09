@@ -6,7 +6,13 @@ export const marketSummaryKeys = ["kospi", "kosdaq", "foreignFlow"] as const;
 
 type Metric = (typeof marketSummaryKeys)[number];
 export type MarketObservation = { value: number; observedAt: string; stale?: boolean; basis?: "retrieved" };
-export type IntradayMarketSummary = { date: string } & Record<Metric, MarketObservation | null>;
+export type IntradayMarketSummary = { date: string; indexRetryAt?: number } & Record<Metric, MarketObservation | null>;
+
+export function marketIndexRetryAt(raw: unknown, date: string, now: number, end: number): number | null {
+  if (!raw || typeof raw !== "object") return null;
+  const { date: replyDate, indexRetryAt: due } = raw as IntradayMarketSummary;
+  return replyDate === date && typeof due === "number" && Number.isFinite(due) && due >= now - 5_000 && due < end ? due : null;
+}
 
 export function readIntradayMarketSummary(raw: unknown, date: string, session: Top2PriceSession, now: number): IntradayMarketSummary | null {
   if (!raw || typeof raw !== "object") return null;

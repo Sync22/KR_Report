@@ -6,10 +6,10 @@ import { delimiter, join, resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
 
-import { TOSS_OPENAPI_BASE_URL, TossOpenApiClient, readTossOpenApiConfig } from "../src/server/toss-openapi.ts";
+import { TOSS_OPENAPI_BASE_URL, TossOpenApiClient, TossOpenApiError, readTossOpenApiConfig } from "../src/server/toss-openapi.ts";
 import { projectCachedMarketSummary, TossMarketContextService } from "../src/server/toss-market-context.ts";
 import { isTossMarketContextSnapshot } from "../src/domain/main-top2.ts";
-import { keepMarketObservations, missingCloseMarketLabel, readIntradayMarketSummary, selectDomesticIndex } from "../src/domain/intraday-market-summary.ts";
+import { keepMarketObservations, marketIndexRetryAt, missingCloseMarketLabel, readIntradayMarketSummary, selectDomesticIndex } from "../src/domain/intraday-market-summary.ts";
 import * as route from "../src/app/api/toss-market-context/route.ts";
 
 const businessDate = "2026-07-10";
@@ -603,4 +603,93 @@ test("a rejected borrowed Toss session is discarded without a grant and resumes 
   await assert.rejects(read, { statusCode: 401 });
   assert.equal(await client.hasExistingToken(), false);
   assert.equal(grants, 2, "borrowers still never mint a token after cooldown");
+});
+
+test("incomplete index refresh offers one shared 60s retry without moving the five-minute cycle", async () => {
+  let tick = 0;
+  let missing = true;
+  let denied = 0;
+  let wall = new Date(businessDate + "T09:30:00+09:00");
+  const calls = [];
+  const service = new TossMarketContextService({
+    clock: () => tick, wallClock: () => wall,
+    loadContext: () => ({ latestBusinessDate: businessDate, symbols: [] }),
+    client: {
+      configured: true, hasExistingToken: async () => true,
+      getMarketInvestorTrading: async () => {
+        calls.push("flow");
+        return { result: { records: [{ date: businessDate, updatedAt: wall.toISOString(), foreigner: { buyAmount: 0, sellAmount: 0 } }] } };
+      },
+      getMarketIndicatorCandles: async (market, _assert, interval = "1d") => {
+        calls.push(market + ":" + interval);
+        if (interval === "1d") return { result: { candles: [{ timestamp: "2026-07-08T15:00:00Z", closePrice: "100" }] } };
+        if (market === "KOSDAQ" && denied) return Promise.reject(new TossOpenApiError("denied", denied));
+        return { result: { candles: market === "KOSDAQ" && missing ? [] : [{ timestamp: wall.toISOString(), closePrice: "101" }] } };
+      },
+      getMarketIndicatorPrices: async (_assert, markets) => {
+        calls.push("quotes:" + markets.join(","));
+        return { result: [] };
+      },
+    },
+  });
+  const advance = (next) => {
+    wall = new Date(wall.getTime() + (next - tick) * 1000);
+    tick = next;
+  };
+  const saved = await service.getIntradaySummary(businessDate);
+  assert.ok(saved.kospi);
+  assert.equal(saved.kosdaq, null);
+  assert.equal(saved.indexRetryAt, Date.parse(businessDate + "T09:31:00+09:00"));
+  const originalCalls = calls.length;
+  advance(59);
+  await service.getIntradaySummary(businessDate);
+  assert.equal(calls.length, originalCalls);
+  advance(60);
+  missing = false;
+  const results = await Promise.all(Array.from({length: 8}, () => service.getIntradaySummary(businessDate)));
+  assert.deepEqual(calls.slice(originalCalls), ["KOSDAQ:1m"]);
+  for (const r of results) {
+    assert.ok(r.kosdaq);
+    assert.deepEqual(r.kospi, saved.kospi);
+    assert.deepEqual(r.foreignFlow, saved.foreignFlow);
+    assert.equal(r.indexRetryAt, undefined);
+  }
+  advance(121);
+  await service.getIntradaySummary(businessDate);
+  assert.equal(calls.length, originalCalls + 1);
+  advance(300);
+  denied = 429;
+  const limited = await service.getIntradaySummary(businessDate);
+  assert.equal(limited.indexRetryAt, undefined);
+  assert.equal(calls.filter((x) => x === "flow").length, 2);
+  const beforeLimited = calls.length;
+  advance(360);
+  await service.getIntradaySummary(businessDate);
+  assert.equal(calls.length, beforeLimited);
+
+  // A retry which is still missing consumes the one retry for this cycle.
+  advance(600);
+  denied = 0;
+  missing = true;
+  const second = await service.getIntradaySummary(businessDate);
+  assert.ok(second.indexRetryAt);
+  advance(660);
+  const failed = await service.getIntradaySummary(businessDate);
+  assert.equal(failed.indexRetryAt, undefined);
+  assert.deepEqual(calls.slice(-2), ["KOSDAQ:1m", "quotes:KOSDAQ"]);
+  const afterFailed = calls.length;
+  advance(720);
+  await service.getIntradaySummary(businessDate);
+  assert.equal(calls.length, afterFailed);
+});
+
+
+test("index retry hint belongs only to the same open session and can be consumed after a small delay", () => {
+  const now = 180000;
+  const end = 600000;
+  assert.equal(marketIndexRetryAt({date: businessDate,indexRetryAt: now + 60000}, businessDate, now, end), now + 60000);
+  assert.equal(marketIndexRetryAt({date: businessDate,indexRetryAt: now - 1000}, businessDate, now, end), now - 1000);
+  assert.equal(marketIndexRetryAt({date: businessDate,indexRetryAt: now - 6000}, businessDate, now, end), null);
+  assert.equal(marketIndexRetryAt({date: businessDate,indexRetryAt: end}, businessDate, now, end), null);
+  assert.equal(marketIndexRetryAt({date: "2026-07-09",indexRetryAt: now + 60000}, businessDate, now, end), null);
 });

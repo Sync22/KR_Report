@@ -31,12 +31,14 @@ type SummaryDay = {
   baselines: Partial<Record<Market, unknown>>;
   summary: IntradayMarketSummary | null;
   pending: Promise<void> | null;
+  indexRetry: { due: number; at: number; markets: Market[] } | null;
 };
 
 const CACHE_TTL_SECONDS = 30;
 const STALE_TTL_SECONDS = 300;
-const SUMMARY_FAILURE_SECONDS = 60;
+const INDEX_RETRY_SECONDS = 60;
 const MARKET_ORDER: Market[] = ["KOSPI", "KOSDAQ"];
+const INDEX_KEYS = { KOSPI: "kospi", KOSDAQ: "kosdaq" } as const;
 const MARKET_ENDPOINTS = [
   ["KOSPI", "market-indicator-kospi-daily-candles"],
   ["KOSDAQ", "market-indicator-kosdaq-daily-candles"],
@@ -319,49 +321,67 @@ export class TossMarketContextService {
       if (!isTop2PriceSessionOpen(session, this.wallClock().getTime())) throw new Error("KRX session closed");
     };
     if (this.summaryDay?.date !== date) {
-      this.summaryDay = { date, nextAttempt: 0, baselines: {}, summary: null, pending: null };
+      this.summaryDay = { date, nextAttempt: 0, baselines: {}, summary: null, pending: null, indexRetry: null };
     }
     const daily = this.summaryDay;
     const manual = this.getCachedMarketSummary(date, now);
-    if (!daily.pending && this.clock() >= daily.nextAttempt && !marketSummaryKeys.every((key) => {
+    const manualFresh = marketSummaryKeys.every((key) => {
       const item = manual?.[key];
       return item && now.getTime() - Date.parse(item.observedAt) < STALE_TTL_SECONDS * 1000;
-    })) {
-      daily.pending = this.refreshIntradaySummary(daily, assertOpen).finally(() => { daily.pending = null; });
+    });
+    if (manualFresh) daily.indexRetry = null;
+    if (!daily.pending && !manualFresh) {
+      const tick = this.clock();
+      const regularDue = tick >= daily.nextAttempt;
+      const retry = daily.indexRetry;
+      if (regularDue || (retry && tick >= retry.due)) {
+        daily.indexRetry = null; // Consume once, before concurrent tabs can join.
+        daily.pending = this.refreshIntradaySummary(daily, assertOpen, session.end, regularDue ? undefined : retry?.markets)
+          .finally(() => { daily.pending = null; });
+      }
     }
     await daily.pending;
     if (!isTop2PriceSessionOpen(session, this.wallClock().getTime())) return null;
-    if (!manual) return daily.summary;
-    if (!daily.summary) return manual;
-    const result = { ...daily.summary };
-    for (const key of marketSummaryKeys) {
-      const old = result[key];
-      const item = manual[key];
-      if (item && (!old || old.basis === "retrieved" || Date.parse(item.observedAt) >= Date.parse(old.observedAt))) result[key] = item;
+    const result = daily.summary ? { ...daily.summary } : manual ? { ...manual } : null;
+    if (result && manual && daily.summary) {
+      for (const key of marketSummaryKeys) {
+        const old = result[key];
+        const item = manual[key];
+        if (item && (!old || old.basis === "retrieved" || Date.parse(item.observedAt) >= Date.parse(old.observedAt))) result[key] = item;
+      }
     }
+    if (result && daily.indexRetry && daily.indexRetry.at < session.end) result.indexRetryAt = daily.indexRetry.at;
     return result;
   }
 
-  private async refreshIntradaySummary(daily: SummaryDay, assertOpen: () => void): Promise<void> {
+  private async refreshIntradaySummary(daily: SummaryDay, assertOpen: () => void, sessionEnd: number, retryMarkets?: readonly Market[]): Promise<void> {
     const started = this.clock();
-    daily.nextAttempt = started + SUMMARY_FAILURE_SECONDS;
+    const startedAt = this.wallClock().getTime();
+    const markets = retryMarkets ?? MARKET_ORDER;
+    if (!retryMarkets) daily.nextAttempt = started + STALE_TTL_SECONDS;
     try {
       if (!await this.client.hasExistingToken()) {
         // A concurrent or subsequent existing Top2 request may still open its normal session.
-        daily.nextAttempt = started;
+        if (!retryMarkets) daily.nextAttempt = started;
         return;
       }
       if (this.loadContext(daily.date).latestBusinessDate !== daily.date) {
-        daily.summary = null;
+        if (!retryMarkets) {
+          daily.nextAttempt = started + INDEX_RETRY_SECONDS;
+          daily.summary = null;
+        }
         return;
       }
       let stopped = false;
-      const read = async (fetchMetric: () => Promise<TossReadonlyResponse>) => {
+      const failures: string[] = [];
+      const read = async (stage: string, fetchMetric: () => Promise<TossReadonlyResponse>) => {
         if (stopped) return null;
         try {
           assertOpen();
           return (await fetchMetric()).result;
         } catch (error) {
+          const status = error instanceof TossOpenApiError ? error.statusCode : undefined;
+          failures.push(stage + ':' + (status ?? 'unavailable'));
           if (error instanceof TossOpenApiError && [401, 403, 429].includes(error.statusCode ?? 0)) {
             stopped = true;
             const seconds = Number(error.retryAfter);
@@ -371,13 +391,13 @@ export class TossMarketContextService {
           return null;
         }
       };
-      const flow = object(await read(() => this.client.getMarketInvestorTrading("KOSPI", daily.date, assertOpen)));
+      const flow = retryMarkets ? null : object(await read("flow", () => this.client.getMarketInvestorTrading("KOSPI", daily.date, assertOpen)));
       const prior = adjacentTradingDay(daily.date, -1);
       const prices: Payload[] = [];
-      for (const market of MARKET_ORDER) {
+      for (const market of markets) {
         if (!prior) break;
         if (!daily.baselines[market]) {
-          const dailyPage = object(await read(() => this.client.getMarketIndicatorCandles(market, assertOpen)));
+          const dailyPage = object(await read(market + ":daily", () => this.client.getMarketIndicatorCandles(market, assertOpen)));
           const candles = Array.isArray(dailyPage?.candles) ? dailyPage.candles.map(object) : [];
           const previous = candles.find((row) => {
             const at = row?.timestamp;
@@ -388,10 +408,13 @@ export class TossMarketContextService {
             daily.baselines[market] = { candles: [{ ...previous, timestamp: prior }] };
           }
         }
-        if (!daily.baselines[market]) continue;
+        if (!daily.baselines[market]) {
+          failures.push(market + ":previous-close-missing");
+          continue;
+        }
         // The current-price endpoint can return no provider time; use the actual
         // latest one-minute candle close, never the request clock as a quote time.
-        const minute = object(await read(() => this.client.getMarketIndicatorCandles(market, assertOpen, "1m")));
+        const minute = object(await read(market + ":minute", () => this.client.getMarketIndicatorCandles(market, assertOpen, "1m")));
         const bar = Array.isArray(minute?.candles) ? object(minute.candles[0]) : null;
         if (bar) prices.push({ symbol: market, lastPrice: bar.closePrice, timestamp: bar.timestamp });
       }
@@ -405,13 +428,14 @@ export class TossMarketContextService {
         }, daily.date),
         investor_flow: { KOSPI: Array.isArray(flow?.records) ? flow.records.find((row) => object(row)?.date === daily.date) : null },
       }, daily.date, now);
-      if (result && (!result.kospi || !result.kosdaq)) {
-        const currentPrices = await read(() => this.client.getMarketIndicatorPrices(assertOpen));
+      const fallbackMarkets = markets.filter((market) => !result?.[INDEX_KEYS[market]]);
+      if (result && fallbackMarkets.length) {
+        const currentPrices = await read("index-prices", () => this.client.getMarketIndicatorPrices(assertOpen, retryMarkets ? fallbackMarkets : MARKET_ORDER));
         assertOpen();
         if (Array.isArray(currentPrices)) {
           const fetched = this.wallClock();
-          for (const [market, key] of [["KOSPI", "kospi"], ["KOSDAQ", "kosdaq"]] as const) {
-            if (result[key]) continue;
+          for (const market of fallbackMarkets) {
+            const key = INDEX_KEYS[market];
             const rows = currentPrices.map(object).filter((row) => row?.symbol === market);
             if (rows.length !== 1) continue;
             const timestamp = rows[0]?.timestamp;
@@ -429,12 +453,38 @@ export class TossMarketContextService {
           }
         }
       }
-      if (result && marketSummaryKeys.some((key) => result[key])) {
-        daily.nextAttempt = Math.max(daily.nextAttempt, started + STALE_TTL_SECONDS);
+      const missing = markets.filter((market) => {
+        const key = INDEX_KEYS[market];
+        const next = result?.[key];
+        const prior = daily.summary?.[key];
+        const newer = next && !next.stale && now.getTime() - Date.parse(next.observedAt) < STALE_TTL_SECONDS * 1000 &&
+          (!prior || Date.parse(next.observedAt) > Date.parse(prior.observedAt) ||
+          (prior.basis === "retrieved" && next.basis !== "retrieved" &&
+           now.getTime() - Date.parse(next.observedAt) < STALE_TTL_SECONDS * 1000));
+        // Do not convert an unchanged/older candle into a fresh observation.
+        if (!newer) {
+          failures.push(market + (next ? ":previous-observation" : ":no-qualified-index"));
+          if (result) result[key] = null;
+        }
+        return !newer;
+      });
+      const merged = keepMarketObservations(daily.summary, result, daily.date);
+      if (retryMarkets) {
+        const keys = new Set(retryMarkets.map((market) => INDEX_KEYS[market]));
+        for (const key of marketSummaryKeys) {
+          if (key === "foreignFlow" || !keys.has(key)) merged[key] = daily.summary?.[key] ?? null;
+        }
+      } else if (missing.length && !stopped && startedAt + INDEX_RETRY_SECONDS * 1000 < sessionEnd) {
+        daily.indexRetry = { due: started + INDEX_RETRY_SECONDS, at: startedAt + INDEX_RETRY_SECONDS * 1000, markets: missing };
       }
-      daily.summary = keepMarketObservations(daily.summary, result, daily.date);
+      daily.summary = merged;
+      if (missing.length || retryMarkets) {
+        console.info("[toss-index-refresh]", JSON.stringify({
+          date: daily.date, phase: retryMarkets ? "retry" : "regular", missing, failures, retryScheduled: Boolean(daily.indexRetry),
+        }));
+      }
     } catch {
-      daily.summary = keepMarketObservations(daily.summary, null, daily.date);
+      if (!retryMarkets) daily.summary = keepMarketObservations(daily.summary, null, daily.date);
     }
   }
 

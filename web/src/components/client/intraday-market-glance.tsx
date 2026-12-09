@@ -4,7 +4,7 @@ import { createContext, useContext, useEffect, useRef, useState, type ReactNode 
 import { useDailyTabs } from "./daily-tabs";
 import { compactMarketDateTime } from "@/domain/market-display";
 import {
-  keepMarketObservations, marketSummaryKeys, MARKET_SUMMARY_MODE, MARKET_SUMMARY_HEADER, readIntradayMarketSummary, selectDomesticIndex,
+  keepMarketObservations, marketIndexRetryAt, marketSummaryKeys, MARKET_SUMMARY_MODE, MARKET_SUMMARY_HEADER, readIntradayMarketSummary, selectDomesticIndex,
   type IntradayMarketSummary, type MarketObservation,
 } from "@/domain/intraday-market-summary";
 import { isTop2PriceSessionOpen, TOP2_PRICE_INTERVAL_MS, type Top2PriceSession } from "@/domain/top2-intraday-prices";
@@ -44,7 +44,7 @@ export default function IntradayMarketGlance({ date, session, initialNow, stored
 }>) {
   const { activeTab } = useDailyTabs();
   const trigger = useContext(MarketSummaryRefresh);
-  const throttle = useRef({ nextAt: 0, trigger: 0 });
+  const throttle = useRef({ nextAt: 0, trigger: 0, retryAt: null as number | null, usedRetryAt: 0 });
   const [summary, setSummary] = useState<IntradayMarketSummary | null>(null);
   const [now, setNow] = useState(initialNow);
   const recent = summary?.date === date ? summary : null;
@@ -77,10 +77,19 @@ export default function IntradayMarketGlance({ date, session, initialNow, stored
       const time = Date.now();
       setNow(time);
       if (time >= end) return;
-      const due = trigger === throttle.current.trigger ? throttle.current.nextAt : 0;
+      const state = throttle.current;
+      const regularDue = trigger === state.trigger ? state.nextAt : 0;
+      const retryDue = state.retryAt ?? Infinity;
+      const due = Math.min(regularDue, retryDue);
       if (!pending && time >= Math.max(start, due)) {
         pending = true;
-        throttle.current = { nextAt: time + TOP2_PRICE_INTERVAL_MS, trigger };
+        if (time >= regularDue) {
+          state.nextAt = time + TOP2_PRICE_INTERVAL_MS;
+          state.trigger = trigger;
+        } else {
+          state.usedRetryAt = retryDue;
+        }
+        state.retryAt = null;
         void refresh();
         return;
       }
@@ -96,6 +105,8 @@ export default function IntradayMarketGlance({ date, session, initialNow, stored
         const raw: unknown = response.ok ? await response.json() : null;
         const time = Date.now();
         if (controller.signal.aborted || !visible() || !isTop2PriceSessionOpen(regularSession, time)) return;
+        const retry = marketIndexRetryAt(raw, date, time, end);
+        if (retry !== null && retry > throttle.current.usedRetryAt) throttle.current.retryAt = retry;
         setSummary((prior) => keepMarketObservations(prior, readIntradayMarketSummary(raw, date, regularSession, time), date));
       } catch {
         if (!controller.signal.aborted && visible() && isTop2PriceSessionOpen(regularSession, Date.now())) {

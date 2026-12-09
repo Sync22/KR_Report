@@ -329,9 +329,9 @@ export class TossOpenApiClient {
     return response;
   }
 
-  async getMarketIndicatorPrices(assertOpen?: () => void): Promise<TossReadonlyResponse> {
+  async getMarketIndicatorPrices(assertOpen?: () => void, markets: readonly Market[] = ["KOSPI", "KOSDAQ"]): Promise<TossReadonlyResponse> {
     const response = await this.getMarketContextResult("market-indicator prices", "/api/v1/market-indicators/prices", {
-      symbols: "KOSPI,KOSDAQ",
+      symbols: markets.join(","),
     }, assertOpen);
     const rows = objectList(response.result, ["symbol", "timestamp", "lastPrice"]);
     if (rows.length > 2 || rows.some((row) => !hasScalarValues(row))) {
