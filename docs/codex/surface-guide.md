@@ -178,7 +178,7 @@ The three top-level tabs and their nested reference panels are one evidence jour
 
 1. Stored Naver reports create the dated candidate pool and preserve its existing order.
 2. Saved news observations explain whether same-day evidence strengthens, cautions, conflicts with, or does not directly connect to each candidate.
-3. Toss current price and same-day provisional investor volume provide current reference for the fixed Top2. The user-triggered Naver intraday turnover overlap is a separate current comparison and must not silently reorder the candidates.
+3. Toss current price and same-day provisional investor volume provide current reference for the fixed Top2. Naver intraday turnover overlap is a separate current comparison and must not silently reorder the candidates. The visible current Main shows a compact overlap ledger below Top2 during the regular session, including report matches outside Top2 and when Top2 is empty. It uses the existing market-by-market top 100 comparison with a shared five-minute read window and no Top2 quote calls. It labels lookup time and missing source trade time separately. The manual reference remains available.
 4. Toss 20:00 owns current stored market/ETF/flow references. KRX market and stock-level `[12009]` rows are historical references. A stale or missing reference is a freshness state, not negative evidence.
 5. `메인` answers what to inspect first, `관찰` compares and selects from the pool, and `종목` owns detailed evidence. Market and category/ETF context remain nested panels.
 

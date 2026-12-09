@@ -3,6 +3,7 @@
 import { Fragment, useState } from "react";
 import Link from "next/link";
 import { useDailyTabs } from "@/components/client/daily-tabs";
+import MainTurnoverOverlap from "@/components/client/main-turnover-overlap";
 import { MarketSummaryRefresh } from "@/components/client/intraday-market-glance";
 import { useTop2IntradayPrices } from "@/components/client/use-top2-intraday-prices";
 import { isTop2PriceOld, isTop2PriceSessionOpen, TOP2_PRICE_INTERVAL_MS, type Top2PriceSession } from "@/domain/top2-intraday-prices";
@@ -427,6 +428,7 @@ export default function MainTop2Client({ businessDate, heading, briefingHeadline
             </details>;
         })}
       </section>
+      {marketSession ? <MainTurnoverOverlap key={businessDate} date={businessDate} session={marketSession} top2={codes} initialNow={initialNow} /> : null}
       <div className="main-action-rail">
         <div className="main-priority-controls">
           <div className="main-priority-control-group" aria-label="장중 참고">
@@ -570,7 +572,7 @@ function IntradayMarketTop({ data, codes }: Readonly<{ data: RecordValue; codes:
   const quoteErrors = Array.isArray(quotes.errors) ? quotes.errors : [];
   return <details id="intraday-market-top-result" className="data-section main-reference-result reference-result-details" aria-label="장중 거래대금 상위와 Main Top2 현재가 참고" open>
     <summary>장중 거래대금 상위 · Main Top2 현재가 참고</summary>
-    <header className="main-reference-ledger-heading"><h3>장중 거래대금 상위</h3><p className="data-note">출처 Naver · 확인 {compactMarketDateTime(reference.checked_at) ?? "시각 자료 없음"} · 조회 {text(reference.calls, "0")}회 · 오류 {errors.length}건</p></header>
+    <header className="main-reference-ledger-heading"><h3>리포트 · 장중 거래대금 겹침</h3><p className="data-note">출처 Naver · 확인 {compactMarketDateTime(reference.checked_at) ?? "시각 자료 없음"} · 조회 {text(reference.calls, "0")}회 · 오류 {errors.length}건</p></header>
     {!status.can_overlap_intraday_market_top && !items.length ? <Message>{text(reference.empty_reason ?? status.reason)}</Message> : null}
     {items.length ? <div className="table-wrap"><table className="main-reference-ledger main-mobile-ledger main-intraday-ledger main-naver-ledger">
       <thead><tr><th scope="col">순위</th><th scope="col">종목</th><th scope="col">거래대금</th><th scope="col">현재가 · 등락</th><th scope="col">리포트 · 겹침</th><th scope="col">거래 시각</th></tr></thead>
@@ -579,7 +581,7 @@ function IntradayMarketTop({ data, codes }: Readonly<{ data: RecordValue; codes:
         <td data-label="종목"><strong>{String(item.stock_name)} ({String(item.stock_code)})</strong><small>{String(item.market)} · {marketStatusLabel(item.market_status)}</small></td>
         <td data-label="거래대금"><strong className="main-reference-ledger-turnover">{formatMarketTurnover(item.trade_amount)}</strong></td>
         <td data-label="현재가 · 등락"><strong>{amount(item.current_price)}</strong><small>{percent(item.change_percent)}</small></td>
-        <td data-label="리포트 · 겹침">리포트 {String(item.mention_count)}건<small>{codes.includes(String(item.stock_code)) ? "Main Top2 포함" : "겹침 없음"}</small></td>
+        <td data-label="리포트 · 겹침">리포트 {String(item.mention_count)}건<small>{codes.includes(String(item.stock_code)) ? "Main Top2 포함" : "Top2 외 겹침"}</small></td>
         <td data-label="거래 시각"><strong>{compactMarketDateTime(item.trade_time) ?? "시각 자료 없음"}</strong><small>{item.market_status ? `시장 상태 ${marketStatusLabel(item.market_status)}` : "거래 상태 자료 없음"}</small></td>
       </tr>)}</tbody>
     </table></div> : null}

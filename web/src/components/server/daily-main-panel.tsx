@@ -7,6 +7,7 @@ import { dailyFreshnessLabel, isBusinessDate, isDailySnapshot, type DailyStockMa
 import { isCandidateEvidenceSnapshot } from "@/domain/candidate-evidence";
 import { mainCandidateReasonLabels } from "@/domain/main-top2";
 import type { DailyTabWorkspace } from "@/server/daily-tab-workspace";
+import MainTurnoverOverlap from "@/components/client/main-turnover-overlap";
 import MainTop2Client from "@/components/client/main-top2";
 import type { SessionBriefing } from "@/server/session-briefing";
 import { currentTop2PriceSession } from "@/server/toss-top2-intraday-prices";
@@ -84,7 +85,7 @@ export default async function MainTop2Page({ params, workspace, tracking = null,
   const priceSession = readTossOpenApiConfig().configured ? marketSession : null;
   return (
     <main className="main-board">
-      {!candidates.length ? <section className="main-priority-card"><h1>{heading}</h1>{marketAtGlance}<Message>선택일 저장 후보가 없습니다.</Message></section> : <MainTop2Client
+      {!candidates.length ? <section className="main-priority-card"><h1>{heading}</h1>{marketAtGlance}<Message>선택일 저장 후보가 없습니다.</Message>{marketSession ? <MainTurnoverOverlap key={date} date={date} session={marketSession} top2={[]} initialNow={now.getTime()} /> : null}</section> : <MainTop2Client
         businessDate={date}
         heading={heading}
         briefingHeadline={briefingHeadline}

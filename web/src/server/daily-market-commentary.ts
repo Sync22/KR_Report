@@ -6,6 +6,9 @@ import { isTradingBusinessDay } from "./observation-summary.ts";
 import { fetchNaverMarketTopStocks, NaverMarketTopError, type NaverMarket, type NaverMarketTopStock } from "./naver-market-top.ts";
 import { fetchNaverQuoteSnapshot, type NaverQuoteSnapshot } from "./priority-current-quotes.ts";
 
+import { currentTop2PriceSession } from "./toss-top2-intraday-prices.ts";
+import { TURNOVER_OVERLAP_INTERVAL_MS } from "../domain/turnover-overlap.ts";
+
 const TOSS_SOURCE = "toss_openapi";
 const INTRADAY_CACHE_TTL_MS = 30_000;
 const MAX_INTRADAY_CACHE_ENTRIES = 256;
@@ -729,6 +732,7 @@ type IntradayMarketTopDependencies = {
   delaySeconds?: number;
   fetchPage?: (market: NaverMarket, page: number, pageSize: number) => Promise<NaverMarketTopStock[]>;
   fetchQuote?: (stockCode: string) => Promise<NaverQuoteSnapshot>;
+  includePriorityQuotes?: boolean;
 };
 
 function timezoneParts(value: Date, timezone: string): Record<string, string> {
@@ -981,12 +985,12 @@ export async function overlayDailyIntradayMarketTop(
   const summaryCohort = summaries.map((summary) => [summary.stock_code, summary.stock_name, summary.mention_count]);
   const priorityCohort = prioritySummaries.map((summary) => [summary.stock_code, summary.stock_name, summary.mention_count]);
   const delaySeconds = Math.max(0, dependencies.delaySeconds ?? 0.5);
-  const intradayQuoteReference = prioritySummaries.length
+  const intradayQuoteReference = dependencies.includePriorityQuotes !== false && prioritySummaries.length
     ? await cachedIntradayReference(JSON.stringify(["naver-quote", expectedDate, priorityCohort]),
       () => buildIntradayQuoteReference(prioritySummaries, { ...dependencies, timezone }), clock)
     : emptyIntradayQuoteReference(0);
   const intradayMarketTopReference = await cachedIntradayReference(
-    JSON.stringify(["naver-market-top", expectedDate, timezone, 100, 20, delaySeconds, summaryCohort, priorityCohort]),
+    JSON.stringify(["naver-market-top", expectedDate, timezone, 100, 20, delaySeconds, summaryCohort]),
     () => buildIntradayMarketTopReference(summaries, { ...dependencies, now, timezone }),
     clock,
   );
@@ -1031,14 +1035,37 @@ export async function overlayDailyIntradayMarketTop(
   };
 }
 
+// Current Main takes only the overlap evidence. It does not request Top2 fallback quotes.
+export async function readDailyTurnoverOverlap(
+  base: Record<string, unknown>, date: string, dependencies: IntradayMarketTopDependencies = {},
+): Promise<Record<string, unknown> | null> {
+  const now = dependencies.now ?? new Date();
+  const session = currentTop2PriceSession(date, now);
+  if (!session || now.getTime() < session.start || now.getTime() >= session.end) return null;
+  const status = (base.market_commentary as { same_day_report_status?: Record<string, unknown> } | undefined)?.same_day_report_status;
+  if (base.business_date !== date || status?.business_date !== date || status.can_overlap_intraday_market_top !== true) return null;
+  const clock = dependencies.clock ?? (() => performance.now());
+  const reference = await cachedIntradayReference(
+    JSON.stringify(["main-turnover-overlap", date]),
+    async () => {
+      const payload = await overlayDailyIntradayMarketTop(base, date, { ...dependencies, now, includePriorityQuotes: false });
+      return (payload.market_commentary as { intraday_market_top_reference: Record<string, unknown> }).intraday_market_top_reference;
+    },
+    clock, TURNOVER_OVERLAP_INTERVAL_MS, true,
+  );
+  return { date, checkedAt: reference.checked_at, partial: Array.isArray(reference.errors) && reference.errors.length > 0, items: reference.items };
+}
+
 async function cachedIntradayReference(
   key: string,
   build: () => Promise<Record<string, unknown>>,
   clock: () => number,
+  ttl = INTRADAY_CACHE_TTL_MS,
+  cachePartial = false,
 ): Promise<Record<string, unknown>> {
   const now = clock();
   const cached = intradayCache.get(key);
-  if (cached && now - cached.savedAt <= INTRADAY_CACHE_TTL_MS) {
+  if (cached && now - cached.savedAt <= ttl) {
     intradayCache.delete(key);
     intradayCache.set(key, cached);
     return cached.reference;
@@ -1048,7 +1075,7 @@ async function cachedIntradayReference(
   if (shared) return shared;
 
   const request = Promise.resolve().then(build).then((reference) => {
-    if (reference.live_fetch === true && Array.isArray(reference.errors) && reference.errors.length === 0) {
+    if (reference.live_fetch === true && Array.isArray(reference.errors) && (cachePartial || reference.errors.length === 0)) {
       intradayCache.delete(key);
       intradayCache.set(key, { savedAt: clock(), reference });
       while (intradayCache.size > MAX_INTRADAY_CACHE_ENTRIES) intradayCache.delete(intradayCache.keys().next().value!);

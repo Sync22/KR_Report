@@ -1,6 +1,6 @@
 import { isBusinessDate } from "@/domain/daily";
 import { getDailySnapshot } from "@/server/daily-snapshot";
-import { overlayDailyIntradayMarketTop } from "@/server/daily-market-commentary";
+import { overlayDailyIntradayMarketTop, readDailyTurnoverOverlap } from "@/server/daily-market-commentary";
 import { fetchNaverQuoteSnapshot } from "@/server/priority-current-quotes";
 import { cachedStoredJsonResponse } from "../../../../server/stored-response-cache.ts";
 
@@ -62,6 +62,15 @@ export async function GET(request: Request, { params }: RouteContext): Promise<R
         status: 502,
         headers: { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" },
       });
+    }
+  }
+  if (query.size === 1 && query.get("turnover_overlap") === "1") {
+    try {
+      return Response.json(await readDailyTurnoverOverlap(getDailySnapshot(date), date), {
+        headers: { "cache-control": "no-store" },
+      });
+    } catch {
+      return new Response("daily turnover overlap unavailable", { status: 502, headers: { "cache-control": "no-store" } });
     }
   }
   return invalidQuery();
