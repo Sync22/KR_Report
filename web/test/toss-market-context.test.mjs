@@ -496,11 +496,10 @@ test("automatic market summary borrows an existing token; multitab coalesces and
     client, clock: () => tick, wallClock: () => wall,
     loadContext: () => ({ latestBusinessDate: latest, symbols: ["005930"] }),
   });
+  latest = "2026-07-09";
   assert.equal(await service.getIntradaySummary(businessDate), null);
   assert.deepEqual(requests, []);
   await client.getPrices(["005930"], () => {});
-  latest = "2026-07-09";
-  assert.equal(await service.getIntradaySummary(businessDate), null);
   assert.equal(requests.length, 2);
   latest = businessDate;
   tick = 61;
@@ -549,6 +548,43 @@ test("automatic market summary borrows an existing token; multitab coalesces and
   assert.equal(await service.getIntradaySummary(businessDate), null);
   assert.equal(await service.getIntradaySummary("2026-07-09"), null);
   assert.equal(requests.length, 22);
+});
+
+test("cold Main first read shares one grant without a preceding Top2 request", async () => {
+  const requests = [];
+  let newest = "2026-07-09";
+  let tick = 0;
+  const wall = new Date(businessDate + "T09:20:00+09:00");
+  const client = new TossOpenApiClient(configured(), async (input) => {
+    const url = new URL(String(input));
+    requests.push(url.pathname);
+    if (url.pathname === "/oauth2/token") return token();
+    if (url.pathname.endsWith("/investor-trading")) return Response.json({ result: { records: [{
+      date: businessDate, updatedAt: businessDate + "T09:19:32+09:00", foreigner: { buyAmount: 120, sellAmount: 20 },
+    }] } });
+    if (url.pathname.endsWith("/candles")) {
+      const market = url.pathname.split("/").at(-2);
+      if (url.searchParams.get("interval") === "1d") {
+        const data = endpointResult(market + "/candles");
+        data.result.candles[0].timestamp = "2026-07-08T15:00:00Z";
+        return Response.json(data);
+      }
+      return Response.json({ result: { candles: [{ closePrice: market === "KOSPI" ? "3120.45" : "812.34", timestamp: businessDate + "T09:19:00+09:00" }] } });
+    }
+    throw new Error("unexpected endpoint " + url.pathname);
+  });
+  const service = new TossMarketContextService({
+    client, clock: () => tick, wallClock: () => wall,
+    loadContext: () => ({ latestBusinessDate: newest, symbols: [] }),
+  });
+  assert.equal(await service.getIntradaySummary(businessDate), null);
+  assert.deepEqual(requests, []);
+  newest = businessDate;
+  tick = 61;
+  const rows = await Promise.all(Array.from({ length: 5 }, () => service.getIntradaySummary(businessDate)));
+  assert.ok(rows.every((row) => row?.kospi && row?.kosdaq && row?.foreignFlow?.value === 100));
+  assert.equal(requests.filter((path) => path === "/oauth2/token").length, 1);
+  assert.ok(!requests.includes("/api/v1/prices"));
 });
 
 test("domestic index rows switch independently and distinguish the saved date", () => {

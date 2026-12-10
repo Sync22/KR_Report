@@ -360,17 +360,18 @@ export class TossMarketContextService {
     const markets = retryMarkets ?? MARKET_ORDER;
     if (!retryMarkets) daily.nextAttempt = started + STALE_TTL_SECONDS;
     try {
-      if (!await this.client.hasExistingToken()) {
-        // A concurrent or subsequent existing Top2 request may still open its normal session.
-        if (!retryMarkets) daily.nextAttempt = started;
-        return;
-      }
+
       if (this.loadContext(daily.date).latestBusinessDate !== daily.date) {
         if (!retryMarkets) {
           daily.nextAttempt = started + INDEX_RETRY_SECONDS;
           daily.summary = null;
         }
         return;
+      }
+      if (!await this.client.hasExistingToken()) {
+        // Only the regular current-day cycle may start the shared session.
+        // The one-minute index retry remains borrow-only.
+        if (retryMarkets || !await this.client.ensureMarketSummarySession(assertOpen)) return;
       }
       let stopped = false;
       const failures: string[] = [];

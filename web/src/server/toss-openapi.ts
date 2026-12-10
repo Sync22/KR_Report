@@ -461,6 +461,15 @@ export class TossOpenApiClient {
     return (await this.existingToken()) !== null;
   }
 
+  async ensureMarketSummarySession(assertOpen: () => void): Promise<boolean> {
+    assertOpen();
+    if (!this.configured || this.now() < this.nextBorrowedSessionInvalidation) return false;
+    // Use the same cached token and in-flight grant as the Top2 price path.
+    await this.getToken();
+    assertOpen();
+    return true;
+  }
+
   private async existingToken(): Promise<TossToken | null> {
     if (this.token && this.token.expiresAt - this.now() > 30_000) return this.token;
     const pending = await this.tokenRequest;
