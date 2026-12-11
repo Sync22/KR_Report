@@ -1702,6 +1702,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Loopback Stock-Newbby UI origin used for chart handoff links.",
     )
 
+    paper_ledger_parser = subparsers.add_parser(
+        "paper-ledger-view", help="View the separate December A/B forward-paper ledger on loopback.",
+    )
+    paper_ledger_parser.add_argument("--port", type=int, default=8767)
+    paper_ledger_parser.add_argument("--ledger", type=Path, help="Path to a saved forward-paper JSON export.")
+
     admin_boundary_audit_parser = subparsers.add_parser(
         "admin-boundary-audit",
         help="Read-only audit of admin-gui, web-view, and operator-review surface boundaries.",
@@ -2268,6 +2274,18 @@ def main(argv: list[str] | None = None) -> int:
             confirm_token_reissue=args.confirm_token_reissue,
             as_json=args.json,
         )
+    if args.command == "paper-ledger-view":
+        from stock_monitor.paper_ledger_server import PAPER_PATH, create_paper_ledger_server
+
+        if not 1 <= args.port <= 65535:
+            parser.error("paper-ledger-view --port must be between 1 and 65535")
+        with create_paper_ledger_server(args.ledger, port=args.port) as server:
+            print(f"Paper ledger: http://127.0.0.1:{server.server_port}{PAPER_PATH}", flush=True)
+            try:
+                server.serve_forever()
+            except KeyboardInterrupt:
+                return 0
+        return 0
     if args.command == "operator-review":
         if args.live != args.confirm_token_reissue:
             parser.error("operator-review requires --live and --confirm-token-reissue together.")
