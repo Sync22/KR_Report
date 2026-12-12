@@ -6,7 +6,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
-from stock_monitor.paper_ledger import PAPER_END, PAPER_START, load_paper_ledger_view
+from stock_monitor.paper_ledger import PAPER_END, PAPER_START, STRATEGIES, TRADE_STATUSES, load_paper_ledger_view
 from stock_monitor.paper_ledger_html import render_paper_ledger_html
 from stock_monitor.web_view_http import write_http_response
 
@@ -16,21 +16,27 @@ DEFAULT_PAPER_PORT = 8767
 PAPER_PATH = "/paper"
 
 
-def _paper_date(query: str) -> date | None:
-    if not query:
-        return None
-    params = parse_qs(query, keep_blank_values=True, strict_parsing=True, max_num_fields=1)
-    if set(params) != {"date"}:
-        raise ValueError("expected date")
-    value = params["date"][0]
-    selected = date.fromisoformat(value)
-    if selected.isoformat() != value or not PAPER_START <= selected <= PAPER_END:
-        raise ValueError("date outside the observation window")
-    return selected
+def _paper_query(query: str) -> tuple[date | None, str, str, str]:
+    params = parse_qs(query, keep_blank_values=True, strict_parsing=True, max_num_fields=4)
+    if params.keys() - {"date", "scope", "strategy", "status"} or any(len(values) != 1 for values in params.values()):
+        raise ValueError("unexpected or repeated filter")
+    selected = None
+    if "date" in params:
+        value = params["date"][0]
+        selected = date.fromisoformat(value)
+        if selected.isoformat() != value or not PAPER_START <= selected <= PAPER_END:
+            raise ValueError("date outside the observation window")
+    scope = params.get("scope", ["day"])[0]
+    strategy = params.get("strategy", ["all"])[0]
+    status = params.get("status", ["all"])[0]
+    if scope not in {"day", "month"} or strategy not in ({"all"} | STRATEGIES.keys()) or status not in ({"all"} | TRADE_STATUSES):
+        raise ValueError("invalid trade filter")
+    return selected, scope, strategy, status
 
 
 def create_paper_ledger_server(
-    ledger_path: Path | None = None, *, port: int = DEFAULT_PAPER_PORT, today: date | None = None,
+    ledger_path: Path | None = None, *, port: int = DEFAULT_PAPER_PORT,
+    today: date | None = None, allow_test: bool = False,
 ) -> ThreadingHTTPServer:
     path = ledger_path.expanduser().absolute() if ledger_path is not None else None
 
@@ -72,12 +78,13 @@ def create_paper_ledger_server(
                 if request.path != PAPER_PATH:
                     self._respond(HTTPStatus.NOT_FOUND, "페이지가 없습니다.")
                     return
-                selected = _paper_date(request.query)
+                selected, scope, strategy, status = _paper_query(request.query)
             except ValueError:
-                self._respond(HTTPStatus.BAD_REQUEST, "2026-12-14부터 2026-12-31까지의 날짜를 선택해 주세요.")
+                self._respond(HTTPStatus.BAD_REQUEST, "날짜(2026-12-14~31)와 거래 내역 필터를 확인해 주세요.")
                 return
-            view = load_paper_ledger_view(path, selected, today=today)
-            self._respond(HTTPStatus.OK, render_paper_ledger_html(view))
+            view = load_paper_ledger_view(path, selected, today=today, allow_test=allow_test)
+            body = render_paper_ledger_html(view, scope=scope, strategy=strategy, trade_status=status)
+            self._respond(HTTPStatus.OK, body)
 
         def _reject_method(self) -> None:
             self.close_connection = True

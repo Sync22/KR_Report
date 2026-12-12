@@ -33,7 +33,7 @@ This is a permission and API boundary, not just a visual layout boundary.
 | `admin-gui` | Operator only | Run operations status, local controls, recovery, settings, and audit | Loopback/local by default | `GET` + guarded `POST` | Scheduler, no-run dates, worker/status, recovery controls, safe settings, admin audit |
 | `web-view` | Trusted friends or external read-only viewers | Consume public-safe stored-data projections | Loopback by default; shared read-only only through reviewed tunnel/access path | `GET` for data; existing access-gate `POST /auth/login` and `GET /auth/logout` only | Archive, daily summaries, dated categories, ETF/flow references, market mood, on-demand Top2 chart/indicator context, public-safe candidate/news summaries |
 | Next.js preview | Local-only preview of the future friend-facing read-only viewer, plus an isolated Chart Lab test tab | Public-safe archive, daily, Main Top2, watch-candidate, market/flow/ETF, category/rotation, observation/review, intraday history, stock-search, stock-detail, and local Chart Lab | Loopback only; not externally shared | Public routes are `GET` only; Chart Lab has same-origin loopback monitor controls. No access-code or login/logout routes. | Public stored projections use read-only Node SQLite services. Chart Lab monitor state uses a separate per-user JSON file. |
-| `operator-review` | Operator only | Selected-date Main candidate and stored-evidence review | Loopback only at `127.0.0.1:8767` | `GET` only | Main cohort review, source/freshness/missing labels, local chart handoff |
+| `operator-review` | Operator only | Selected-date Main candidate and stored-evidence review | Loopback only; use the address printed by its CLI | `GET` only | Main cohort review, source/freshness/missing labels, local chart handoff |
 
 ## Non-Negotiable Rules
 
@@ -77,7 +77,7 @@ This is a permission and API boundary, not just a visual layout boundary.
 
 ## Operator Review Surface
 
-`operator-review` is a separate local review panel for the selected-date Main cohort. Start it with `python -m stock_monitor operator-review`; it binds to `127.0.0.1:8767` and has no non-loopback host option. The panel and its `/api/operator-review?date=YYYY-MM-DD` endpoint use their own GET-only handler and DTO.
+`operator-review` is a separate local review panel for the selected-date Main cohort. Start it with `python -m stock_monitor operator-review` and open the loopback address printed by the CLI. Use `--port` when another local service owns the default port. The panel and its `/api/operator-review?date=YYYY-MM-DD` endpoint use their own GET-only handler and DTO.
 
 Phase 1 contract:
 
@@ -103,13 +103,23 @@ The first eligible click can issue one token per process and read the fixed rank
 
 ## DESK A/B Paper Ledger
 
-Run `python -m stock_monitor paper-ledger-view` and open `http://127.0.0.1:8767/paper`. Use `--port 8768` if Operator Review already uses 8767. When a forward producer has published an export, pass its local path with `--ledger <path-to-export.json>`. Refresh to read its newest saved version. Without a path, the page shows the unconfigured state and can still select any date from 2026-12-14 through 12-31. Keep the export outside the checkout. The command does not load the runtime `.env` or open a Stock Monitor database. It reuses the Python GET response helper on a dedicated loopback listener. There is no route on the public or admin listeners.
+Run `python -m stock_monitor paper-ledger-view` and open the loopback URL printed by the command. Use `--port` if another local listener owns the default port. When a forward producer has published an export, pass its local path with `--ledger <path-to-export.json>`. Refresh to read its newest saved version. Without a path, the page shows the unconfigured state and can still select any date from 2026-12-14 through 12-31. Keep the export outside the checkout. The command does not load the runtime `.env` or open a Stock Monitor database. It reuses the Python GET response helper on a dedicated loopback listener. There is no route on the public or admin listeners.
 
-The December 11 research spec calls for two independently funded accounts, each with 10 million KRW once. A uses `quality20-v1` (KOSPI and KOSDAQ turnover top 10, 20-session risk-adjusted momentum, 10-session exit, 2 slots). B uses `weekly-rev5-v1` (KOSPI turnover top 20, 5-session reversal, entry review on the ISO week's first actual session, 5-session exit, 4 slots). The screen gets account IDs and starting amounts from the export. The 231-session research is `BACKTEST`, and the standalone December 4 run is `AFTERNOON_TRIAL`. Both are outside the `FORWARD_PAPER` projection. The existing five-slot research journal and its report/price policies cannot supply these A/B records.
+December A/B Paper keeps two independent 10,000,000 KRW accounts separate. A uses `quality20-v1` (KOSPI and KOSDAQ turnover top 10, 20-session risk-adjusted momentum, 10-session exit, 2 slots) and reviews new entries each verified session. B uses `weekly-rev5-v1` (KOSPI turnover top 20, 5-session reversal, 5-session exit, 4 slots) and reviews new entries on the week's first actual session. The existing 231-session backtest rules are unchanged. Backtests and afternoon trials remain outside the `FORWARD_PAPER` projection.
+
+The existing `/paper?date=2026-12-14` URL opens the selected-date view by default. For all stored December activity use `scope=month`. Add `strategy=A` or `strategy=B` and an exact V1 order status such as `status=PARTIAL`. The controls also accept `all` for either filter. These filters apply to the trade table. The selected date still controls the account summary, chart marker, session and daily evidence. A trade's date links to its strategy day, which shows the account and day IDs, calendar and decision-basis references, freeze time, and producer reconciliation time and references. Each trade shows its own ID, signal time, and available KRX opening evidence. The monthly view lists calendar and ledger status for December 14–31 even when the filtered table is empty. A completed review with no orders, a missing day, a missing source, and an unresolved order have separate states. The trade table reports counts only when a valid forward export is available.
 
 ### Forward export v1
 
-This is the viewer's producer interface. No A/B writer or task registration is included. Once a producer is verified, it can publish a complete UTF-8 JSON snapshot through an atomic file replacement in the same directory. The viewer opens one snapshot per request and treats a missing or invalid export as unavailable. Each identity is stable across repeated publication. A newer snapshot may replace an unresolved outcome for an existing order when official evidence arrives. The producer owns immutable pre-open persistence, trust in the KRX calendar and receipts, and order/reconciliation idempotency. A timestamp field in an export alone cannot establish when it was persisted.
+The DESK local runner publishes complete UTF-8 JSON snapshots from verified local inputs. The viewer opens one snapshot per request and treats a missing or invalid export as unavailable. Each identity is stable across repeated publication. A newer snapshot may replace an unresolved outcome for an existing order when official evidence arrives. The producer owns immutable pre-open persistence, trust in the KRX calendar and receipts, and order/reconciliation idempotency. A timestamp field in an export alone cannot establish when it was persisted.
+
+```powershell
+python scripts/lab/run_paper_forward_ab.py freeze --input 'D:\paper\preopen.json' --archive 'D:\paper\krx' --ledger 'D:\paper\forward.json'
+python scripts/lab/run_paper_forward_ab.py settle --input 'D:\paper\after-close.json' --archive 'D:\paper\krx' --ledger 'D:\paper\forward.json'
+python -m stock_monitor paper-ledger-view --port 8768 --ledger 'D:\paper\forward.json'
+```
+
+Use an operator-verified input JSON with `schema_version: 1`, `mode: "FORWARD_PAPER"`, `date`, and `calendar` (`from`, `through`, `reference`, `sessions` with ordered ISO `date`, `open_at`, `close_at`, and `closed_dates` containing ISO closure dates). Cover every date in that calendar range and include the 21 preceding trading sessions. The `markets` map uses `KOSPI` and `KOSDAQ` entries with `basis: "raw_krx"`, `session: "krx_regular"`, `coverage: "market_wide"`, `final: true`, `reference`, and `archive_sha256`. The hash is for the saved `stock-<market>-daily_<date>.json.gz`, with the prior session used to freeze and the current session used to settle. The earlier 20 files are read from the same archive. Explicit `eligibility` rows (`status: "CLEAR"` or `"BLOCKED"`, `reference`) carry the corporate-action and trading-status review by stock code. A documented `halts` row (`market`, `date`, `reference`) can confirm no fill while retaining an unpriced holding. The commands use the machine clock and saved evidence, with no provider credentials or scheduled tasks. The frozen strict opening-price model does not size a partial fill from KRX price alone. Start from [the path-only settings template](../scripts/lab/paper_forward_settings.example.json), fill in the full verified calendar and source approvals locally, and keep state, archive and KRX configuration paths outside the repository. The template contains no account data, credential or personal path.
 
 | Record | Required fields and meaning |
 | --- | --- |
@@ -125,7 +135,36 @@ Use ISO `YYYY-MM-DD` dates, offset-aware ISO timestamps, integer KRW and integer
 
 The comparison chart runs from December 14 through the last elapsed verified session. A gap represents absent judgment, unreconciled evidence or missing marks and breaks the line. Cash plus marked positions gives equity, and marked positions minus remaining acquisition cost gives unrealized P&L. Counts and realized P&L sum the recorded fills through the selected date and can be incomplete. Return compares the displayed equity with starting cash. MDD uses starting cash as the first high-water mark and needs complete calendar and valuation coverage. On verified closure dates the cards use the prior scheduled session's saved balance, labeled with its own date. A missing trading-day balance has no fallback.
 
-The December 11 receipts at 19:51 and 20:25:54 KST each returned HTTP 200 with zero rows in both markets. Before the first December 14 observation, verify the December 11 official historical responses, the 21-bar inputs, the actual session and open time, durable pre-open freezes, official post-close reconciliation, and deduplication in an isolated DESK run. The viewer can be used independently while those checks are outstanding.
+### Saved ledger arithmetic
+
+The independent check uses the initial cash and empty opening positions for the first verified session. Later daily checks use the immediately preceding verified session's saved closing balance. Each check requires the current day's completed scheduled reviews and saved reconciled balance. Only booked `FILLED` and `PARTIAL` quantities, model prices, and booked costs enter the arithmetic. Cash rolls forward as opening cash plus gross exits minus gross entries and booked costs. Holdings roll forward per symbol as opening quantity plus entries minus exits. With no exit in a symbol, remaining cost basis equals opening basis plus gross entries and their booked costs. When there are exits, net sale proceeds less acquisition cost released by the balance movement gives that symbol's implied net realized P&L. The remaining acquisition cost comes from the saved positions. V1 records no allocation of cost basis to individual exit lots or separate non-trade adjustments, so results measure consistency of the amounts recorded in V1.
+
+When all ending positions have closes, the equity check compares closing cash plus marked positions with opening cash plus opening acquisition cost, net realized P&L, and ending unrealized P&L. Both sides use the same saved marks. A missing mark blocks the equity check while leaving cash, quantities, and cost-basis and realized-P&L checks available. The viewer displays any differences separately from the producer's after-close reconciliation status. It consumes the saved values and references without fetching new prices or replaying decisions.
+
+The monthly check covers elapsed sessions up to December 31, independent of the selected date and trade filters. It requires verified calendar coverage through the cutoff and consecutive usable daily records from inception. It compares starting cash and all recorded settlement activity to the last scheduled session's closing balance and shows daily differences even when the endpoint totals agree. If an earlier mark is absent, the month-end equity check can still use complete marks on its own balance date. Earlier marks remain necessary for complete MDD coverage. Missing reviews, balances, or calendar evidence are displayed as unavailable instead of producing zero totals.
+
+### December 14 observation prerequisites
+
+The checked December 11 KOSPI and KOSDAQ receipts show HTTP 200 with zero rows. Before the first valid observation, verify prior-session market archives, 21-bar inputs, the exchange calendar and open time, durable pre-open freezes, after-close reconciliation, and deduplication in an isolated DESK run. The viewer is read-only and may run while evidence is unavailable. Keep synthetic V1 fixtures isolated from its default listener.
+
+The December 12 DESK Codex configuration check found weekday 08:45 KST A/B morning and 15:45 KST after-close automations active through December 30. They still invoke the configured external Paper execution worktree and separate PaperForward state. The separate KRX Paper Morning automation is paused. A scheduled invocation does not itself prove an order or ledger record exists.
+
+### DESK next-session cycle
+
+The existing APR job calls the same KOSPI daily POST route and retains a single selected row. Its saved output cannot substitute for the A/B market roster. The A/B cycle blocks a new KOSPI capture while that job is active or its ownership is unverified. A complete already saved KOSPI archive can be reused without a call. Review endpoint approval for the existing key and record each approved market reference in `market_approvals`. Keep daily eligibility and halt evidence under `evidence/<session-date>.json` in the cycle state directory. Leave an unknown proof absent. The state and archive use a separate DESK path from the APR job and runtime database.
+
+```powershell
+$settings = 'C:\paper-private\settings.json'
+$python = 'C:\path\to\python.exe'
+& scripts/lab/run_paper_forward_desk.ps1 status -SettingsPath $settings -PythonPath $python
+& scripts/lab/run_paper_forward_desk.ps1 morning -SettingsPath $settings -PythonPath $python -Collect
+& scripts/lab/run_paper_forward_desk.ps1 after-close -SettingsPath $settings -PythonPath $python
+& scripts/lab/run_paper_forward_desk.ps1 final-settle -SettingsPath $settings -PythonPath $python -Collect
+```
+
+`status` makes no requests and leaves files unchanged. The wrapper requires explicit settings and Python paths. `-Collect` opts into morning capture or final settlement; `after-close` cannot collect. Early morning dispatch waits until 08:45 KST. Early after-close dispatch waits until 15:45 KST and the verified session close. Final settlement waits until 08:45 KST. The engine enforces the verified opening cutoff. The cycle reuses the 20 archived sessions, requests the previous verified date at most once per approved market and run day, and settles saved decisions before freezing the current day. Final January settlement requires extending the verified calendar through that session. The existing automations still use the separately configured execution worktree; this integration does not retarget or duplicate them.
+
+The December 11 evening receipts are kept separately from the December 14 morning attempt keyed by actual run day, market, and basis date. KRX public service documentation confirms historical daily coverage for both endpoints. The retained receipts and public documentation do not establish a publication cutoff or a reason for the December 11 empty response. The cycle leaves missing prices pending at the end of the session and accepts an official delayed archive for an already frozen decision. A missing session produces a gap in the ledger, with no retroactive freeze.
 
 ## Main Top2 Technical Indicator Block
 
