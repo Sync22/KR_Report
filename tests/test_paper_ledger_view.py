@@ -11,6 +11,7 @@ from urllib.request import Request, urlopen
 import pytest
 
 from stock_monitor.paper_ledger import load_paper_ledger_view
+from stock_monitor.paper_ledger_html import render_paper_ledger_html
 from stock_monitor.paper_ledger_server import create_paper_ledger_server
 
 
@@ -225,6 +226,7 @@ def test_multiple_sessions_recalculate_partial_exit_and_drawdown_from_saved_bala
         business_date=dates[1],
     )
     a_partial_exit["intended_quantity"] = 10
+    a_partial_exit["slippage_krw"] = 250  # Evidence only, already reflected in model execution price if applicable.
     a_final_exit = _trade(
         identifier="A-FINAL-EXIT",
         side="EXIT",
@@ -298,6 +300,26 @@ def test_multiple_sessions_recalculate_partial_exit_and_drawdown_from_saved_bala
     assert b["exit_count"] == 0
     assert [point["A"] for point in view["chart"]] == a_equity
     assert [point["B"] for point in view["chart"]] == [1_009_950, 994_950, 1_004_950]
+    assert [trade["id"] for trade in view["month_trades"]] == ["A-ENTRY", "B-ENTRY", "A-PARTIAL-EXIT", "A-FINAL-EXIT"]
+    assert [trade["id"] for trade in view["trades"]] == ["A-FINAL-EXIT"]
+    assert view["day_audits"]["A"]["basis_date"] == dates[1]
+    assert view["day_audits"]["A"]["state"] == "matched"
+    month = view["month_audits"]["A"]
+    assert month["state"] == "matched"
+    assert month["month_ended"] is False
+    assert month["cost_krw"] == 457
+    assert month["realized_pnl_krw"] == -5_457
+    assert month["cash"] == {"calculated": 994_543, "recorded": 994_543, "delta": 0}
+    assert month["equity"] == month["cash"]
+    partial = load_paper_ledger_view(ledger_path, date.fromisoformat(dates[1]), today=date.fromisoformat(dates[2]))
+    day_audit = partial["day_audits"]["A"]
+    assert day_audit["state"] == "matched"
+    assert day_audit["trade_cash_delta_krw"] == 54_793
+    assert day_audit["positions"][0]["quantity"] == {"calculated": 5, "recorded": 5, "delta": 0}
+    assert day_audit["positions"][0]["released_basis_krw"] == 50_050
+    assert day_audit["positions"][0]["basis_pnl"] == {"calculated": 4_743, "recorded": 4_743, "delta": 0}
+    assert day_audit["equity"]["recorded"] == 999_693
+    assert partial["month_audits"] == view["month_audits"]  # Date selection does not narrow the month totals.
 
 
 def test_krx_source_gap_on_monday_does_not_create_a_weekly_entry_on_tuesday(tmp_path):
@@ -338,6 +360,8 @@ def test_krx_source_gap_on_monday_does_not_create_a_weekly_entry_on_tuesday(tmp_
     assert not any(trade["strategy"] == "B" and trade["side"] == "ENTRY" for trade in view["trades"])
     assert view["chart"][0]["A"] is None
     assert view["chart"][0]["B"] is None
+    assert view["day_audits"]["A"]["reason"] == "SOURCE_MISSING"
+    assert view["month_audits"]["B"]["basis_date"] == dates[0]
 
 
 def test_unfilled_order_requires_completed_reconciliation(tmp_path):
@@ -373,6 +397,8 @@ def test_unfilled_order_requires_completed_reconciliation(tmp_path):
     assert view["trades"][0]["status"] == "UNFILLED"
     assert view["strategies"]["A"]["entry_count"] == 0
     assert view["strategies"]["A"]["cash_krw"] == 1_000_000
+    assert view["day_audits"]["A"]["state"] == "matched"
+    assert view["day_audits"]["A"]["fill_count"] == 0
 
 
 def test_unavailable_close_price_stays_a_graph_gap_and_blocks_coverage(tmp_path):
@@ -391,6 +417,14 @@ def test_unavailable_close_price_stays_a_graph_gap_and_blocks_coverage(tmp_path)
     assert view["strategies"]["A"]["coverage_complete"] is False
     assert view["strategies"]["A"]["mdd_pct"] is None
     assert view["chart"][0]["A"] is None
+    audit = view["day_audits"]["A"]
+    assert audit["state"] == "partial"
+    assert audit["missing_marks"] == ["005930"]
+    assert audit["cash"]["delta"] == 0
+    assert audit["positions"][0]["basis_pnl"]["delta"] == 0
+    assert audit["equity"] is None
+    assert view["month_audits"]["A"]["state"] == "partial"
+    assert view["month_audits"]["A"]["equity"] is None
 
 
 def test_month_end_market_closure_displays_last_scheduled_reconciled_balance(tmp_path):
@@ -436,6 +470,15 @@ def test_month_end_market_closure_displays_last_scheduled_reconciled_balance(tmp
     assert view["strategies"]["A"]["balance_date"] == "2026-12-30"
     assert view["strategies"]["A"]["total_equity_krw"] == 1_009_900
     assert view["strategies"]["A"]["coverage_complete"] is True
+    assert view["day_audits"]["A"]["reason"] == "market_closed"
+    assert view["month_coverage"][-1]["A"]["status"] == "market_closed"
+    month = view["month_audits"]["A"]
+    assert month["state"] == "matched"
+    assert month["month_ended"] is True
+    assert month["balance_date"] == "2026-12-30"
+    assert month["session_count"] == len(dates)
+    assert month["equity"]["calculated"] == 1_009_900
+    assert view["month_audits"]["B"]["fill_count"] == 0
 
     future = load_paper_ledger_view(ledger_path, date(2026, 12, 31), today=date(2026, 12, 30))
     assert future["strategies"]["A"]["coverage_complete"] is False
@@ -452,6 +495,8 @@ def test_projection_excludes_non_forward_modes(tmp_path, mode):
     assert view["state"] == "excluded"
     assert view["trades"] == []
     assert view["chart"] == []
+    assert view["month_trades"] == []
+    assert view["month_audits"]["A"]["reason"] == "ledger_unavailable"
 
 
 def test_pending_reconciliation_keeps_balance_and_equity_unknown(tmp_path):
@@ -477,6 +522,8 @@ def test_pending_reconciliation_keeps_balance_and_equity_unknown(tmp_path):
     assert view["chart"][0]["A"] is None
     assert view["trades"][0]["status"] == "PENDING"
     assert view["trades"][0]["fill_quantity"] is None
+    assert view["day_audits"]["A"]["reason"] == "PENDING"
+    assert view["month_audits"]["A"]["reason"] == "PENDING"
 
 
 def test_loader_rejects_a_decision_frozen_after_the_session_open(tmp_path):
@@ -497,6 +544,29 @@ def test_unconfigured_and_missing_ledgers_remain_distinct(tmp_path):
     assert load_paper_ledger_view(tmp_path / "not-created.json", today=date(2026, 12, 14))["state"] == "missing"
 
 
+@pytest.mark.parametrize(("state", "label"), [
+    ("unconfigured", "원장 경로 미설정"),
+    ("missing", "원장 파일을 찾지 못함"),
+    ("excluded", "DESK 범위 밖"),
+    ("invalid", "원장 형식 확인 필요"),
+])
+def test_unavailable_export_does_not_show_zero_trade_counts(tmp_path, state, label):
+    ledger_path = None if state == "unconfigured" else tmp_path / "forward.json"
+    if state == "excluded":
+        _write_ledger(ledger_path, _ledger(mode="BACKTEST"))
+    elif state == "invalid":
+        ledger_path.write_text("{", encoding="utf-8")
+    view = load_paper_ledger_view(ledger_path, today=date(2026, 12, 14))
+    assert view["state"] == state
+
+    for scope, scope_label in (("day", "2026-12-14"), ("month", "12월 전체")):
+        html = render_paper_ledger_html(view, scope=scope)
+        assert f'<p>{scope_label} · {label}</p>' in html
+        assert "읽을 수 있는 전향 원장이 없어 거래 건수를 확인할 수 없습니다." in html
+        assert "검산 근거 부족" in html
+        assert "표시 0건 / 저장 0건" not in html
+
+
 def test_verified_session_with_no_decision_keeps_counts_and_equity_unknown(tmp_path):
     ledger_path = tmp_path / "empty.json"
     _write_ledger(ledger_path, _ledger() | {"days": []})
@@ -507,6 +577,8 @@ def test_verified_session_with_no_decision_keeps_counts_and_equity_unknown(tmp_p
     assert view["strategies"]["A"]["entry_count"] is None
     assert view["chart"][0]["A"] is None
     assert view["trades"] == []
+    assert view["month_coverage"][0]["A"] == {"status": "decision_missing", "record_count": None}
+    assert view["month_audits"]["A"]["reason"] == "day_missing"
 
 
 def test_duplicate_trade_id_is_rejected(tmp_path):
@@ -521,12 +593,123 @@ def test_duplicate_trade_id_is_rejected(tmp_path):
     assert view["trades"] == []
 
 
+def test_internal_difference_keeps_producer_reconciliation_and_month_endpoint_separate(tmp_path):
+    ledger = _ledger()
+    first = ledger["days"][0]
+    first["balance"] = {
+        "cash_krw": 899_902, "positions": [_position(9, 100_101, 11_000, "2026-12-14")],
+    }
+    second = _recorded_day(
+        "A", "2026-12-15", "2026-12-14", first_session=False, cash=899_900,
+        positions=[_position(10, 100_100, 11_000, "2026-12-15")],
+    )
+    ledger["days"].append(second)
+    ledger_path = tmp_path / "balance-difference.json"
+    _write_ledger(ledger_path, ledger)
+
+    view = load_paper_ledger_view(ledger_path, date(2026, 12, 14), today=date(2026, 12, 15))
+
+    assert view["state"] == "ready"
+    assert view["strategies"]["A"]["day"]["reconciliation"]["status"] == "RECONCILED"
+    audit = view["day_audits"]["A"]
+    assert audit["state"] == "difference"
+    assert audit["cash"]["delta"] == 2
+    assert audit["positions"][0]["quantity"]["delta"] == -1
+    assert audit["positions"][0]["basis_pnl"]["delta"] == 1
+    assert audit["equity"]["delta"] == 3
+    assert view["month_audits"]["A"]["cash"]["delta"] == 0
+    assert view["month_audits"]["A"]["state"] == "difference"
+    assert view["month_audits"]["A"]["difference_dates"] == ["2026-12-14", "2026-12-15"]
+
+
+def test_missing_prior_balance_blocks_step_without_turning_missing_days_into_zero(tmp_path):
+    ledger = _ledger()
+    ledger["days"] = [
+        _day("B"),
+        _recorded_day(
+            "A", "2026-12-15", "2026-12-14", first_session=False, cash=899_900,
+            positions=[_position(10, 100_100, 11_000, "2026-12-15")],
+        ),
+        _recorded_day(
+            "B", "2026-12-15", "2026-12-14", first_session=False, cash=1_000_000, positions=[],
+        ),
+    ]
+    ledger_path = tmp_path / "missing-opening.json"
+    _write_ledger(ledger_path, ledger)
+
+    view = load_paper_ledger_view(ledger_path, today=date(2026, 12, 15))
+
+    assert view["day_audits"]["A"] == {
+        "state": "unavailable", "reason": "opening_balance_missing", "basis_date": "2026-12-14",
+    }
+    assert view["month_audits"]["A"]["reason"] == "day_missing"
+    assert "cash" not in view["month_audits"]["A"]
+    assert view["month_coverage"][0]["A"] == {"status": "decision_missing", "record_count": None}
+    assert view["month_coverage"][0]["B"] == {"status": "no_trades", "record_count": 0}
+    assert view["day_audits"]["B"]["state"] == "matched"
+    assert view["month_audits"]["B"]["fill_count"] == 0
+    assert "표시 0건 / 저장 0건" in render_paper_ledger_html(view)
+
+    earlier = load_paper_ledger_view(ledger_path, date(2026, 12, 15), today=date(2026, 12, 14))
+    assert earlier["day_audits"]["A"]["reason"] == "future"
+    assert earlier["month_coverage"][1]["B"] == {"status": "future", "record_count": None}
+
+
+def test_month_equity_needs_endpoint_marks_and_calendar_through_cutoff(tmp_path):
+    ledger = _ledger()
+    first = ledger["days"][0]
+    first["balance"]["positions"][0].update(
+        close_price_krw=None, close_observed_at=None, close_source_ref=None,
+    )
+    ledger["days"].append(_recorded_day(
+        "A", "2026-12-15", "2026-12-14", first_session=False, cash=899_900,
+        positions=[_position(10, 100_100, 11_000, "2026-12-15")],
+    ))
+    ledger_path = tmp_path / "calendar-gap.json"
+    _write_ledger(ledger_path, ledger)
+
+    through_last_session = load_paper_ledger_view(ledger_path, today=date(2026, 12, 15))
+    assert through_last_session["month_audits"]["A"]["state"] == "matched"
+    assert through_last_session["month_audits"]["A"]["equity"]["recorded"] == 1_009_900
+    assert through_last_session["strategies"]["A"]["mdd_pct"] is None
+
+    calendar_gap = load_paper_ledger_view(ledger_path, today=date(2026, 12, 16))
+    month = calendar_gap["month_audits"]["A"]
+    assert calendar_gap["day_audits"]["A"]["state"] == "matched"
+    assert month["state"] == "unavailable"
+    assert month["reason"] == "calendar_missing"
+    assert month["basis_date"] == "2026-12-15"
+    assert "equity" not in month
+
+
 def test_get_page_is_read_only_and_loopback_only(tmp_path):
     ledger_path = tmp_path / "forward.json"
-    _write_ledger(ledger_path, _ledger())
+    ledger = _ledger()
+    ledger["calendar_through"] = "2026-12-16"
+    ledger["sessions"].append(_session("2026-12-16", first=False))
+    partial_exit = _trade(
+        identifier="A-PARTIAL-EXIT", side="EXIT", status="PARTIAL", observed_price=11_000,
+        fill_price=11_000, fill_quantity=5, cost=207, realized=4_743, business_date="2026-12-15",
+    )
+    unfilled = _trade(identifier="A-UNFILLED", status="UNFILLED", business_date="2026-12-15")
+    pending = _trade(identifier="A-PENDING", status="PENDING", business_date="2026-12-16")
+    ledger["days"].extend((
+        _recorded_day(
+            "A", "2026-12-15", "2026-12-14", first_session=False, cash=954_693,
+            positions=[_position(5, 50_050, 9_000, "2026-12-15")], trades=[partial_exit, unfilled],
+        ),
+        _recorded_day(
+            "B", "2026-12-15", "2026-12-14", first_session=False, cash=1_000_000, positions=[],
+        ),
+        _recorded_day(
+            "A", "2026-12-16", "2026-12-15", first_session=False, cash=954_693, positions=[],
+            trades=[pending], reconciliation_status="PENDING",
+        ),
+    ))
+    _write_ledger(ledger_path, ledger)
     before = hashlib.sha256(ledger_path.read_bytes()).digest()
     modified_before = ledger_path.stat().st_mtime_ns
-    server = create_paper_ledger_server(ledger_path, port=0, today=date(2026, 12, 14))
+    server = create_paper_ledger_server(ledger_path, port=0, today=date(2026, 12, 16))
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
@@ -552,10 +735,37 @@ def test_get_page_is_read_only_and_loopback_only(tmp_path):
             raise
         assert "quality20-v1" in first.decode("utf-8")
         assert second == first
+        assert "A-PARTIAL-EXIT" not in first.decode("utf-8")
+        month_url = f"{base_url}/paper?date=2026-12-14&scope=month"
+        month_html = request_status(month_url, 200).decode("utf-8")
+        assert "12월 전체 · 표시 6건 / 저장 6건" in month_html
+        for value in ("A-ENTRY", "A-PARTIAL-EXIT", "A-UNFILLED", "A-PENDING", "B-CANCELED", "B-SIGNAL"):
+            assert value in month_html
+        assert "장후 대사 완료 · 무거래" in month_html
+        assert "장전 결정 기록 확인 필요" in month_html
+        assert 'date=2026-12-15&amp;scope=month&amp;strategy=all&amp;status=all#day-A' in month_html
+
+        filtered = request_status(f"{month_url}&strategy=A&status=PARTIAL", 200).decode("utf-8")
+        assert "표시 1건 / 저장 6건" in filtered
+        assert "A-PARTIAL-EXIT" in filtered
+        assert '<option value="PARTIAL" selected>' in filtered
+        for other_id in ("A-ENTRY", "A-PENDING", "A-UNFILLED", "B-CANCELED", "B-SIGNAL"):
+            assert other_id not in filtered
+        assert "필터에 맞는 저장 거래 행이 없습니다." in request_status(
+            f"{month_url}&strategy=B&status=PENDING", 200,
+        ).decode("utf-8")
+        evidence = request_status(f"{base_url}/paper?date=2026-12-15", 200).decode("utf-8")
+        for value in ("quality20-account", "A-2026-12-15", "KRX open receipt 001", "KRX calendar 2026-12-15",
+                      "2026-12-15T08:55:00+09:00", "2026-12-15T16:05:00+09:00", "KRX official close 2026-12-14"):
+            assert value in evidence
+        assert "작성자가 기록한 장후 대사" in evidence
+        assert "저장 원장 검산" in evidence
         post = Request(f"{base_url}/paper", data=b"", method="POST")
         request_status(post, 405)
         request_status(f"{base_url}/operator-review", 404)
-        request_status(f"{base_url}/paper?date=2026-12-13", 400)
+        for query in ("date=2026-12-13", "scope=week", "strategy=C", "status=BAD",
+                      "scope=month&scope=day", "strategy=", "unknown=a"):
+            request_status(f"{base_url}/paper?{query}", 400)
         wrong_host = Request(f"{base_url}/paper", headers={"Host": "example.com"})
         request_status(wrong_host, 403)
         assert hashlib.sha256(ledger_path.read_bytes()).digest() == before

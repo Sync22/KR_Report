@@ -6,6 +6,8 @@ import json
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
+from stock_monitor.paper_ledger_audit import audit_saved_balances
+
 
 PAPER_START = date(2026, 12, 14)
 PAPER_END = date(2026, 12, 31)
@@ -283,8 +285,112 @@ def _strategy_summary(
     }
 
 
+def _saved_trades(days: dict[tuple[date, str], dict], through: date) -> list[dict]:
+    trades = [
+        {**trade, "date": business_date.isoformat(), "strategy": strategy, "day_id": day["id"]}
+        for (business_date, strategy), day in days.items() if business_date <= through
+        for trade in day["trades"]
+    ]
+    return sorted(trades, key=lambda trade: (trade["date"], _timestamp(trade["signal_at"]),
+                                             trade["strategy"], trade["id"]))
+
+
+def _audit_skip(reason: str, basis_date: date | None = None) -> dict:
+    return {"state": "unavailable", "reason": reason, "basis_date": basis_date.isoformat() if basis_date else None}
+
+
+def _session_audit(day: dict | None, opening: dict | None, basis_date: date | None) -> dict:
+    if day is None:
+        return _audit_skip("day_missing")
+    status = day["reconciliation"]["status"]
+    if status != "RECONCILED":
+        return _audit_skip(status)
+    if "INPUT_MISSING" in (day["entry_review"], day["holdings_review"]):
+        return _audit_skip("review_missing")
+    if opening is None:
+        return _audit_skip("opening_balance_missing", basis_date)
+    fills = [trade for trade in day["trades"] if trade["status"] in FILL_STATUSES]
+    return audit_saved_balances(opening, day["balance"], fills) | {
+        "balance_date": day["date"], "basis_date": basis_date.isoformat() if basis_date else None,
+    }
+
+
+def _ledger_audits(
+    strategy: str, account: dict | None, selected: date, today: date, through: date | None,
+    sessions: dict[date, dict], days: dict[tuple[date, str], dict], month_trades: list[dict],
+) -> tuple[dict, dict]:
+    cutoff = min(today, PAPER_END)
+    month = {"as_of": cutoff.isoformat(), "month_ended": today >= PAPER_END}
+    if account is None:
+        unavailable = _audit_skip("ledger_unavailable")
+        return unavailable, month | unavailable
+
+    initial = {"cash_krw": account["initial_cash_krw"], "positions": []}
+    opening, basis_date = initial, None
+    audits = {}
+    for session_date in sessions:
+        if session_date > cutoff:
+            break
+        day = days.get((session_date, strategy))
+        audits[session_date] = _session_audit(day, opening, basis_date)
+        opening = day["balance"] if day else None
+        basis_date = session_date
+
+    if selected in audits:
+        day_audit = audits[selected]
+    elif selected > today:
+        day_audit = _audit_skip("future")
+    elif through is None or selected > through:
+        day_audit = _audit_skip("calendar_missing")
+    else:
+        day_audit = _audit_skip("market_closed")
+
+    if cutoff < PAPER_START:
+        return day_audit, month | _audit_skip("future")
+    if through is None or through < cutoff:
+        return day_audit, month | _audit_skip("calendar_missing", through)
+    if not audits:
+        return day_audit, month | _audit_skip("no_sessions")
+    for session_date, audit in audits.items():
+        if audit["state"] == "unavailable":
+            return day_audit, month | _audit_skip(audit["reason"], session_date)
+
+    last_date = next(reversed(audits))
+    fills = [trade for trade in month_trades if trade["strategy"] == strategy and trade["status"] in FILL_STATUSES]
+    month |= audit_saved_balances(initial, days[last_date, strategy]["balance"], fills)
+    difference_dates = [session.isoformat() for session, audit in audits.items() if audit["state"] == "difference"]
+    if difference_dates:
+        month["state"] = "difference"
+    return day_audit, month | {
+        "balance_date": last_date.isoformat(),
+        "session_count": len(audits),
+        "difference_dates": difference_dates,
+    }
+
+
+def _month_coverage(
+    today: date, through: date | None, sessions: dict[date, dict], days: dict[tuple[date, str], dict],
+) -> list[dict]:
+    coverage = []
+    for offset in range((PAPER_END - PAPER_START).days + 1):
+        business_date = PAPER_START + timedelta(days=offset)
+        row = {"date": business_date.isoformat()}
+        for strategy in STRATEGIES:
+            day = days.get((business_date, strategy)) if business_date <= today else None
+            row[strategy] = {
+                "status": _day_status(
+                    day, has_session=business_date in sessions, covered=through is not None and business_date <= through,
+                    future=business_date > today, equity=_balances(day)[2],
+                ),
+                "record_count": len(day["trades"]) if day is not None else None,
+            }
+        coverage.append(row)
+    return coverage
+
+
 def load_paper_ledger_view(
-    ledger_path: Path | None, selected_date: date | None = None, *, today: date | None = None,
+    ledger_path: Path | None, selected_date: date | None = None, *,
+    today: date | None = None, allow_test: bool = False,
 ) -> dict:
     """Open one export once; no bootstrap, engine imports, storage writes or fallback prices."""
     today = today or datetime.now(KST).date()
@@ -295,7 +401,11 @@ def load_paper_ledger_view(
             with ledger_path.open(encoding="utf-8-sig") as stream:
                 raw = json.load(stream)
             mode = raw["mode"]
-            if mode in ("BACKTEST", "AFTERNOON_TRIAL"):
+            producer = raw.get("_paper_forward_ab")
+            is_fixture = isinstance(producer, dict) and producer.get("environment") == "TEST_FIXTURE"
+            if is_fixture and not allow_test:
+                state, excluded_mode = "excluded", "TEST_FIXTURE"
+            elif mode in ("BACKTEST", "AFTERNOON_TRIAL"):
                 state, excluded_mode = "excluded", mode
             else:
                 if mode != "FORWARD_PAPER" or type(raw["schema_version"]) is not int or raw["schema_version"] != 1:
@@ -332,15 +442,19 @@ def load_paper_ledger_view(
         key: _strategy_summary(accounts.get(key), key, selected, today, through, sessions, days, chart)
         for key in STRATEGIES
     }
-    trades = [
-        {**trade, "date": selected.isoformat(), "strategy": key}
-        for key, summary in strategies.items() if summary["day"] is not None for trade in summary["day"]["trades"]
-    ]
-    trades.sort(key=lambda trade: (_timestamp(trade["signal_at"]), trade["strategy"], trade["id"]))
+    month_trades = _saved_trades(days, today)
+    trades = [trade for trade in month_trades if trade["date"] == selected.isoformat()]
+    day_audits, month_audits = {}, {}
+    for strategy in STRATEGIES:
+        day_audits[strategy], month_audits[strategy] = _ledger_audits(
+            strategy, accounts.get(strategy), selected, today, through, sessions, days, month_trades,
+        )
     return {
         "state": state, "excluded_mode": excluded_mode, "selected_date": selected.isoformat(),
         "capital_model": "independent" if accounts else None,
         "calendar_through": through.isoformat() if through is not None else None,
         "selected_session": sessions.get(selected), "sessions": list(sessions.values()),
         "chart": chart, "strategies": strategies, "trades": trades,
+        "month_trades": month_trades, "month_coverage": _month_coverage(today, through, sessions, days),
+        "day_audits": day_audits, "month_audits": month_audits,
     }
