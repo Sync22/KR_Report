@@ -145,7 +145,7 @@ The monthly check covers elapsed sessions up to December 31, independent of the 
 
 ### December 14 observation prerequisites
 
-The checked December 11 KOSPI and KOSDAQ receipts show HTTP 200 with zero rows. Before the first valid observation, verify prior-session market archives, 21-bar inputs, the exchange calendar and open time, durable pre-open freezes, after-close reconciliation, and deduplication in an isolated DESK run. The viewer is read-only and may run while evidence is unavailable. Keep synthetic V1 fixtures isolated from its default listener.
+The December 11 evening receipts showed HTTP 200 with zero rows. On December 13 DESK archived the official December 11 KOSPI and KOSDAQ responses with 934 and 1,836 rows respectively. Both 21-session windows passed the source check. The next morning still requires live, dated eligibility evidence and a durable freeze before the verified opening time. Keep synthetic V1 fixtures isolated from the default listener.
 
 The DESK December schedule uses 08:45 and 15:45 KST on the twelve configured sessions from December 14 through 30. Verify both the persisted next execution times and every occurrence converted to KST. Keep the separate APR collector paused. The runner uses this checkout's source and a dedicated state directory outside the repository. The eligibility step records dated KIND evidence before the open. An unresolved check remains missing, and a blocked candidate cannot enter the eligible pool.
 
@@ -170,7 +170,7 @@ For the December 11 source files only, run the following from the approved DESK 
 & $python -X utf8 -B scripts/lab/run_paper_1214.py recover-basis --settings $settings --collect
 ```
 
-The independent DESK watchdog checks the morning and after-close receipts at 09:05 and 16:00 KST. Use the local Telegram configuration outside Git. Only an alert with explicit sending enabled may contact Telegram. Waiting for official closing prices is an expected after-close result. Inspect the affected A/B arm when a decision is partial or its inputs are missing.
+The independent DESK Windows tasks run `scripts/lab/paper_watchdog.py` at 09:05 and 16:00 KST under the signed-in operator. They pass `--settings`, `--telegram-env` and `--send`. Keep `STOCK_MONITOR_TELEGRAM_BOT_TOKEN` and `STOCK_MONITOR_TELEGRAM_CHAT_ID` in the operator's private `telegram.env` beside the settings. Only an alert can trigger delivery. Check the dated records under `paper-watchdog/` for missing credentials or ambiguous sends. Waiting for official closing prices is expected. A partial or missing review retains the affected arm's status on repeat.
 
 The December 11 evening receipts are kept separately from the December 14 morning attempt keyed by actual run day, market, and basis date. KRX public service documentation confirms historical daily coverage for both endpoints. The retained receipts and public documentation do not establish a publication cutoff or a reason for the December 11 empty response. The cycle leaves missing prices pending at the end of the session and accepts an official delayed archive for an already frozen decision. A missing session produces a gap in the ledger, with no retroactive freeze.
 
