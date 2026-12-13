@@ -90,7 +90,7 @@ Next.js 16.4.5 declares Node `>=20.9.0`, but this app opens SQLite with `node:sq
 
 The Next.js web-view under `web/` replaced the Python web-view listener on `127.0.0.1:8780` on 2026-10-20. The existing tunnel target is unchanged. Python collection, SQLite writes, scheduler jobs, Telegram, `admin-gui`, and `operator-review` remain on their existing paths. All public GET route handlers run directly in Next. Stored projections use Node `node:sqlite` with `readOnly` and `query_only`; bounded Naver/Toss references use fixed endpoints and server-derived symbols. The daily API's optional Naver market-top query runs only when the stored same-date eligibility permits it. The rotation API uses exact-date Toss ETF rows; `/assets/cycle.jpg` serves only the fixed project image. The startup script passes the resolved DB, calendar, rotation-coordinate path, and eligible Toss settings to the Next server process only; secrets are not placed in browser code, command-line arguments, API responses, or logs. Next has no access-code or login routes by design. The 2026-10-20 cutover used build `MRZVh9lSv3ga1TRq2_7js`; external provider smoke was not run because the public hostname was unavailable in this workspace.
 
-The developer-PC notes from the 2026-10-12 preview used Node `v24.15.0` and npm `11.13.0`; this is not verification of the N100 runtime. Recheck the installed runtime after the move. From the project root `C:\Users\MING\Codex\02.Stock_Moniter` in PowerShell:
+The developer-PC notes from the 2026-10-12 preview used Node `v24.15.0` and npm `11.13.0`; this is not verification of the N100 runtime. Recheck the installed runtime after the move. From the project root `<OPERATIONS_PROJECT_ROOT>` in PowerShell:
 
 ```powershell
 Push-Location .\web
@@ -119,7 +119,7 @@ Use this as the first-check reference for every new Next V1 session on the Opera
 #### Operations-PC Initial Check Prompt
 
 ```text
-Work only in C:\Users\MING\Codex\02.Stock_Moniter on the Intel N100 Windows Operations PC.
+Work only in <OPERATIONS_PROJECT_ROOT> on the Intel N100 Windows Operations PC.
 
 Before testing, read AGENTS.md, docs/codex/documentation-index.md,
 docs/codex/operating-guide.md, docs/codex/surface-guide.md,
@@ -149,7 +149,7 @@ observations separate from acceptance.
 #### Post-sync Chart Lab and Telegram Test Prompt
 
 ```text
-Work only in C:\Users\MING\Codex\02.Stock_Moniter on the Intel N100 Windows Operations PC.
+Work only in <OPERATIONS_PROJECT_ROOT> on the Intel N100 Windows Operations PC.
 
 This is a post-sync test of the latest origin/main source. First read AGENTS.md,
 docs/codex/documentation-index.md, docs/codex/operating-guide.md,
