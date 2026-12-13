@@ -1,0 +1,18 @@
+{
+  "schema_version": 1,
+  "state_dir": "REPLACE_WITH_EXTERNAL_PAPER_STATE_DIRECTORY",
+  "history_archive": "REPLACE_WITH_EXISTING_KRX_RESEARCH_ARCHIVE_DIRECTORY",
+  "krx_config_root": "REPLACE_WITH_APPROVED_KRX_CONFIGURATION_DIRECTORY",
+  "apr_automation": "REPLACE_WITH_APPROVED_APR_AUTOMATION_TOML",
+  "apr_attempt_archive": "REPLACE_WITH_APR_ATTEMPT_DIRECTORY",
+  "market_approvals": { "KOSPI": "", "KOSDAQ": "" },
+  "calendar": {
+    "from": "REPLACE_WITH_FIRST_VERIFIED_CALENDAR_DATE",
+    "through": "REPLACE_WITH_LAST_VERIFIED_CALENDAR_DATE",
+    "reference": "REPLACE_WITH_VERIFIABLE_EXCHANGE_CALENDAR_SOURCE",
+    "sessions": [
+      {"date": "REPLACE_WITH_ISO_SESSION_DATE", "open_at": "REPLACE_WITH_OFFSET_AWARE_OPEN_TIME", "close_at": "REPLACE_WITH_OFFSET_AWARE_CLOSE_TIME"}
+    ],
+    "closed_dates": ["REPLACE_WITH_ISO_CLOSED_DATE"]
+  }
+}
