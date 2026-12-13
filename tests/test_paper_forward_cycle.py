@@ -135,6 +135,54 @@ def test_preopen_cutoff_and_holiday_do_not_create_state(tmp_path):
     assert not state.exists()
 
 
+def test_recover_december_11_only_archives_source_and_never_invokes_ledger(tmp_path):
+    research = tmp_path / "research"
+    research.mkdir()
+    settings, state, _ = _settings(tmp_path, Tape(research))
+    apr = tmp_path / "apr.toml"
+    apr.write_text(apr.read_text().replace("ACTIVE", "PAUSED"))
+    for path in (research / "archive").glob("*_2026-12-11.json.gz"):
+        path.unlink()
+    calls = []
+
+    def capture(**kwargs):
+        calls.append((kwargs["market"], str(kwargs["run_day"]), str(kwargs["basis_day"])))
+        assert kwargs["recover_basis"] is True
+        return {"status": "NO_ROWS", "market": kwargs["market"], "requests": 1,
+                "response_body_evidence": {"body": "must stay in the private receipt"}}
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("an archive-only recovery cannot settle, freeze or query KIND")
+
+    options = dict(clock=_clock("2026-12-13", "18:10"), capture=capture, writer=forbidden,
+                   collect_notices=forbidden, load_credentials=lambda _: ("https://data-dbg.krx.co.kr", "test", 5))
+    with pytest.raises(ValueError, match="collect"):
+        run_cycle("recover-basis", settings, **options)
+    result = run_cycle("recover-basis", settings, collect=True, **options)
+    assert result["status"] == "INPUT_MISSING"
+    assert calls == [(market, "2026-12-13", "2026-12-11") for market in MARKETS]
+    assert "response_body_evidence" not in json.dumps(result)
+    assert not (state / "forward.json").exists() and not (state / "evidence").exists()
+    assert not (state / "runs").exists()
+
+
+def test_recovery_rechecks_saved_basis_without_overwriting_invalid_data(tmp_path, monkeypatch):
+    research = tmp_path / "research"
+    research.mkdir()
+    settings, state, _ = _settings(tmp_path, Tape(research))
+    monkeypatch.setattr(paper_forward_source, "_MINIMUM_MARKET_ROWS", 1)
+    args = dict(collect=True, clock=_clock("2026-12-13", "18:10"),
+                load_credentials=lambda _: pytest.fail("unexpected KRX call"))
+    assert run_cycle("recover-basis", settings, **args)["status"] == "BASIS_ARCHIVED"
+    saved = state / "archive" / "stock-kosdaq-daily_2026-12-11.json.gz"
+    saved.write_bytes(b"invalid")
+    result = run_cycle("recover-basis", settings, **args)
+    assert result["status"] == "INPUT_MISSING"
+    assert result["invalid_markets"] == ["KOSDAQ"]
+    assert saved.read_bytes() == b"invalid"
+    assert not (state / "forward.json").exists()
+
+
 def test_only_two_previous_session_calls_are_planned_when_scope_and_ownership_are_clear(tmp_path):
     research = tmp_path / "research"
     research.mkdir()
@@ -429,6 +477,7 @@ def test_kosdaq_unresolved_is_visible_while_first_session_b_has_complete_inputs(
     result = run_cycle("morning", settings, collect=True, clock=_clock(FIRST, "08:45"),
                        collect_notices=loader, writer=_fixture_writer(monkeypatch))
     assert result["freeze"]["input_missing"] == ["A"]
+    assert result["status"] == "FROZEN_PARTIAL"
     evidence = json.loads((state / "evidence" / f"{FIRST}.json").read_bytes())
     assert evidence["unresolved"] == {kosdaq["ISU_CD"]: "KIND_NOTICE_EFFECTIVE_DAY_UNVERIFIED"}
     rows = {row["strategy"]: row for row in json.loads((state / "forward.json").read_bytes())["days"]}

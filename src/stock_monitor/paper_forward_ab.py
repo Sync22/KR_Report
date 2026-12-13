@@ -40,6 +40,14 @@ PRODUCER_NAME = "quality20-v1-weekly-rev5-v1"
 INITIAL_CASH_KRW = 10_000_000
 _ENTRY_STATUSES = {"REVIEWED", "INPUT_MISSING", "NOT_SCHEDULED"}
 _METADATA_KEY = "_paper_forward_ab"
+_TRADE_RESULT_FIELDS = {
+    "observed_price_krw", "observed_at", "observed_source_ref", "fill_price_krw",
+    "fill_quantity", "status", "cost_krw", "slippage_krw", "realized_pnl_krw",
+}
+
+
+class _ForwardLedgerIntegrityError(ValueError):
+    pass
 
 
 def _require(condition: bool, message: str) -> None:
@@ -78,6 +86,90 @@ def _strategy_day(book: dict, strategy: str, business_date: str) -> dict | None:
         ),
         None,
     )
+
+
+def _validate_frozen_orders(day: dict) -> None:
+    frozen_orders, trades = day.get("frozen_orders"), day.get("trades")
+    if not isinstance(frozen_orders, list) or not isinstance(trades, list) or len(frozen_orders) != len(trades):
+        raise _ForwardLedgerIntegrityError(
+            f"{day.get('strategy')} trades do not match its frozen order count"
+        )
+    by_id = {}
+    for order in frozen_orders:
+        order_id = order.get("id") if isinstance(order, dict) else None
+        if not isinstance(order_id, str) or order_id in by_id:
+            raise _ForwardLedgerIntegrityError(f"{day.get('strategy')} has an invalid frozen order identity")
+        by_id[order_id] = order
+    seen = set()
+    for trade in trades:
+        trade_id = trade.get("id") if isinstance(trade, dict) else None
+        order = by_id.get(trade_id)
+        if order is None or trade_id in seen:
+            raise _ForwardLedgerIntegrityError(f"{day.get('strategy')} trade differs from its frozen order")
+        order_fields = set(order) - _TRADE_RESULT_FIELDS
+        trade_fields = set(trade) - _TRADE_RESULT_FIELDS
+        if trade_fields != order_fields or any(trade[field] != order[field] for field in order_fields):
+            raise _ForwardLedgerIntegrityError(f"{day.get('strategy')} trade differs from its frozen order")
+        seen.add(trade_id)
+    if seen != set(by_id):
+        raise _ForwardLedgerIntegrityError(f"{day.get('strategy')} trades do not match its frozen orders")
+
+
+def _opening_state(balance: dict) -> tuple[int, dict]:
+    if not isinstance(balance, dict) or type(balance.get("cash_krw")) is not int:
+        raise _ForwardLedgerIntegrityError("opening balance has invalid cash")
+    positions = balance.get("positions")
+    if not isinstance(positions, list):
+        raise _ForwardLedgerIntegrityError("opening balance has invalid positions")
+    state = {}
+    for position in positions:
+        code = position.get("stock_code") if isinstance(position, dict) else None
+        if not isinstance(code, str) or code in state:
+            raise _ForwardLedgerIntegrityError("opening balance has an invalid position identity")
+        required = {"quantity", "cost_basis_krw", "entry_date"}
+        if not required.issubset(position):
+            raise _ForwardLedgerIntegrityError("opening balance has incomplete position continuity fields")
+        state[code] = {field: position[field] for field in ("quantity", "cost_basis_krw", "entry_date")}
+    return balance["cash_krw"], state
+
+
+def _validate_strategy_day(day: dict, previous: dict | None) -> None:
+    strategy = day["strategy"]
+    _validate_frozen_orders(day)
+    actual = _opening_state(day.get("opening_balance"))
+    if previous is None:
+        expected = INITIAL_CASH_KRW, {}
+    else:
+        if previous["reconciliation"]["status"] != "RECONCILED" or previous["balance"] is None:
+            raise _ForwardLedgerIntegrityError(
+                f"{strategy} opening balance follows an unconfirmed prior balance on {previous['date']}"
+            )
+        expected = _opening_state(previous["balance"])
+    if actual != expected:
+        basis = "initial capital" if previous is None else f"confirmed balance on {previous['date']}"
+        raise _ForwardLedgerIntegrityError(
+            f"{strategy} opening balance on {day['date']} differs from {basis}"
+        )
+
+
+def _validate_strategy_history(book: dict, strategy: str) -> None:
+    days = sorted(
+        (day for day in book["days"] if day["strategy"] == strategy),
+        key=lambda day: day["date"],
+    )
+    previous = None
+    for day in days:
+        _validate_strategy_day(day, previous)
+        previous = day
+
+
+def _input_missing_strategies(book: dict, business_date: str) -> list[str]:
+    missing = []
+    for strategy in STRATEGIES:
+        day = _strategy_day(book, strategy, business_date)
+        if day is not None and "INPUT_MISSING" in (day["entry_review"], day["holdings_review"]):
+            missing.append(strategy)
+    return missing
 
 
 def _account_id(strategy: str) -> str:
@@ -135,6 +227,10 @@ def _load_book(path: Path, *, test: bool) -> dict:
     view = load_paper_ledger_view(path, allow_test=test)
     if view["state"] != "ready":
         raise ValueError(f"existing forward ledger is not valid V1 JSON: {view['state']}")
+    for strategy in STRATEGIES:
+        if book["accounts"][strategy]["initial_cash_krw"] != INITIAL_CASH_KRW:
+            raise _ForwardLedgerIntegrityError(f"{strategy} initial cash differs from the frozen paper contract")
+        _validate_strategy_history(book, strategy)
     return book
 
 
@@ -445,11 +541,17 @@ def _freeze(book: dict, source: dict, now: datetime) -> dict:
             blocked[strategy] = str(exc)
 
     if not appended:
-        existing_count = sum(
-            _strategy_day(book, strategy, business_date.isoformat()) is not None for strategy in STRATEGIES
-        )
+        existing_count = sum(_strategy_day(book, strategy, business_date.isoformat()) is not None for strategy in STRATEGIES)
+        input_missing = _input_missing_strategies(book, business_date.isoformat())
         if existing_count == len(STRATEGIES):
-            return {"status": "ALREADY_FROZEN", "date": business_date.isoformat(), "new_decisions": 0}
+            status = (
+                "INPUT_MISSING" if len(input_missing) == len(STRATEGIES)
+                else "FROZEN_PARTIAL" if input_missing else "ALREADY_FROZEN"
+            )
+            return {
+                "status": status, "date": business_date.isoformat(), "new_decisions": 0,
+                "input_missing": input_missing,
+            }
         if existing_count == 0:
             raise ValueError(f"neither account can be frozen: {blocked}")
         return {
@@ -457,18 +559,24 @@ def _freeze(book: dict, source: dict, now: datetime) -> dict:
             "date": business_date.isoformat(),
             "new_decisions": 0,
             "blocked_strategies": blocked,
+            "input_missing": input_missing,
         }
     book["days"].extend(appended)
     book["days"].sort(key=lambda day: (day["date"], day["strategy"]))
+    input_missing = _input_missing_strategies(book, business_date.isoformat())
+    existing_count = sum(_strategy_day(book, strategy, business_date.isoformat()) is not None for strategy in STRATEGIES)
+    status = (
+        "INPUT_MISSING" if existing_count == len(STRATEGIES) and len(input_missing) == len(STRATEGIES)
+        else "FROZEN_PARTIAL" if blocked or input_missing or existing_count < len(STRATEGIES)
+        else "FROZEN"
+    )
     return {
-        "status": "FROZEN_PARTIAL" if blocked else "FROZEN",
+        "status": status,
         "date": business_date.isoformat(),
         "new_decisions": len(appended),
         "orders": sum(len(day["trades"]) for day in appended),
         "blocked_strategies": blocked,
-        "input_missing": [day["strategy"] for day in appended if "INPUT_MISSING" in (
-            day["entry_review"], day["holdings_review"],
-        )],
+        "input_missing": input_missing,
     }
 
 
@@ -591,6 +699,15 @@ def _end_balance(strategy: str, day: dict, trades: list[dict], observations: dic
 
 
 def _settle_strategy(book: dict, strategy: str, day: dict, source: dict, now: datetime) -> dict:
+    previous = max(
+        (
+            row for row in book["days"]
+            if row["strategy"] == strategy and row["date"] < day["date"]
+        ),
+        key=lambda row: row["date"],
+        default=None,
+    )
+    _validate_strategy_day(day, previous)
     if day["reconciliation"]["status"] == "RECONCILED":
         return {"status": "ALREADY_SETTLED", "date": day["date"], "strategy": strategy}
     session = _viewer_session(book, day["date"])
@@ -738,7 +855,7 @@ def run_forward(
 
         if phase == "freeze":
             frozen = _freeze(book, source, now)
-            if frozen["status"] == "ALREADY_FROZEN":
+            if frozen["new_decisions"] == 0:
                 return frozen
             open_at = _timestamp(_viewer_session(book, business_date.isoformat())["open_at"])
 
@@ -762,6 +879,8 @@ def run_forward(
                 continue
             try:
                 result = _settle_strategy(book, strategy, day, source, now)
+            except _ForwardLedgerIntegrityError:
+                raise
             except (KeyError, TypeError, ValueError) as exc:
                 markets = _required_markets(strategy)
                 refs = _source_refs(source, markets & source["available_markets"])

@@ -231,3 +231,59 @@ def test_invalid_existing_archive_is_preserved_without_network_or_overwrite(tmp_
         capture_previous_market(**(args | {"open_request": lambda *_a, **_k: pytest.fail("invalid archive was refetched")}))
 
     assert path.read_bytes() == before
+
+
+def test_archive_only_recovery_preserves_real_clock_and_one_attempt_per_day(tmp_path):
+    actual = datetime(2026, 12, 13, 18, 20, tzinfo=KST)
+    args = _capture_args(tmp_path) | {
+        "run_day": actual.date(), "clock": lambda: actual, "recover_basis": True,
+        "open_request": lambda *_a, **_k: FakeResponse(json.dumps({"OutBlock_1": _rows()}).encode()),
+    }
+    with pytest.raises(ValueError, match="December 11"):
+        capture_previous_market(**(args | {"basis_day": date(2026, 12, 10)}))
+    result = capture_previous_market(**args)
+    assert result["requested_at"] == actual.isoformat() == result["received_at"]
+    assert result["status"] == "CAPTURED"
+    assert result["business_date"] == "2026-12-11"
+    assert capture_previous_market(**args)["requests"] == 0
+
+
+def test_truncated_roster_never_becomes_an_official_archive(tmp_path):
+    args = _capture_args(tmp_path)
+    prior = date(2026, 12, 10)
+    args["archive_dir"].mkdir()
+    previous_file = args["archive_dir"] / "stock-kospi-daily_2026-12-10.json.gz"
+    previous_rows = [row | {"BAS_DD": "20261210"} for row in _rows(count=935)]
+    with gzip_open(previous_file, "wt", encoding="utf-8") as stream:
+        json.dump({"endpoint": "stock-kospi-daily", "business_date": prior.isoformat(),
+                   "requested_at": "2026-12-11T08:45:00+09:00", "received_at": "2026-12-11T08:45:01+09:00",
+                   "status": 200, "row_count": len(previous_rows), "rows": previous_rows}, stream)
+    result = capture_previous_market(**args, previous_day=prior, open_request=lambda *_a, **_k:
+                                     FakeResponse(json.dumps({"OutBlock_1": _rows()}).encode()))
+    assert result["status"] == "INCOMPLETE_MARKET_ROWS"
+    assert not (args["archive_dir"] / "stock-kospi-daily_2026-12-11.json.gz").exists()
+    assert Path(result["receipt_path"]).is_file()
+
+
+def test_final_settlement_uses_the_verified_later_open(tmp_path):
+    actual = datetime(2027, 1, 4, 8, 45, tzinfo=KST)
+    args = _capture_args(tmp_path) | {
+        "run_day": actual.date(), "basis_day": date(2026, 12, 30),
+        "opens_at": actual.replace(hour=10, minute=0), "clock": lambda: actual,
+        "open_request": lambda *_a, **_k: FakeResponse(b'{"OutBlock_1":[]}'),
+    }
+    assert capture_previous_market(**args)["status"] == "NO_ROWS"
+
+
+def test_unreadable_prior_does_not_destroy_a_valid_new_response(tmp_path):
+    args = _capture_args(tmp_path)
+    args["archive_dir"].mkdir()
+    prior_file = args["archive_dir"] / "stock-kospi-daily_2026-12-10.json.gz"
+    prior_file.write_bytes(b"broken prior")
+    result = capture_previous_market(
+        **args, previous_day=date(2026, 12, 10),
+        open_request=lambda *_a, **_k: FakeResponse(json.dumps({"OutBlock_1": _rows()}).encode()),
+    )
+    assert result["status"] == "CAPTURED"
+    assert result["response_metadata"]["roster_check"] == "PRIOR_UNAVAILABLE"
+    assert prior_file.read_bytes() == b"broken prior"

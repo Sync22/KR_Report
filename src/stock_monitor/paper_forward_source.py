@@ -15,11 +15,24 @@ MARKETS = ("KOSPI", "KOSDAQ")
 _BAR_FIELDS = ("TDD_OPNPRC", "TDD_HGPRC", "TDD_LWPRC", "TDD_CLSPRC", "ACC_TRDVOL", "ACC_TRDVAL")
 # The archived research admitted only complete market rosters with more than 800 rows.
 _MINIMUM_MARKET_ROWS = 801
+_MINIMUM_ROSTER_MISSING = 100
+_MINIMUM_ROSTER_DECLINE_PERCENT = 10
 
 
 def _require(condition: bool, message: str) -> None:
     if not condition:
         raise ValueError(message)
+
+
+def validate_market_roster(previous_codes: set[str], current_codes: set[str]) -> None:
+    """Reject an abnormal one-day loss from a comparable market roster."""
+    missing = len(previous_codes - current_codes)
+    if (
+        missing >= _MINIMUM_ROSTER_MISSING
+        and missing * 100 >= len(previous_codes) * _MINIMUM_ROSTER_DECLINE_PERCENT
+    ):
+        shared = len(previous_codes) - missing
+        raise ValueError(f"market roster overlap {shared}/{len(previous_codes)}; {missing} prior codes missing")
 
 
 def _amount(value: str | int) -> int:
@@ -94,6 +107,12 @@ def _archived_day(
         )
         verified_rows[code] = row
     return verified_rows, received.isoformat(), f"{path.name} sha256:{digest}"
+
+
+def archived_market_codes(archive_dir: Path, market: str, session: dict, now: datetime) -> set[str]:
+    """Return validated stock codes from a complete archived market response."""
+    rows, _, _ = _archived_day(archive_dir, market, session, now, _MINIMUM_MARKET_ROWS)
+    return set(rows)
 
 
 def _ohlc(row: dict) -> tuple[int, int, int, int] | None:
@@ -205,6 +224,13 @@ def _load_forward_input(input_path: Path, archive_dir: Path, phase: str, now: da
             rows, received, ref = _archived_day(
                 archive_dir, market, basis_session, now, minimum_rows, attestation["archive_sha256"],
             )
+            if not test and phase == "settle":
+                try:
+                    prior_codes = archived_market_codes(archive_dir, market, previous, now)
+                except (KeyError, OSError, TypeError, ValueError):
+                    pass
+                else:
+                    validate_market_roster(prior_codes, set(rows))
         except (KeyError, OSError, TypeError, ValueError) as exc:
             errors[market] = str(exc)
             continue
@@ -225,6 +251,19 @@ def _load_forward_input(input_path: Path, archive_dir: Path, phase: str, now: da
         try:
             lookback = [_archived_day(archive_dir, market, older, now, minimum_rows)
                         for older in sessions[index - 21:index - 1]]
+            if not test:
+                if index > 21:
+                    try:
+                        first_prior_codes = archived_market_codes(
+                            archive_dir, market, sessions[index - 22], now,
+                        )
+                    except (KeyError, OSError, TypeError, ValueError):
+                        pass
+                    else:
+                        validate_market_roster(first_prior_codes, set(lookback[0][0]))
+                roster_history = [older_rows for older_rows, _, _ in lookback] + [rows]
+                for prior_rows, current_rows in zip(roster_history, roster_history[1:]):
+                    validate_market_roster(set(prior_rows), set(current_rows))
         except (KeyError, OSError, TypeError, ValueError) as exc:
             errors[market] = str(exc)
             continue

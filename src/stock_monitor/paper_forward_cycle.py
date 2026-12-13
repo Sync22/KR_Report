@@ -16,8 +16,10 @@ from stock_monitor.file_lock import exclusive_file_lock
 from stock_monitor.paper_forward_ab import run_forward
 from stock_monitor.paper_forward_capture import capture_previous_market
 from stock_monitor.paper_forward_notices import collect_candidate_notices
-from stock_monitor.paper_forward_source import MARKETS, _calendar, eligibility_pool, load_forward_input
-from stock_monitor.paper_ledger import KST, PAPER_END, PAPER_START, _date, _timestamp
+from stock_monitor.paper_forward_source import (
+    MARKETS, _calendar, archived_market_codes, eligibility_pool, load_forward_input, validate_market_roster,
+)
+from stock_monitor.paper_ledger import FIRST_BASIS_DATE, KST, PAPER_END, PAPER_START, _date, _timestamp
 
 
 CAPTURE_START = time(8, 45)
@@ -318,7 +320,8 @@ def _settle_saved(settings: dict, state: Path, before: str, clock, writer) -> li
     return [_forward_phase(settings, state, day, day, "settle", clock, writer) for day in unsettled]
 
 
-def _collect(settings: dict, state: Path, session: dict, basis: str, clock, capture, load_credentials) -> list[dict]:
+def _collect(settings: dict, state: Path, session: dict, basis: str, clock, capture, load_credentials,
+             *, recover_basis: bool = False) -> list[dict]:
     archive = state / "archive"
     needed = [market for market in MARKETS if not _archive_file(archive, market, basis).is_file()]
     if not needed:
@@ -336,13 +339,18 @@ def _collect(settings: dict, state: Path, session: dict, basis: str, clock, capt
     if not needed:
         return results
     base_url, auth_key, timeout = load_credentials(settings)
+    previous_day = max(_date(item["date"]) for item in settings["calendar"]["sessions"] if item["date"] < basis)
     for market in needed:
         result = capture(
             market=market, run_day=_date(session["date"]), basis_day=_date(basis),
-            opens_at=_timestamp(session["open_at"]), archive_dir=archive, attempts_dir=state / "attempts",
+            opens_at=None if recover_basis else _timestamp(session["open_at"]),
+            previous_day=previous_day, recover_basis=recover_basis,
+            archive_dir=archive, attempts_dir=state / "attempts",
             auth_key=auth_key, base_url=base_url, timeout_seconds=timeout, clock=clock,
         )
-        results.append(result)
+        # The full provider response stays in its private, immutable receipt.
+        results.append({key: value for key, value in result.items()
+                        if key not in {"response_body_evidence", "response_metadata"}})
     return results
 
 
@@ -353,13 +361,40 @@ def run_cycle(phase: str, settings_path: Path, *, collect: bool = False,
     settings = _read_object(settings_path)
     if settings.get("schema_version") != 1:
         raise ValueError("expected Paper morning settings schema_version 1")
-    if collect and phase not in {"morning", "final-settle"}:
+    if collect and phase not in {"morning", "final-settle", "recover-basis"}:
         raise ValueError("provider capture is allowed only in the verified morning window")
     state = Path(settings["state_dir"]).resolve()
     history = Path(settings["history_archive"]).resolve()
     if state == history or state in history.parents or history in state.parents:
         raise ValueError("Paper cycle state must be separate from the historical market archive")
     now = _now(clock)
+    if phase == "recover-basis":
+        if not collect:
+            raise ValueError("archive-only recovery requires --collect")
+        if now.date() <= FIRST_BASIS_DATE or now.date() == PAPER_START:
+            return {"status": "OUTSIDE_BASIS_RECOVERY_WINDOW", "date": now.date().isoformat()}
+        _, sessions, target = _calendar(settings["calendar"], PAPER_START.isoformat())
+        basis = FIRST_BASIS_DATE.isoformat()
+        with exclusive_file_lock(state / "cycle.lock"):
+            _seed_prior_archive(settings, state, sessions, target)
+            captures = _collect(settings, state, {"date": now.date().isoformat()}, basis, clock,
+                                capture, load_credentials, recover_basis=True)
+            missing, invalid = [], []
+            for market in MARKETS:
+                archive = state / "archive"
+                if not _archive_file(archive, market, basis).is_file():
+                    missing.append(market)
+                    continue
+                try:
+                    codes = archived_market_codes(archive, market, sessions[target - 1], _now(clock))
+                    previous = sessions[target - 2]
+                    if _archive_file(archive, market, previous["date"]).is_file():
+                        validate_market_roster(archived_market_codes(archive, market, previous, _now(clock)), codes)
+                except (KeyError, OSError, TypeError, ValueError, EOFError):
+                    invalid.append(market)
+            return {"date": now.date().isoformat(), "basis_day": basis, "captures": captures,
+                    "missing_markets": missing, "invalid_markets": invalid,
+                    "status": "INPUT_MISSING" if missing or invalid else "BASIS_ARCHIVED"}
     if phase == "status":
         december = [row["date"] for row in settings["calendar"]["sessions"]
                     if PAPER_START <= _date(row["date"]) <= date(2026, 12, 30)]

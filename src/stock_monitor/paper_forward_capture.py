@@ -15,6 +15,8 @@ from urllib.parse import urlsplit
 
 from stock_monitor.fetch.krx_api import KrxEndpoint, resolve_krx_endpoints
 from stock_monitor.file_lock import exclusive_file_lock
+from stock_monitor.paper_forward_source import validate_market_roster
+from stock_monitor.paper_ledger import FIRST_BASIS_DATE, PAPER_START
 
 
 KST = timezone(timedelta(hours=9))
@@ -230,12 +232,14 @@ def capture_previous_market(
     market: str,
     run_day: date,
     basis_day: date,
-    opens_at: datetime,
+    opens_at: datetime | None,
     archive_dir: Path,
     attempts_dir: Path,
     auth_key: str,
     base_url: str = "https://data-dbg.krx.co.kr",
     timeout_seconds: float = 15.0,
+    previous_day: date | None = None,
+    recover_basis: bool = False,
     clock: Callable[[], datetime] = lambda: datetime.now(KST),
     open_request=None,
 ) -> dict:
@@ -250,9 +254,16 @@ def capture_previous_market(
     if type(timeout_seconds) not in (int, float) or not 1 <= timeout_seconds <= 60:
         raise ValueError("KRX request timeout must be between 1 and 60 seconds")
     origin = _official_origin(base_url)
-    open_time = _aware(opens_at, label="official open")
-    if open_time.date() != run_day or open_time.time() != time(9, 0):
-        raise ValueError("official KRX regular-session open at 09:00 KST is required")
+    open_time = None
+    if recover_basis:
+        if basis_day != FIRST_BASIS_DATE:
+            raise ValueError("archive recovery is limited to the December 11 basis")
+        if run_day == PAPER_START:
+            raise ValueError("use the scheduled morning capture on the first session")
+    else:
+        open_time = _aware(opens_at, label="official open")
+        if open_time.date() != run_day or open_time.time() <= CAPTURE_START:
+            raise ValueError("verified KRX opening time must follow the capture start on the run day")
 
     archives = Path(archive_dir).expanduser().absolute()
     attempts = Path(attempts_dir).expanduser().absolute()
@@ -265,7 +276,7 @@ def capture_previous_market(
 
     with exclusive_file_lock(attempt_path.with_suffix(".lock")):
         current = _aware(clock(), label="local capture clock")
-        if current.date() != run_day or current.time() < CAPTURE_START or current >= open_time:
+        if current.date() != run_day or (open_time is not None and not CAPTURE_START <= current.time() < open_time.time()):
             raise ValueError("a new KRX capture is allowed only from 08:45 KST through the verified pre-open window")
 
         if archive_path.exists():
@@ -340,6 +351,21 @@ def capture_previous_market(
             exception_type = type(exc).__name__
             received_at = _aware(clock(), label="local capture clock").isoformat()
 
+        if rows is not None and previous_day:
+            previous_path = archives / f"{endpoint.key}_{previous_day.isoformat()}.json.gz"
+            try:
+                previous = _valid_archive(previous_path, endpoint, market, previous_day)
+            except ValueError:
+                # Retain the new source. Freeze independently checks every required session.
+                response_metadata["roster_check"] = "PRIOR_UNAVAILABLE"
+            else:
+                try:
+                    validate_market_roster(
+                        {row["ISU_CD"] for row in previous["rows"]}, {row["ISU_CD"] for row in rows},
+                    )
+                except ValueError as exc:
+                    status, rows = "INCOMPLETE_MARKET_ROWS", None
+                    response_metadata["validation_reason"] = str(exc)
         raw_digest = hashlib.sha256(body).hexdigest() if body else None
         result = {
             **reservation, "received_at": received_at, "http_status": http_status, "status": status,

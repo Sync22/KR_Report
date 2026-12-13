@@ -266,6 +266,12 @@ def test_skipped_actual_date_carries_last_confirmed_cash_and_revalues_holdings(t
     tape.archive_session(FIRST)
     tape.prepare("settle", FIRST)
     tape.run("settle", FIRST)
+    book = json.loads(tape.ledger.read_text(encoding="utf-8"))
+    prior_a = next(row for row in book["days"] if row["date"] == FIRST and row["strategy"] == "A")
+    assert prior_a["balance"]["positions"]
+    for position in prior_a["balance"]["positions"]:
+        position["market"] = "STALE_METADATA"
+    tape.ledger.write_text(json.dumps(book), encoding="utf-8")
     saved = {arm: tape.read(FIRST, arm) for arm in ("A", "B")}
     assert all(day["reconciliation"]["status"] == "RECONCILED" for day in saved.values())
 
@@ -286,6 +292,7 @@ def test_skipped_actual_date_carries_last_confirmed_cash_and_revalues_holdings(t
         for code, position in actual.items():
             assert position["quantity"] == expected[code]["quantity"]
             assert position["cost_basis_krw"] == expected[code]["cost_basis_krw"]
+            assert position["market"] == ("KOSDAQ" if code == "000020" else "KOSPI")
             close_ref = position["close_source_ref"]
             assert "2026-12-15" in close_ref
             assert position["close_observed_at"].startswith("2026-12-15T")
@@ -400,11 +407,140 @@ def test_monday_absence_cannot_relabel_tuesday_without_a_verified_closure(tmp_pa
 def test_kospi_only_freezes_b_without_promoting_a_to_a_reviewed_day(tmp_path):
     tape = Tape(tmp_path)
     tape.prepare("freeze", FIRST, markets=("KOSPI",))
-    tape.run("freeze", FIRST)
+    frozen = tape.run("freeze", FIRST)
+    assert frozen["status"] == "FROZEN_PARTIAL"
+    assert frozen["input_missing"] == ["A"]
+
+    repeated = tape.run("freeze", FIRST)
+    assert repeated["status"] == "FROZEN_PARTIAL"
+    assert repeated["new_decisions"] == 0
+    assert repeated["input_missing"] == ["A"]
     assert tape.read(FIRST, "A")["entry_review"] == "INPUT_MISSING"
     assert tape.read(FIRST, "A")["trades"] == []
     assert tape.read(FIRST, "B")["entry_review"] == "REVIEWED"
     assert len(tape.read(FIRST, "B")["trades"]) == 4
+
+
+def test_both_missing_reviews_keep_input_missing_status_across_retries(tmp_path):
+    tape = Tape(tmp_path)
+    tape.prepare("freeze", FIRST)
+    evidence = json.loads(tape.evidence.read_text(encoding="utf-8"))
+    del evidence["eligibility"]["000010"]
+    tape.evidence.write_text(json.dumps(evidence), encoding="utf-8")
+
+    frozen = tape.run("freeze", FIRST)
+    assert frozen["status"] == "INPUT_MISSING"
+    assert frozen["input_missing"] == ["A", "B"]
+    assert frozen["new_decisions"] == 2
+
+    saved = tape.ledger.read_bytes()
+    repeated = tape.run("freeze", FIRST)
+    assert repeated["status"] == "INPUT_MISSING"
+    assert repeated["input_missing"] == ["A", "B"]
+    assert repeated["new_decisions"] == 0
+    assert tape.ledger.read_bytes() == saved
+
+
+def test_settlement_rejects_a_trade_row_missing_from_the_frozen_orders(tmp_path):
+    tape = Tape(tmp_path)
+    tape.prepare("freeze", FIRST)
+    tape.run("freeze", FIRST)
+    book = json.loads(tape.ledger.read_text(encoding="utf-8"))
+    day = next(row for row in book["days"] if row["date"] == FIRST and row["strategy"] == "A")
+    assert len(day["frozen_orders"]) > 1
+    day["trades"].pop()
+    tape.ledger.write_text(json.dumps(book), encoding="utf-8")
+    corrupted = tape.ledger.read_bytes()
+
+    tape.archive_session(FIRST)
+    tape.prepare("settle", FIRST)
+    with pytest.raises(ValueError, match="frozen order"):
+        tape.run("settle", FIRST)
+    assert tape.ledger.read_bytes() == corrupted
+
+
+def test_settlement_rejects_changed_intended_quantity_with_the_same_order_id(tmp_path):
+    tape = Tape(tmp_path)
+    tape.prepare("freeze", FIRST)
+    tape.run("freeze", FIRST)
+    book = json.loads(tape.ledger.read_text(encoding="utf-8"))
+    day = next(row for row in book["days"] if row["date"] == FIRST and row["strategy"] == "A")
+    order = day["frozen_orders"][0]
+    trade = next(row for row in day["trades"] if row["id"] == order["id"])
+    order["intended_quantity"], trade["intended_quantity"] = 20, 10
+    tape.ledger.write_text(json.dumps(book), encoding="utf-8")
+    corrupted = tape.ledger.read_bytes()
+
+    tape.archive_session(FIRST)
+    tape.prepare("settle", FIRST)
+    with pytest.raises(ValueError, match="frozen order"):
+        tape.run("settle", FIRST)
+    assert tape.ledger.read_bytes() == corrupted
+
+
+def test_settlement_rechecks_integrity_after_book_load(tmp_path):
+    tape = Tape(tmp_path)
+    tape.prepare("freeze", FIRST)
+    tape.run("freeze", FIRST)
+    tape.archive_session(FIRST)
+    tape.prepare("settle", FIRST)
+    now = datetime.fromisoformat(_at(FIRST, "16:05"))
+    source = load_forward_input(tape.evidence, tape.archive, phase="settle", now=now, allow_test=True)
+    book = json.loads(tape.ledger.read_text(encoding="utf-8"))
+    day = next(row for row in book["days"] if row["date"] == FIRST and row["strategy"] == "A")
+    trade = day["trades"][0]
+    trade["intended_quantity"] += 1
+
+    with pytest.raises(ValueError, match="frozen order"):
+        paper_forward_ab._settle_strategy(book, "A", day, source, now)
+
+
+@pytest.mark.parametrize("drift", ("account", "opening"))
+def test_initial_cash_must_remain_10m_krw(tmp_path, drift):
+    tape = Tape(tmp_path)
+    tape.prepare("freeze", FIRST)
+    tape.run("freeze", FIRST)
+    book = json.loads(tape.ledger.read_text(encoding="utf-8"))
+    if drift == "account":
+        book["accounts"]["A"]["initial_cash_krw"] = 11_000_000
+    else:
+        day = next(row for row in book["days"] if row["date"] == FIRST and row["strategy"] == "A")
+        day["opening_balance"]["cash_krw"] = 11_000_000
+    tape.ledger.write_text(json.dumps(book), encoding="utf-8")
+    corrupted = tape.ledger.read_bytes()
+
+    with pytest.raises(ValueError, match="initial cash|opening balance"):
+        tape.run("freeze", FIRST)
+    assert tape.ledger.read_bytes() == corrupted
+
+
+@pytest.mark.parametrize("drift", ("cash", "position"))
+def test_settlement_rejects_opening_balance_drift_from_prior_confirmation(tmp_path, drift):
+    tape = Tape(tmp_path)
+    tape.prepare("freeze", FIRST)
+    tape.run("freeze", FIRST)
+    tape.archive_session(FIRST)
+    tape.prepare("settle", FIRST)
+    tape.run("settle", FIRST)
+
+    next_day = "2026-12-15"
+    tape.prepare("freeze", next_day)
+    tape.run("freeze", next_day)
+    book = json.loads(tape.ledger.read_text(encoding="utf-8"))
+    day = next(row for row in book["days"] if row["date"] == next_day and row["strategy"] == "A")
+    if drift == "cash":
+        day["opening_balance"]["cash_krw"] += 1_000_000
+    else:
+        assert day["opening_balance"]["positions"]
+        day["opening_balance"]["positions"][0]["quantity"] += 1
+    tape.ledger.write_text(json.dumps(book), encoding="utf-8")
+    corrupted = tape.ledger.read_bytes()
+
+    tape.archive_session(next_day)
+    tape.prepare("settle", next_day)
+    with pytest.raises(ValueError, match="opening balance"):
+        tape.run("settle", next_day)
+    assert tape.ledger.read_bytes() == corrupted
 
 
 def test_kospi_b_rolls_to_next_session_while_a_still_lacks_a_balance(tmp_path):

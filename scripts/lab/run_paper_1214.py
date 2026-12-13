@@ -18,10 +18,10 @@ from stock_monitor.paper_ledger import KST
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("phase", choices=("status", "morning", "after-close", "final-settle"))
+    parser.add_argument("phase", choices=("status", "morning", "after-close", "final-settle", "recover-basis"))
     parser.add_argument("--settings", type=Path, required=True)
     parser.add_argument("--collect", action="store_true",
-                        help="Make the approved, at-most-once previous-session requests in the morning window.")
+                        help="Collect missing official rows once per market and run day. Recovery only archives December 11.")
     args = parser.parse_args()
     started_at = datetime.now(KST)
     try:
@@ -40,8 +40,10 @@ def main() -> int:
         print("PAPER_PHASE_RECEIPT_FAILED", file=sys.stderr)
         return 1
     print(json.dumps(result, ensure_ascii=False, indent=2))
-    return 1 if result["status"].startswith(("BLOCKED", "OUTSIDE", "PHASE_BLOCKED", "INPUT_MISSING",
-                                             "PREOPEN_WINDOW_MISSED", "FINAL_SETTLEMENT_PENDING")) else 0
+    return 0 if result["status"] in {
+        "STATUS_ONLY", "BASIS_ARCHIVED", "FROZEN", "ALREADY_FROZEN", "PENDING_OFFICIAL_PRICES",
+        "SETTLED", "ALREADY_SETTLED", "SKIPPED_HOLIDAY", "FINAL_SETTLEMENT_CHECKED",
+    } else 1
 
 
 if __name__ == "__main__":
