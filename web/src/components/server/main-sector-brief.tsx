@@ -22,6 +22,7 @@ export default function MainSectorBrief({ date, daily }: { date: string; daily: 
         선택일 저장 리포트 {brief.totalReports}건 · 분류 확인분만 집계 · 시장 거래대금 순위 아님
         {brief.unknown ? <> · 업종 미확인 {brief.unknown.reports}건 / {brief.unknown.stocks}종목</> : null}
       </p> : null}
+      <Link href={`/daily/${date}/rotation#toss-sectors`} prefetch={false}>토스 산업별 순위와 기간별 흐름 →</Link>
     </section>
   );
 }

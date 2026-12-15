@@ -1,0 +1,12 @@
+.board { border-top: 3px solid var(--sm-accent); padding-top: 16px; scroll-margin-top: 16px; }
+.board nav, .board nav div { display: flex; flex-wrap: wrap; gap: 4px; }
+.board nav { gap: 12px 24px; margin: 16px 0; }
+.board nav a { border-radius: 6px; padding: 7px 10px; font-size: .9rem; text-decoration: none; }
+.board nav a:hover { background: var(--sm-soft); }
+.board nav a[aria-current] { background: var(--sm-accent); color: white; }
+.board button { border: 1px solid var(--sm-accent); border-radius: 6px; padding: 6px 12px; background: var(--sm-soft); color: var(--sm-accent); font: inherit; font-size: .9rem; cursor: pointer; }
+.scroll { max-height: 460px; font-variant-numeric: tabular-nums; }
+.scroll thead th { position: sticky; top: 0; color: var(--sm-accent); background: var(--sm-soft); }
+.scroll :is(td, th):nth-child(n+3):nth-child(-n+5) { text-align: right; }
+.scroll summary { cursor: pointer; }
+.scroll details p { max-width: 320px; white-space: normal; line-height: 1.65; }

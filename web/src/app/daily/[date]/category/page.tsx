@@ -1,3 +1,4 @@
+import TossSectors from "@/components/toss-sectors";
 import { notFound } from "next/navigation";
 
 import { isBusinessDate } from "@/domain/daily";
@@ -64,6 +65,7 @@ export default async function CategoryPage({
       <h1>{detail.category_label}: {detail.category_display_name}</h1>
       <p className="updated">선택일 {detail.business_date} · 분류 기준일 {marketSourceDate} · 조회 시각: <time dateTime={detail.now}>{updatedAt} KST</time></p>
       <p className="data-note">{detail.mapping_notice} · 종목 {detail.stock_count}개 · 리포트 {detail.report_count}건</p>
+      <TossSectors query={query} stocks={detail.stocks} />
       {detail.stocks.length ? <div className="table-wrap"><table>
         <caption className="eyebrow table-caption">선택일 리포트와 날짜가 표시된 Toss 저장 시장 참고</caption>
         <thead><tr><th scope="col">종목</th><th scope="col">리포트</th><th scope="col">증권사</th><th scope="col">리포트 목표가 참고</th><th scope="col">리포트 의견 표기</th><th scope="col">시장 참고</th></tr></thead>

@@ -17,6 +17,14 @@ type TossToken = { accessToken: string; expiresAt: number };
 export type TossReadonlyResponse = { result: unknown; rateLimit: Record<string, string> };
 export type TossKrxMarketDay = { date: string; regularMarket: { startTime: string; endTime: string } | null };
 type Market = "KOSPI" | "KOSDAQ";
+export type TossSectorMarketCountry = "KR" | "US";
+export type TossSectorDuration = "1d" | "1w" | "1mo" | "3mo" | "6mo" | "1y";
+export type TossSectorRankingType = "TOP_GAINERS" | "MARKET_TRADING_AMOUNT";
+
+const SECTOR_FIELDS = ["sectorId", "name", "depth", "parentSectorId"];
+const SECTOR_RANKING_FIELDS = ["rank", "sectorId", "name", "changeRate", "tradingAmount", "marketCapitalization", "currency"];
+const SECTOR_STOCK_FIELDS = ["symbol", "name", "volume", "tradingAmount", "marketCapitalization", "currency"];
+const SECTOR_ETF_FIELDS = ["symbol", "name"];
 
 const MARKET_INVESTOR_BREAKDOWN_FIELDS = [
   "financialInvestment", "insurance", "trust", "privateEquityFund", "bank", "otherFinancialInstitution", "pensionFund",
@@ -407,6 +415,128 @@ export class TossOpenApiClient {
     return response;
   }
 
+  async getSectorCalendar(marketCountry: TossSectorMarketCountry, date: string): Promise<TossReadonlyResponse> {
+    if (!this.validSectorMarket(marketCountry) || !isIsoDate(date)) {
+      throw new TossOpenApiError("Toss sector calendar request is outside the fixed read-only profile.");
+    }
+    return this.getSectorResult("sector calendar", `/api/v1/market-calendar/${marketCountry}`, { date });
+  }
+
+  async getSectorCatalog(): Promise<TossReadonlyResponse> {
+    const response = await this.getSectorResult("sector catalog", "/api/v1/sectors");
+    if (!isRecord(response.result) || !hasOnlyKeys(response.result, ["sectors"])) {
+      throw new TossOpenApiError("Toss sector catalog response had an unexpected shape.", undefined, undefined, undefined, "invalid_provider_response");
+    }
+    const rows = objectList(response.result.sectors, SECTOR_FIELDS);
+    if (rows.some((row) => !SECTOR_FIELDS.every((key) => Object.hasOwn(row, key)) ||
+      typeof row.sectorId !== "string" || !/^[A-Za-z0-9_-]{1,40}$/.test(row.sectorId) ||
+      typeof row.name !== "string" || !row.name || !Number.isInteger(row.depth) ||
+      ![0, 1, 2].includes(row.depth as number) ||
+      (row.parentSectorId !== null && typeof row.parentSectorId !== "string"))) {
+      throw new TossOpenApiError("Toss sector catalog item had an unexpected shape.", undefined, undefined, undefined, "invalid_provider_response");
+    }
+    return response;
+  }
+
+  async getSectorRankings(input: {
+    marketCountry: TossSectorMarketCountry;
+    duration: TossSectorDuration;
+    type: TossSectorRankingType;
+  }): Promise<TossReadonlyResponse> {
+    if (!this.validSectorMarket(input.marketCountry) ||
+      !(["1d", "1w", "1mo", "3mo", "6mo", "1y"] as string[]).includes(input.duration) ||
+      !(["TOP_GAINERS", "MARKET_TRADING_AMOUNT"] as string[]).includes(input.type)) {
+      throw new TossOpenApiError("Toss sector ranking request is outside the fixed read-only profile.");
+    }
+    const response = await this.getSectorResult("sector rankings", "/api/v1/sectors/rankings", {
+      marketCountry: input.marketCountry, duration: input.duration, type: input.type,
+    });
+    if (!isRecord(response.result) || !hasOnlyKeys(response.result, ["rankings"])) {
+      throw new TossOpenApiError("Toss sector rankings response had an unexpected shape.", undefined, undefined, undefined, "invalid_provider_response");
+    }
+    const rows = objectList(response.result.rankings, SECTOR_RANKING_FIELDS);
+    if (rows.length > 100 || rows.some((row) => !SECTOR_RANKING_FIELDS.every((key) => Object.hasOwn(row, key)) ||
+      !Number.isInteger(row.rank) || Number(row.rank) < 1 || Number(row.rank) > 100 ||
+      typeof row.sectorId !== "string" || !/^[A-Za-z0-9_-]{1,40}$/.test(row.sectorId) ||
+      typeof row.name !== "string" || !row.name ||
+      !this.validSectorDecimal(row.changeRate) || !this.validSectorDecimal(row.tradingAmount) ||
+      !this.validSectorDecimal(row.marketCapitalization) ||
+      row.currency !== "KRW")) {
+      throw new TossOpenApiError("Toss sector ranking item had an unexpected shape.", undefined, undefined, undefined, "invalid_provider_response");
+    }
+    return response;
+  }
+
+  async getSector(input: { sectorId: string; marketCountry: TossSectorMarketCountry }): Promise<TossReadonlyResponse> {
+    this.validateSectorLookup(input);
+    const response = await this.getSectorResult("sector detail", `/api/v1/sectors/${encodeURIComponent(input.sectorId)}`, {
+      marketCountry: input.marketCountry,
+    });
+    const detail = response.result;
+    if (!isRecord(detail) || !hasOnlyKeys(detail, ["sectorId", "name", "depth", "parentSectorId", "summary", "performance"]) ||
+      detail.sectorId !== input.sectorId || typeof detail.name !== "string" ||
+      !Number.isInteger(detail.depth) || ![0, 1, 2].includes(detail.depth as number) ||
+      (detail.parentSectorId !== null && typeof detail.parentSectorId !== "string") ||
+      (detail.summary !== null && typeof detail.summary !== "string") ||
+      !isRecord(detail.performance) || !hasOnlyKeys(detail.performance, ["changeRates"]) ||
+      !Array.isArray(detail.performance.changeRates) || detail.performance.changeRates.length > 6 ||
+      detail.performance.changeRates.some((item: unknown) => !isRecord(item) ||
+        !hasOnlyKeys(item, ["duration", "changeRate"]) ||
+        !(["1d", "1w", "1mo", "3mo", "6mo", "1y"] as string[]).includes(String(item.duration)) ||
+        !this.validSectorDecimal(item.changeRate))) {
+      throw new TossOpenApiError("Toss sector detail response had an unexpected shape.", undefined, undefined, undefined, "invalid_provider_response");
+    }
+    return response;
+  }
+
+  async getSectorStocks(input: { sectorId: string; marketCountry: TossSectorMarketCountry }): Promise<TossReadonlyResponse> {
+    this.validateSectorLookup(input);
+    const response = await this.getSectorResult("sector stocks",
+      `/api/v1/sectors/${encodeURIComponent(input.sectorId)}/stocks`, { marketCountry: input.marketCountry });
+    this.validateSectorList(response.result, "stocks", SECTOR_STOCK_FIELDS, true);
+    return response;
+  }
+
+  async getSectorEtfs(input: { sectorId: string; marketCountry: TossSectorMarketCountry }): Promise<TossReadonlyResponse> {
+    this.validateSectorLookup(input);
+    const response = await this.getSectorResult("sector ETFs",
+      `/api/v1/sectors/${encodeURIComponent(input.sectorId)}/etfs`, { marketCountry: input.marketCountry });
+    this.validateSectorList(response.result, "etfs", SECTOR_ETF_FIELDS, false);
+    return response;
+  }
+
+  private validSectorMarket(value: unknown): value is TossSectorMarketCountry {
+    return value === "KR" || value === "US";
+  }
+
+  private validSectorDecimal(value: unknown): boolean {
+    return value === null || (typeof value === "string" && /^-?\d+(?:\.\d+)?$/.test(value) && Number.isFinite(Number(value)));
+  }
+
+  private validateSectorLookup(input: { sectorId: string; marketCountry: TossSectorMarketCountry }): void {
+    if (!this.configured || typeof input.sectorId !== "string" ||
+      !/^[A-Za-z0-9_-]{1,40}$/.test(input.sectorId) || !this.validSectorMarket(input.marketCountry)) {
+      throw new TossOpenApiError("Toss sector request is outside the fixed read-only profile.");
+    }
+  }
+
+  private validateSectorList(result: unknown, key: "stocks" | "etfs", fields: readonly string[], detailed: boolean): void {
+    if (!isRecord(result) || !hasOnlyKeys(result, [key])) {
+      throw new TossOpenApiError(`Toss sector ${key} response had an unexpected shape.`, undefined, undefined, undefined, "invalid_provider_response");
+    }
+    const rows = objectList(result[key], fields);
+    if (rows.some((row) => !fields.every((field) => Object.hasOwn(row, field)) ||
+      typeof row.symbol !== "string" || !row.symbol || typeof row.name !== "string" || !row.name ||
+      (detailed && (typeof row.currency !== "string" ||
+        ["volume", "tradingAmount", "marketCapitalization"].some((field) => !this.validSectorDecimal(row[field])))))) {
+      throw new TossOpenApiError(`Toss sector ${key} item had an unexpected shape.`, undefined, undefined, undefined, "invalid_provider_response");
+    }
+  }
+
+  private getSectorResult(action: string, path: string, params: Record<string, string> = {}): Promise<TossReadonlyResponse> {
+    return this.getMarketContextResult(action, path, params, () => undefined, false);
+  }
+
   async getKrxMarketCalendar(date: string): Promise<{ result: TossKrxMarketDay[]; rateLimit: Record<string, string> }> {
     if (!isIsoDate(date)) throw new TossOpenApiError("Toss KRX calendar request is outside the fixed read-only profile.");
     const response = await this.getMarketContextResult("KRX market calendar", "/api/v1/market-calendar/KR", { date });
@@ -457,6 +587,23 @@ export class TossOpenApiClient {
     return { result: days.sort((a, b) => a.date.localeCompare(b.date)), rateLimit: response.rateLimit };
   }
 
+  private sectorOperatorGrantUsed = false;
+  async ensureSectorOperatorSession(assertWindow: () => void): Promise<boolean> {
+    assertWindow();
+    if (!this.configured || this.now() < this.nextBorrowedSessionInvalidation) return false;
+    try {
+      if (await this.existingToken()) return true;
+      assertWindow();
+      if (this.sectorOperatorGrantUsed) return await this.hasExistingToken();
+      this.sectorOperatorGrantUsed = true;
+      await this.getToken();
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+
   async hasExistingToken(): Promise<boolean> {
     return (await this.existingToken()) !== null;
   }
@@ -476,7 +623,7 @@ export class TossOpenApiClient {
     return pending && pending.expiresAt - this.now() > 30_000 ? pending : null;
   }
 
-  private async getMarketContextResult(action: string, path: string, params: Record<string, string>, assertOpen?: () => void): Promise<TossReadonlyResponse> {
+  private async getMarketContextResult(action: string, path: string, params: Record<string, string>, assertOpen?: () => void, invalidateBorrowedTokenOn401 = true): Promise<TossReadonlyResponse> {
     if (!this.configured) throw new TossOpenApiError("Toss market-context request is not configured.");
     const url = new URL(path, TOSS_OPENAPI_BASE_URL);
     for (const [key, value] of Object.entries(params)) url.searchParams.set(key, value);
@@ -495,7 +642,7 @@ export class TossOpenApiClient {
       // Borrowers never grant or retry. Let the next normal price read replace
       // a rejected session, but don't churn tokens for a persistently denied scope.
       const now = this.now();
-      if (error instanceof TossOpenApiError && error.statusCode === 401 &&
+      if (invalidateBorrowedTokenOn401 && error instanceof TossOpenApiError && error.statusCode === 401 &&
           this.token === token && now >= this.nextBorrowedSessionInvalidation) {
         this.token = null;
         this.nextBorrowedSessionInvalidation = now + 15 * 60_000;

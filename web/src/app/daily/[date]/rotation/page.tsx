@@ -1,3 +1,4 @@
+import TossSectors from "@/components/toss-sectors";
 import { notFound } from "next/navigation";
 
 import { isBusinessDate } from "@/domain/daily";
@@ -26,7 +27,7 @@ function categoryHref(date: string, item: Record<string, unknown>): string {
   return `/daily/${date}/category?${params}`;
 }
 
-export default async function RotationPage({ params }: Readonly<{ params: Promise<{ date: string }> }>) {
+export default async function RotationPage({ params, searchParams }: Readonly<{ params: Promise<{ date: string }>; searchParams: Promise<Record<string, string | string[] | undefined>> }>) {
   const { date } = await params;
   if (!isBusinessDate(date)) notFound();
   let payload: unknown;
@@ -39,6 +40,7 @@ export default async function RotationPage({ params }: Readonly<{ params: Promis
       <h1>업종·테마 위치 참고</h1>
       <p className="updated">기준일 {payload.business_date} · 저장 리포트 분류 기반</p>
       <p className="data-note">{payload.notice}</p>
+      <TossSectors query={await searchParams} />
       {payload.highlights.length ? <>
         <figure className="rotation-map">
           <img src="/assets/cycle.jpg" alt="업종·테마 분류 참고 이미지" />
