@@ -5,8 +5,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { isBusinessDate } from "../domain/daily.ts";
 import { keepMarketObservations, marketSummaryKeys, type IntradayMarketSummary, type MarketObservation } from "../domain/intraday-market-summary.ts";
 import { isTop2PriceSessionOpen } from "../domain/top2-intraday-prices.ts";
-import { adjacentTradingDay } from "./market-at-a-glance.ts";
-import { currentTop2PriceSession } from "./toss-top2-intraday-prices.ts";
+import { currentTop2PriceSession, currentTop2PreviousTradingDay } from "./toss-top2-intraday-prices.ts";
 import { buildCandidateEvidenceSnapshotFromDatabase } from "./candidate-evidence.ts";
 import { withReadOnlyDatabase } from "./sqlite.ts";
 import {
@@ -165,7 +164,7 @@ export function projectCachedMarketSummary(payload: Payload, date: string, now: 
     return time >= session.start && time <= fetched ? { value, observedAt: new Date(time).toISOString() } : null;
   };
 
-  const priorSession = adjacentTradingDay(date, -1);
+  const priorSession = currentTop2PreviousTradingDay(date, now);
   const prices = Array.isArray(payload.market_prices) ? payload.market_prices.map(object) : [];
   const changes = object(payload.market_price_changes);
   const index = (market: Market) => {
@@ -393,7 +392,7 @@ export class TossMarketContextService {
         }
       };
       const flow = retryMarkets ? null : object(await read("flow", () => this.client.getMarketInvestorTrading("KOSPI", daily.date, assertOpen)));
-      const prior = adjacentTradingDay(daily.date, -1);
+      const prior = currentTop2PreviousTradingDay(daily.date, this.wallClock());
       const prices: Payload[] = [];
       for (const market of markets) {
         if (!prior) break;

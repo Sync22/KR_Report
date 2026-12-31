@@ -12,10 +12,12 @@ import { isTossMarketContextSnapshot } from "../src/domain/main-top2.ts";
 import { keepMarketObservations, marketIndexRetryAt, missingCloseMarketLabel, readIntradayMarketSummary, selectDomesticIndex } from "../src/domain/intraday-market-summary.ts";
 import * as route from "../src/app/api/toss-market-context/route.ts";
 
+import {approvedFixture,testGrantJournal,approvedTestClient} from "./approved-toss-fixture.mjs";
+
 const businessDate = "2026-07-10";
 const clientId = "private-client-id-sentinel";
-const clientSecret = "private-client-secret-sentinel";
-const accessToken = "private-access-token-sentinel";
+const clientSecret = "synthetic-fixture-client-secret";
+const accessToken = "synthetic-fixture-access-token";
 
 function configured() {
   return readTossOpenApiConfig({
@@ -146,7 +148,7 @@ function pythonRouteFixture(projectRoot, tempRoot, databasePath, scenario = "suc
   return JSON.parse(result.stdout);
 }
 
-test("Next market-context DTO matches Python provider and route using stored Top2", async () => {
+test("Next market-context DTO matches Python provider and route using stored Top2", async (t) => {
   const projectRoot = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
   const tempRoot = mkdtempSync(join(tmpdir(), "stock-monitor-market-context-"));
   const databasePath = join(tempRoot, "fixture.db");
@@ -159,7 +161,7 @@ test("Next market-context DTO matches Python provider and route using stored Top
     process.env.STOCK_MONITOR_HOLIDAYS = "";
     const beforeRead = statSync(databasePath);
     const requests = [];
-    const service = new TossMarketContextService({ config: configured(), fetchImpl: mockFetch(requests) });
+    const service = new TossMarketContextService({ config: configured(), client:await approvedTestClient(t,configured(),mockFetch(requests)) });
     const next = await service.getMarketContext(businessDate);
     const afterRead = statSync(databasePath);
 
@@ -224,7 +226,7 @@ test("Next market-context DTO matches Python provider and route using stored Top
     const failedRequests = [];
     const partial = await new TossMarketContextService({
       config: configured(),
-      fetchImpl: mockFetch(failedRequests, { failEndpoint: "/api/v1/stocks" }),
+      client:await approvedTestClient(t,configured(),mockFetch(failedRequests, { failEndpoint: "/api/v1/stocks" })),
     }).getMarketContext(businessDate);
     assert.equal(partial.status, pythonPartial.status);
     const expectedPartial = { ...pythonPartial.payload };
@@ -272,18 +274,19 @@ test("unavailable latest date and mismatched dates never call Toss", async () =>
   assert.equal(calls, 0);
 });
 
-test("market-context cache matches 30-second freshness, 300-second stale fallback, and single-flight calls", async () => {
+test("market-context cache matches 30-second freshness, 300-second stale fallback, and single-flight calls", async (t) => {
   let now = 0;
   let fail = false;
   const requests = [];
+  const fetchImpl=async (...args) => {
+      if (fail && String(args[0]).includes("/api/v1/rankings")) return new Response("private failure", { status: 503 });
+      return mockFetch(requests)(...args);
+  };
   const service = new TossMarketContextService({
     config: configured(),
     loadContext: () => ({ latestBusinessDate: businessDate, symbols: ["005930", "000660"] }),
     clock: () => now,
-    fetchImpl: async (...args) => {
-      if (fail && String(args[0]).includes("/api/v1/rankings")) return new Response("private failure", { status: 503 });
-      return mockFetch(requests)(...args);
-    },
+    client:await approvedTestClient(t,configured(),fetchImpl),
   });
   const first = await service.getMarketContext(businessDate);
   assert.equal(first.payload.cache, "miss");
@@ -305,14 +308,13 @@ test("market-context cache matches 30-second freshness, 300-second stale fallbac
   let release;
   const gate = new Promise((resolveGate) => { release = resolveGate; });
   const singleRequests = [];
+  const singleFetch=async (...args)=>{
+      const url=new URL(String(args[0]));if(url.pathname==="/api/v1/rankings")await gate;return mockFetch(singleRequests)(...args);
+  };
   const singleFlight = new TossMarketContextService({
     config: configured(),
     loadContext: () => ({ latestBusinessDate: businessDate, symbols: ["005930", "000660"] }),
-    fetchImpl: async (...args) => {
-      const url = new URL(String(args[0]));
-      if (url.pathname === "/api/v1/rankings") await gate;
-      return mockFetch(singleRequests)(...args);
-    },
+    client:await approvedTestClient(t,configured(),singleFetch),
   });
   const concurrent = [singleFlight.getMarketContext(businessDate), singleFlight.getMarketContext(businessDate)];
   await new Promise((resolveWait) => setTimeout(resolveWait, 5));
@@ -382,13 +384,14 @@ test("only verified same-session observations reach the Main cache projection", 
   }
 });
 
-test("the cache-only route and repeated cold reads never invoke the provider or reload Top2", async () => {
+test("the cache-only route and repeated cold reads never invoke the provider or reload Top2", async (t) => {
   let tabQueries = 0;
   let contextReads = 0;
   let seconds = 0;
   const requests = [];
+  const client=new TossOpenApiClient(configured(),mockFetch(requests),Date.now,testGrantJournal(t));
   const service = new TossMarketContextService({
-    config: configured(), fetchImpl: mockFetch(requests), clock: () => seconds,
+    config: configured(), client, clock: () => seconds,
     loadContext: () => { contextReads += 1; return { latestBusinessDate: businessDate, symbols: ["005930", "000660"] }; },
   });
   const time = new Date(businessDate + "T10:00:00+09:00");
@@ -400,6 +403,7 @@ test("the cache-only route and repeated cold reads never invoke the provider or 
     constructor(...args) { super(...(args.length ? args : [time.getTime()])); }
   };
   try {
+    assert.equal(await client.ensureSectorOperatorSession(approvedFixture),true);
     await service.getMarketContext(businessDate);
     const count = requests.length;
     assert.ok(count > 0);
@@ -449,7 +453,7 @@ test("Main retains only same-date prior observations, marks failed/partial refre
 });
 
 
-test("automatic market summary borrows an existing token; multitab coalesces and never requests ranking or a second grant", async () => {
+test("automatic market summary borrows an existing token; multitab coalesces and never requests ranking or a second grant", async (t) => {
   const requests = [];
   let tick = 0;
   let staleKosdaq = true;
@@ -490,7 +494,7 @@ test("automatic market summary borrows an existing token; multitab coalesces and
     }
     throw new Error("unexpected endpoint " + url.pathname);
   };
-  const client = new TossOpenApiClient(configured(), fetchImpl);
+  const client = new TossOpenApiClient(configured(), fetchImpl,Date.now,testGrantJournal(t));
   let latest = businessDate;
   const service = new TossMarketContextService({
     client, clock: () => tick, wallClock: () => wall,
@@ -499,6 +503,7 @@ test("automatic market summary borrows an existing token; multitab coalesces and
   latest = "2026-07-09";
   assert.equal(await service.getIntradaySummary(businessDate), null);
   assert.deepEqual(requests, []);
+  assert.equal(await client.ensureSectorOperatorSession(approvedFixture),true);
   await client.getPrices(["005930"], () => {});
   assert.equal(requests.length, 2);
   latest = businessDate;
@@ -537,20 +542,19 @@ test("automatic market summary borrows an existing token; multitab coalesces and
   tick = 1261;
   wall = new Date(businessDate + "T09:39:00+09:00");
   failProviderAuth = false;
-  // The next real Top2 cycle opens its ordinary price session. The automatic
-  // market route then recovers without a manual ranking fetch or its own grant.
-  await client.getPrices(["005930"], () => {});
-  const resumed = await service.getIntradaySummary(businessDate);
-  assert.equal(resumed.kospi?.observedAt, "2026-07-10T00:39:00.000Z");
-  assert.equal(requests.filter((path) => path === "/oauth2/token").length, 2);
-  assert.equal(requests.length, 22);
+  // A known rejected bearer must not be replaced by an ordinary Top2 cycle.
+  await assert.rejects(client.getPrices(["005930"], () => {}),/session is unavailable/i);
+  assert.equal(await client.ensureSectorOperatorSession(approvedFixture),false);
+  await service.getIntradaySummary(businessDate);
+  assert.equal(requests.filter((path) => path === "/oauth2/token").length, 1);
+  assert.equal(requests.length, 16);
   wall = new Date(businessDate + "T15:30:00+09:00");
   assert.equal(await service.getIntradaySummary(businessDate), null);
   assert.equal(await service.getIntradaySummary("2026-07-09"), null);
-  assert.equal(requests.length, 22);
+  assert.equal(requests.length, 16);
 });
 
-test("cold Main first read shares one grant without a preceding Top2 request", async () => {
+test("cold Main does not grant and shares existing explicitly approved owner session", async (t) => {
   const requests = [];
   let newest = "2026-07-09";
   let tick = 0;
@@ -572,7 +576,7 @@ test("cold Main first read shares one grant without a preceding Top2 request", a
       return Response.json({ result: { candles: [{ closePrice: market === "KOSPI" ? "3120.45" : "812.34", timestamp: businessDate + "T09:19:00+09:00" }] } });
     }
     throw new Error("unexpected endpoint " + url.pathname);
-  });
+  },Date.now,testGrantJournal(t));
   const service = new TossMarketContextService({
     client, clock: () => tick, wallClock: () => wall,
     loadContext: () => ({ latestBusinessDate: newest, symbols: [] }),
@@ -581,6 +585,10 @@ test("cold Main first read shares one grant without a preceding Top2 request", a
   assert.deepEqual(requests, []);
   newest = businessDate;
   tick = 61;
+  assert.deepEqual(await service.getIntradaySummary(businessDate),{date:businessDate,kospi:null,kosdaq:null,foreignFlow:null});
+  assert.deepEqual(requests,[]);
+  assert.equal(await client.ensureSectorOperatorSession(approvedFixture),true);
+  tick=361;
   const rows = await Promise.all(Array.from({ length: 5 }, () => service.getIntradaySummary(businessDate)));
   assert.ok(rows.every((row) => row?.kospi && row?.kosdaq && row?.foreignFlow?.value === 100));
   assert.equal(requests.filter((path) => path === "/oauth2/token").length, 1);
@@ -599,7 +607,7 @@ test("domestic index rows switch independently and distinguish the saved date", 
   assert.deepEqual(selectDomesticIndex(null, null, null), { kind: "missing", value: null });
 });
 
-test("a rejected borrowed Toss session is discarded without a grant and resumes after the next normal Top2 read", async () => {
+test("a rejected borrowed Toss session is discarded and ordinary Top2 cannot grant after cooldown", async (t) => {
   let grants = 0;
   let reject = 429;
   let now = 1;
@@ -613,9 +621,10 @@ test("a rejected borrowed Toss session is discarded without a grant and resumes 
     marketTokens.push(new Headers(init.headers).get("Authorization"));
     if (reject) return new Response("", { status: reject });
     return Response.json({ result: { records: [] } });
-  }, () => now);
+  }, () => now,testGrantJournal(t));
   const assertOpen = () => {};
   const read = () => client.getMarketInvestorTrading("KOSPI", businessDate, assertOpen);
+  assert.equal(await client.ensureSectorOperatorSession(approvedFixture),true);
   await client.getPrices(["005930"], assertOpen);
   await assert.rejects(read, { statusCode: 429 });
   assert.equal(await client.hasExistingToken(), true, "rate limiting must not discard a valid session");
@@ -625,20 +634,14 @@ test("a rejected borrowed Toss session is discarded without a grant and resumes 
   await assert.rejects(read, /Existing Toss session is unavailable/);
   assert.equal(grants, 1, "borrowers never mint a token");
   reject = 0;
-  await client.getPrices(["005930"], assertOpen);
-  await read();
-  assert.equal(grants, 2);
-  assert.deepEqual(marketTokens, ["Bearer session-1", "Bearer session-1", "Bearer session-2"]);
-  reject = 401;
-  now += 5 * 60_000;
-  await assert.rejects(read, { statusCode: 401 });
-  assert.equal(await client.hasExistingToken(), true, "a persistent 401 must not churn every five-minute session");
-  await client.getPrices(["005930"], assertOpen);
-  assert.equal(grants, 2);
-  now += 10 * 60_000;
-  await assert.rejects(read, { statusCode: 401 });
-  assert.equal(await client.hasExistingToken(), false);
-  assert.equal(grants, 2, "borrowers still never mint a token after cooldown");
+  await assert.rejects(client.getPrices(["005930"], assertOpen),/session is unavailable/i);
+  await assert.rejects(read,/session is unavailable/i);
+  assert.equal(await client.ensureSectorOperatorSession(approvedFixture),false);
+  now += 15*60_000;
+  await assert.rejects(read,/session is unavailable/i);
+  assert.equal(await client.ensureSectorOperatorSession(approvedFixture),false);
+  assert.equal(grants,1);
+  assert.deepEqual(marketTokens,["Bearer session-1","Bearer session-1"]);
 });
 
 test("incomplete index refresh offers one shared 60s retry without moving the five-minute cycle", async () => {

@@ -39,6 +39,10 @@ export function DailyTabsProvider({ businessDate, chartLabEnabled, children }: R
   return <DailyTabsContext.Provider value={{ activeTab, canSwitchTabs, chartLabEnabled, selectTab }}>{children}</DailyTabsContext.Provider>;
 }
 
+export function EmbeddedMainProvider({ children }: { children: ReactNode }) {
+  return <DailyTabsContext.Provider value={{ activeTab: "main", canSwitchTabs: false, chartLabEnabled: false, selectTab: () => {} }}>{children}</DailyTabsContext.Provider>;
+}
+
 export function useDailyTabs(): DailyTabsContextValue {
   const context = useContext(DailyTabsContext);
   if (!context) throw new Error("Daily tabs must be used inside DailyTabsProvider");

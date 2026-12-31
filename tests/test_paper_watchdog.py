@@ -15,12 +15,13 @@ BASIS="2026-12-11"
 AM=datetime.fromisoformat(TODAY+"T09:03:00+09:00")
 PM=datetime.fromisoformat(TODAY+"T15:55:00+09:00")
 
-def run_cli(args, result, sender, *, user="MING", host="DESK"):
+def run_cli(args, result, sender, *, authorized_fixture=True, user="SYNTHETIC_OPERATOR", host="SYNTHETIC_DEVELOPMENT"):
     output = StringIO()
     with patch.object(paper_watchdog, "inspect", return_value=result), \
             patch.object(paper_watchdog, "send_telegram_message", sender), \
             patch.object(paper_watchdog.socket, "gethostname", return_value=host), \
             patch.object(paper_watchdog.getpass, "getuser", return_value=user), \
+            patch.object(paper_watchdog, "_authorized_sender", return_value=authorized_fixture), \
             patch.dict(os.environ, {"STOCK_MONITOR_TEST_WORKSPACE":str(Path(args[args.index("--settings") + 1]).parent)}), \
             redirect_stdout(output):
         code = paper_watchdog.main(args)
@@ -188,7 +189,7 @@ class WatchdogTests(unittest.TestCase):
         env.write_text("STOCK_MONITOR_TELEGRAM_BOT_TOKEN=hidden-token\nSTOCK_MONITOR_TELEGRAM_CHAT_ID=hidden-chat\n")
 
         code, payload = run_cli(["morning", "--settings", str(self.p / "settings.json"),
-                                 "--telegram-env", str(env), "--send"], result, sender, user="OTHER")
+                                 "--telegram-env", str(env), "--send"], result, sender, authorized_fixture=False, user="OTHER")
 
         self.assertNotEqual(code, 0)
         self.assertEqual(payload["delivery"], "SEND_SCOPE_BLOCKED")
@@ -353,3 +354,9 @@ class WatchdogTests(unittest.TestCase):
 
 if __name__=="__main__":
     unittest.main()
+
+
+def test_public_watchdog_sender_remains_unarmed():
+    # Even matching synthetic names cannot enable a public production sender.
+    with patch.object(paper_watchdog.socket, "gethostname", return_value="UNCONFIGURED_OPERATOR"), patch.object(paper_watchdog.getpass, "getuser", return_value="UNCONFIGURED_OPERATOR"):
+        assert paper_watchdog._authorized_sender() is False

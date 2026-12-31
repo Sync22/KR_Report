@@ -86,6 +86,27 @@ export default async function DailyPage({ params }: Readonly<{ params: Promise<{
         <a href={`/daily/${date}/observations`}>관찰 복기</a>
         <a href={`/daily/${date}/intraday`}>장중 기록</a>
       </nav>
+      {payload.observed_report_summary ? (
+        <section className="overview-stocks data-section" aria-labelledby="observed-report-heading">
+          <div className="section-header overview-section-heading">
+            <div><p className="eyebrow">관측 전용 · 정식 후보 아님</p><h2 id="observed-report-heading">관측 리포트 요약</h2></div>
+            <span>{payload.observed_report_summary.report_count}건 · {payload.observed_report_summary.summary_stock_count}종목</span>
+          </div>
+          <p className="overview-note">저장 원본의 날짜별 관측 요약입니다. 공식 완전성·Top2·알림·체결 판정에는 사용하지 않습니다.</p>
+          <p className="secondary">관측 시각: {payload.observed_report_summary.observed_at}</p>
+          <div className="table-wrap stock-summary-table-wrap"><table className="mobile-card-table">
+            <caption className="eyebrow table-caption">관측 리포트 종목 목록</caption>
+            <thead><tr><th>종목</th><th>리포트</th><th>증권사</th><th>목표주가 범위</th><th>투자의견</th></tr></thead>
+            <tbody>{payload.observed_report_summary.stocks.map(stock => (
+              <tr key={`${stock.stock_code ?? stock.stock_name}-observed`}>
+                <td data-label="종목">{stock.stock_name}{stock.stock_code ? ` (${stock.stock_code})` : ""}</td>
+                <td data-label="리포트">{stock.mention_count}건</td><td data-label="증권사">{stock.broker_display}</td>
+                <td data-label="목표주가 범위">{reportedPrice(stock.target_price_min)} ~ {reportedPrice(stock.target_price_max)}</td>
+                <td data-label="투자의견">{stock.dominant_opinion}</td>
+              </tr>
+            ))}</tbody></table></div>
+        </section>
+      ) : null}
       <section className="overview-stocks data-section" aria-labelledby="overview-stocks-heading">
         <div className="section-header overview-section-heading">
           <div><p className="eyebrow">저장 데이터</p><h2 id="overview-stocks-heading">종목 요약</h2></div>

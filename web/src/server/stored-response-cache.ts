@@ -5,6 +5,14 @@ type CacheEntry = { expiresAt: number; body: string };
 
 const cache = new Map<string, CacheEntry>();
 
+// A proof can change independently of SQLite (for example a retained packet was removed).
+// These readers must validate the current DB and the files together on every request.
+export function freshStoredJsonResponse(request: Request, build: () => unknown): Response {
+  const body = JSON.stringify(build());
+  if (body === undefined) throw new TypeError("Stored response builder must return a JSON value");
+  return jsonResponse(body, request, "miss");
+}
+
 function jsonResponse(body: string, request: Request, cacheState: "hit" | "miss"): Response {
   const headers = {
     "content-type": "application/json",

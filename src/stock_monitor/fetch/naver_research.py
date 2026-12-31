@@ -11,6 +11,7 @@ from zoneinfo import ZoneInfo
 from stock_monitor.business_day import derive_business_date
 from stock_monitor.config import RuntimeConfig
 from stock_monitor.models import Report, collapse_whitespace, normalize_opinion, parse_target_price
+from stock_monitor.report_source_integrity import validate_report_source
 
 
 @dataclass(frozen=True)
@@ -33,6 +34,9 @@ class PageInspection:
     api_item_parse_error_count: int = 0
     api_empty_response_confirmed: bool = False
     api_response_unverified: bool = False
+    source_mode: str = "unknown"
+    candidate_row_parse_error_count: int = 0
+    api_limit_reached: bool = False
 
 
 def inspect_company_page(
@@ -76,22 +80,60 @@ def fetch_reports(
         parsed, malformed_write_date = _parse_api_item_result(item, collected_at, config.timezone, config.holiday_overrides)
         api_item_parse_error_count += malformed_write_date
         if parsed is not None:
-            reports.append(parsed)
+            validation = validate_report_source(
+                parsed,
+                timezone=config.timezone,
+                holiday_overrides=config.holiday_overrides,
+            )
+            if validation.accepted:
+                reports.append(parsed)
+            else:
+                api_item_parse_error_count += 1
+    api_response_unverified = bool(inspection.api_response_unverified or api_item_parse_error_count)
     if api_item_parse_error_count:
-        inspection = replace(inspection, api_item_parse_error_count=api_item_parse_error_count)
+        inspection = replace(
+            inspection,
+            api_item_parse_error_count=api_item_parse_error_count,
+            api_response_unverified=api_response_unverified,
+        )
         logging.getLogger(__name__).warning(
-            "Skipped %d Naver research API item(s) with malformed writeDate values.",
+            "Rejected %d Naver research API item(s) that failed required-field validation.",
             api_item_parse_error_count,
         )
 
     if reports:
-        return reports[:limit] if limit is not None else reports, inspection
+        source_mode = "naver_api_partial" if api_response_unverified else (
+            "naver_api_limited" if inspection.api_limit_reached else "naver_api"
+        )
+        return reports[:limit] if limit is not None else reports, replace(inspection, source_mode=source_mode)
 
+    if api_response_unverified or inspection.api_items or not inspection.api_empty_response_confirmed:
+        return [], replace(inspection, api_response_unverified=True, source_mode="api_unverified")
+
+    candidate_row_parse_error_count = 0
     for candidate in inspection.candidate_rows:
         parsed = _parse_candidate_row(candidate, collected_at, config.timezone, config.holiday_overrides)
         if parsed is not None:
-            reports.append(parsed)
-    return reports, inspection
+            validation = validate_report_source(
+                parsed,
+                timezone=config.timezone,
+                holiday_overrides=config.holiday_overrides,
+            )
+            if validation.accepted:
+                reports.append(parsed)
+            else:
+                candidate_row_parse_error_count += 1
+        else:
+            candidate_row_parse_error_count += 1
+    source_mode = "naver_dom_fallback" if reports else (
+        "naver_dom_unparsed" if candidate_row_parse_error_count else "naver_confirmed_empty"
+    )
+    return reports[:limit] if limit is not None else reports, replace(
+        inspection,
+        source_mode=source_mode,
+        candidate_row_parse_error_count=candidate_row_parse_error_count,
+        api_response_unverified=bool(candidate_row_parse_error_count),
+    )
 
 
 def inspection_to_fixture_payload(
@@ -111,6 +153,9 @@ def inspection_to_fixture_payload(
         "api_pages_fetched": inspection.api_pages_fetched,
         "api_empty_response_confirmed": bool(getattr(inspection, "api_empty_response_confirmed", False)),
         "api_response_unverified": bool(getattr(inspection, "api_response_unverified", False)),
+        "source_mode": str(getattr(inspection, "source_mode", "unknown")),
+        "candidate_row_parse_error_count": int(getattr(inspection, "candidate_row_parse_error_count", 0)),
+        "api_limit_reached": bool(getattr(inspection, "api_limit_reached", False)),
         "api_items": list(inspection.api_items),
         "candidate_rows": [
             {
@@ -147,6 +192,11 @@ def parse_reports_from_inspection_fixture_payload(
         )
     if api_reports:
         return api_reports
+
+    api_empty_response_confirmed = bool(payload.get("api_empty_response_confirmed"))
+    api_response_unverified = bool(payload.get("api_response_unverified"))
+    if api_response_unverified or payload.get("api_items") or not api_empty_response_confirmed:
+        return []
 
     reports: list[Report] = []
     for row in payload.get("candidate_rows", []):
@@ -209,6 +259,8 @@ async def _inspect_company_page_async(
                   let pagesFetched = 0;
                   let apiEmptyResponseConfirmed = false;
                   let apiResponseUnverified = false;
+                  let lastPageHasNext = false;
+                  let apiLimitReached = false;
                   const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
                   for (let index = 0; index < maxPages; index += 1) {
@@ -219,21 +271,34 @@ async def _inspect_company_page_async(
                     if (!response.ok || !Array.isArray(payload?.items) || typeof payload?.hasNext !== "boolean") {
                       apiResponseUnverified = true;
                     }
+                    lastPageHasNext = payload?.hasNext === true;
                     const pageItems = Array.isArray(payload?.items) ? payload.items : [];
                     pagesFetched += 1;
                     if (!pageItems.length) {
                       apiEmptyResponseConfirmed = index === 0 && response.ok &&
                         Array.isArray(payload?.items) && payload?.hasNext === false;
+                      if (payload?.hasNext === true || !apiEmptyResponseConfirmed) {
+                        apiResponseUnverified = true;
+                      }
                       break;
                     }
                     items.push(...pageItems);
                     if (desiredItems && items.length >= desiredItems) {
+                      apiLimitReached = payload?.hasNext === true;
                       return {
                         items: items.slice(0, desiredItems), pagesFetched,
                         apiEmptyResponseConfirmed: false, apiResponseUnverified,
+                        apiLimitReached,
                       };
                     }
                     if (!payload?.hasNext || pageItems.length < pageSize) {
+                      if (payload?.hasNext === true && pageItems.length < pageSize) {
+                        apiResponseUnverified = true;
+                      }
+                      if (index === maxPages - 1 && payload?.hasNext === true &&
+                          (!desiredItems || items.length < desiredItems)) {
+                        apiResponseUnverified = true;
+                      }
                       break;
                     }
                     if (pageDelayMs > 0) {
@@ -241,7 +306,12 @@ async def _inspect_company_page_async(
                     }
                   }
 
-                  return { items, pagesFetched, apiEmptyResponseConfirmed, apiResponseUnverified };
+                  if (pagesFetched === maxPages && lastPageHasNext &&
+                      (!desiredItems || items.length < desiredItems)) {
+                    apiResponseUnverified = true;
+                  }
+
+                  return { items, pagesFetched, apiEmptyResponseConfirmed, apiResponseUnverified, apiLimitReached };
                 }
                 """,
                 {
@@ -321,6 +391,7 @@ async def _inspect_company_page_async(
         candidate_rows=candidate_rows,
         api_empty_response_confirmed=bool(api_result.get("apiEmptyResponseConfirmed")),
         api_response_unverified=bool(api_result.get("apiResponseUnverified")),
+        api_limit_reached=bool(api_result.get("apiLimitReached")),
     )
 
 
@@ -395,11 +466,10 @@ def _parse_api_item_result(
     if published_at is None:
         return None, 1
 
-    stock_name = item.get("itemName")
-    title = item.get("title")
-    broker_name = item.get("brokerName")
-    if not all([stock_name, title, broker_name, published_at]):
-        return None, 0
+    required_text = (item.get("itemName"), item.get("title"), item.get("brokerName"))
+    if not all(isinstance(value, str) and value.strip() for value in required_text):
+        return None, 1
+    stock_name, title, broker_name = (value.strip() for value in required_text)
 
     goal_price = item.get("goalPrice")
     target_price_raw = str(goal_price) if goal_price not in {None, ""} else None

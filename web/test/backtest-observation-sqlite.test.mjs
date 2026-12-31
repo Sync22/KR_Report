@@ -32,7 +32,7 @@ def report(code, name, broker, report_id, target, report_date=business_date):
         source_id=report_id, identity_key=report_id,
     )
 
-repository.insert_reports([
+fixture_reports = [
     report("005930", "삼성전자", "NH투자증권", "samsung-1", 9000),
     report("005930", "삼성전자", "KB증권", "samsung-2", 10000),
     report("005930", "삼성전자", "하나증권", "samsung-prior", 8500, business_date - timedelta(days=1)),
@@ -40,8 +40,29 @@ repository.insert_reports([
     report("000660", "SK하이닉스", "KB증권", "hynix-2", 13000),
     report("LEGACY", "Legacy 종목", "테스트증권", "legacy-1", 50000),
     report("LEGACY", "Legacy 종목", "테스트증권", "legacy-2", 52000),
-])
-repository.rebuild_daily_summaries(business_date)
+]
+repository.insert_reports(fixture_reports)
+# The production source validator correctly withholds synthetic example.test rows.
+assert repository.rebuild_daily_summaries(business_date) == []
+# This is a downstream DTO fixture, not an ingestion test. Seed synthetic stored
+# summaries/membership explicitly in this temporary test DB; never spoof source identity.
+from stock_monitor.summary import build_daily_summary_groups
+with repository.connect() as connection:
+    assert connection.execute("SELECT COUNT(*) FROM reports").fetchone()[0] == 0
+    # Insert fixture rows directly; they retain the untrusted example.test source
+    # marker and remain rejected if the ingestion/rebuild path is exercised.
+    connection.executemany("""INSERT INTO reports
+        (identity_key,stock_name,stock_code,title,broker_name,published_at,business_date,
+         target_price_raw,target_price_value,opinion_raw,opinion_normalized,collected_at,source_url,source_id)
+         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", [
+        (r.identity_key,r.stock_name,r.stock_code,r.title,r.broker_name,r.published_at.isoformat(),r.business_date.isoformat(),
+         r.target_price_raw,r.target_price_value,r.opinion_raw,r.opinion_normalized,r.collected_at.isoformat(),r.source_url,r.source_id)
+        for r in fixture_reports])
+    published = datetime(2026,5,4,20,0,tzinfo=ZoneInfo("Asia/Seoul"))
+    groups = build_daily_summary_groups(repository._list_reports_for_business_date(connection,business_date), timezone="Asia/Seoul", generated_at=published)
+    assert len(groups) == 3
+    repository._publish_daily_report_groups(connection,business_date,groups,published)
+    connection.commit()
 
 repository.upsert_stock_market_daily([
     StockMarketDailySnapshot(

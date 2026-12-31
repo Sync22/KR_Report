@@ -15,7 +15,7 @@ import {
 import { parseMinuteCandles, type ChartAlertMinuteBar } from "../domain/chart-alerts.ts";
 import { buildChartExplorerProjection } from "./web-view-indicators.ts";
 import { getStockSearchSnapshot } from "./stock-search.ts";
-import { TossOpenApiClient, TossOpenApiError, readTossOpenApiConfig, type TossKrxMarketDay } from "./toss-openapi.ts";
+import { mainTossClient, TossOpenApiError, type TossKrxMarketDay } from "./toss-openapi.ts";
 
 const YAHOO_CHART_BASE_URL = "https://query1.finance.yahoo.com";
 const YAHOO_TIMEOUT_MS = 12_000;
@@ -375,7 +375,7 @@ function reasonForYahoo(error: unknown): string {
 }
 
 export class ChartExplorerService {
-  private readonly toss = new TossOpenApiClient();
+  private readonly toss = mainTossClient();
   private readonly timezone = process.env.STOCK_MONITOR_TIMEZONE?.trim() || "Asia/Seoul";
   private readonly cache = new Map<string, { expiresAt: number; result: ServiceResult }>();
   private readonly alertMinuteCache = new Map<string, { expiresAt: number; result: ChartAlertMinuteResult }>();

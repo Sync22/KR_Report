@@ -1,0 +1,6 @@
+# Agent-assisted development (public source)
+Use separate coordinator, developer, tester, reviewer and maintainer roles. Coordinate only approved scopes, source pins, time and token budgets. Developers reproduce a failure before changing it; testers independently rerun the real entry path; UI changes retain Playwright interaction recording and visible-state assertions. Reviewers report counterexamples, not process liveness alone. Maintainers turn repeated defects into tests, lint rules and a durable technical log.
+
+Bound retries and record actual token use; an observed token count is not a hard pre-call cap. Do not automatically merge, push, change login/payment settings, register tasks, deploy, fetch providers or issue tokens. Keep independent worktrees and stop on unverified authority.
+
+References: [Noodle](https://github.com/poteto/noodle), [pstack](https://github.com/cursor/plugins/tree/main/pstack), [how](https://github.com/poteto/how), [verification-skill-example](https://github.com/poteto/verification-skill-example), [Playwright](https://github.com/microsoft/playwright), [Bombadil](https://github.com/antithesishq/bombadil), [brainmaxxing](https://github.com/poteto/brainmaxxing). These are design references, not a guarantee that a paid autonomous runner has been installed.

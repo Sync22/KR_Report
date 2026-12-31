@@ -3,6 +3,8 @@ import test from "node:test";
 import { TossOpenApiClient, TossOpenApiError, mainTossClient } from "../src/server/toss-openapi.ts";
 import { TossMarketContextService } from "../src/server/toss-market-context.ts";
 
+import {approvedFixture,testGrantJournal} from "./approved-toss-fixture.mjs";
+
 const config = {
   clientId: "mock-client",
   clientSecret: "mock-secret",
@@ -58,15 +60,16 @@ function responseFor(url) {
   return jsonResponse({});
 }
 
-async function clientWithExistingToken(fetchHandler = responseFor) {
+async function clientWithExistingToken(t,fetchHandler = responseFor) {
   const mocked = makeFetch(fetchHandler);
-  const client = new TossOpenApiClient(config, mocked.fetch);
+  const client = new TossOpenApiClient(config, mocked.fetch,Date.now,testGrantJournal(t));
+  assert.equal(await client.ensureSectorOperatorSession(approvedFixture),true);
   await client.getPrices(["005930"]);
   return { client, calls: mocked.calls };
 }
 
-test("sector operations use the existing client token and fixed official GET routes", async () => {
-  const { client, calls } = await clientWithExistingToken();
+test("sector operations use the existing client token and fixed official GET routes", async (t) => {
+  const { client, calls } = await clientWithExistingToken(t);
   const values = await Promise.all([
     client.getSectorCalendar("US", "2026-07-10"),
     client.getSectorCatalog(),
@@ -90,7 +93,7 @@ test("sector operations use the existing client token and fixed official GET rou
   assert.equal(values[2].result.rankings[0].changeRate, "0.01");
 });
 
-test("sector operations fail when no existing session is cached", async () => {
+test("sector operations fail when no existing session is cached", async (t) => {
   const mocked = makeFetch(responseFor);
   const client = new TossOpenApiClient(config, mocked.fetch);
   await assert.rejects(client.getSectorCatalog(), /Existing Toss session is unavailable/);
@@ -98,9 +101,9 @@ test("sector operations fail when no existing session is cached", async () => {
   assert.equal(mocked.calls.length, 0);
 });
 
-test("a sector 401 neither invalidates the cached session nor grants or retries", async () => {
+test("a sector 401 neither invalidates the cached session nor grants or retries", async (t) => {
   let unauthorized = true;
-  const { client, calls } = await clientWithExistingToken((url) => {
+  const { client, calls } = await clientWithExistingToken(t,(url) => {
     if (url.pathname === "/api/v1/sectors") {
       if (unauthorized) {
         unauthorized = false;
@@ -118,13 +121,14 @@ test("a sector 401 neither invalidates the cached session nor grants or retries"
   assert.equal(calls.filter(({ url }) => url.pathname === "/api/v1/sectors").length, 2);
 });
 
-test("sector request inputs and provider response schemas are constrained", async () => {
+test("sector request inputs and provider response schemas are constrained", async (t) => {
   const mocked = makeFetch((url) => url.pathname === "/oauth2/token"
     ? responseFor(url)
     : url.pathname === "/api/v1/sectors/rankings"
       ? jsonResponse({ rankings: [{ rank: 101, sectorId: "100", name: "IT", changeRate: "0", tradingAmount: "1", marketCapitalization: "1", currency: "KRW" }] })
       : responseFor(url));
-  const client = new TossOpenApiClient(config, mocked.fetch);
+  const client = new TossOpenApiClient(config, mocked.fetch,Date.now,testGrantJournal(t));
+  assert.equal(await client.ensureSectorOperatorSession(approvedFixture),true);
   await client.getPrices(["005930"]);
   const count = mocked.calls.length;
   await assert.rejects(client.getSector({ sectorId: "../../accounts", marketCountry: "KR" }), /fixed read-only profile/);
@@ -138,35 +142,35 @@ test("market context service and sector reads share the same default client", ()
   assert.equal(service.client, mainTossClient());
 });
 
-test("sector calendar inputs stay within fixed countries and valid ISO dates", async () => {
-  const { client, calls } = await clientWithExistingToken();
+test("sector calendar inputs stay within fixed countries and valid ISO dates", async (t) => {
+  const { client, calls } = await clientWithExistingToken(t);
   const count = calls.length;
   await assert.rejects(client.getSectorCalendar("CA", "2026-07-10"), /fixed read-only profile/);
   await assert.rejects(client.getSectorCalendar("US", "2026-02-30"), /fixed read-only profile/);
   assert.equal(calls.length, count);
 });
 
-test("operator cold grant shares the normal client; industry 401 never reissues", async () => {
+test("operator cold grant shares the normal client; industry 401 never reissues", async (t) => {
   const mocked = makeFetch((url) => url.pathname === "/api/v1/sectors" ? jsonResponse(null, 401) : responseFor(url));
-  const client = new TossOpenApiClient(config, mocked.fetch);
-  const ensure = () => client.ensureSectorOperatorSession(() => {});
+  const client = new TossOpenApiClient(config, mocked.fetch,Date.now,testGrantJournal(t));
+  const ensure = () => client.ensureSectorOperatorSession(approvedFixture);
   assert.equal((await Promise.all([ensure(), ensure()])).every(Boolean), true);
   await assert.rejects(() => client.getSectorCatalog(), e => e.statusCode === 401);
   assert.equal(await ensure(), true);
   assert.equal(mocked.calls.filter(({url}) => url.pathname === "/oauth2/token").length, 1);
 });
 
-test("operator grant cannot retry a failed first grant", async () => {
+test("operator grant cannot retry a failed first grant", async (t) => {
   const mocked = makeFetch(() => jsonResponse(null, 503));
-  const client = new TossOpenApiClient(config, mocked.fetch);
-  assert.equal(await client.ensureSectorOperatorSession(() => {}), false);
-  assert.equal(await client.ensureSectorOperatorSession(() => {}), false);
+  const client = new TossOpenApiClient(config, mocked.fetch,Date.now,testGrantJournal(t));
+  assert.equal(await client.ensureSectorOperatorSession(approvedFixture), false);
+  assert.equal(await client.ensureSectorOperatorSession(approvedFixture), false);
   assert.equal(mocked.calls.length, 1);
 });
 
-test("operator grant honors window before performing network I/O", async () => {
+test("operator grant honors window before performing network I/O", async (t) => {
   const mocked = makeFetch(responseFor);
   const client = new TossOpenApiClient(config, mocked.fetch);
-  await assert.rejects(() => client.ensureSectorOperatorSession(() => { throw new Error("closed"); }), /closed/);
+  await assert.rejects(() => client.ensureSectorOperatorSession({...approvedFixture,assertOpen:() => { throw new Error("closed"); }}), /closed/);
   assert.equal(mocked.calls.length, 0);
 });

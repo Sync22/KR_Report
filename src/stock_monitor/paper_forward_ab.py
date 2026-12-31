@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from copy import deepcopy
 from datetime import date, datetime
 import hashlib
@@ -172,11 +173,12 @@ def _input_missing_strategies(book: dict, business_date: str) -> list[str]:
     return missing
 
 
-def _account_id(strategy: str) -> str:
-    return "quality20-desk" if strategy == "A" else "weekly-rev5-desk"
+def _account_id(strategy: str, environment: str) -> str:
+    owner = "unconfigured_operator" if environment == "MING_LOCAL_FORWARD" else "unconfigured_development"
+    return f"quality20-{owner}" if strategy == "A" else f"weekly-rev5-{owner}"
 
 
-def _empty_book(source: dict, *, test: bool) -> dict:
+def _empty_book(source: dict, *, test: bool, environment: str) -> dict:
     business_date = _date(source["date"])
     _ensure_first_session(source, business_date)
     sessions = _viewer_sessions(source)
@@ -186,7 +188,7 @@ def _empty_book(source: dict, *, test: bool) -> dict:
         "mode": "FORWARD_PAPER",
         "capital_model": "independent",
         "accounts": {
-            strategy: {"id": _account_id(strategy), "initial_cash_krw": INITIAL_CASH_KRW}
+            strategy: {"id": _account_id(strategy, environment), "initial_cash_krw": INITIAL_CASH_KRW}
             for strategy in STRATEGIES
         },
         "calendar_through": _viewer_calendar_through(source),
@@ -195,7 +197,7 @@ def _empty_book(source: dict, *, test: bool) -> dict:
         _METADATA_KEY: {
             "producer": PRODUCER_NAME,
             "schema_version": ROOT_SCHEMA_VERSION,
-            "environment": "TEST_FIXTURE" if test else "DESK_LOCAL_FORWARD",
+            "environment": "TEST_FIXTURE" if test else environment,
         },
     }
 
@@ -211,12 +213,12 @@ def _viewer_sessions(source: dict) -> list[dict]:
     ]
 
 
-def _load_book(path: Path, *, test: bool) -> dict:
+def _load_book(path: Path, *, test: bool, environment: str) -> dict:
     if not path.is_file():
         raise FileNotFoundError("forward ledger has not been initialized")
     book = _read_json(path)
     metadata = book.get(_METADATA_KEY)
-    expected_environment = "TEST_FIXTURE" if test else "DESK_LOCAL_FORWARD"
+    expected_environment = "TEST_FIXTURE" if test else environment
     if (
         not isinstance(metadata, dict)
         or metadata.get("producer") != PRODUCER_NAME
@@ -228,13 +230,15 @@ def _load_book(path: Path, *, test: bool) -> dict:
     if view["state"] != "ready":
         raise ValueError(f"existing forward ledger is not valid V1 JSON: {view['state']}")
     for strategy in STRATEGIES:
+        if book["accounts"][strategy]["id"] != _account_id(strategy, environment):
+            raise _ForwardLedgerIntegrityError(f"{strategy} account belongs to another environment")
         if book["accounts"][strategy]["initial_cash_krw"] != INITIAL_CASH_KRW:
             raise _ForwardLedgerIntegrityError(f"{strategy} initial cash differs from the frozen paper contract")
         _validate_strategy_history(book, strategy)
     return book
 
 
-def _validate_source(source: dict, *, allow_test: bool) -> bool:
+def _validate_source(source: dict, *, allow_test: bool, environment: str) -> bool:
     test = source["test"] is True
     if test and not allow_test:
         raise ValueError("TEST_FIXTURE inputs are accepted only by isolated Python tests")
@@ -242,6 +246,8 @@ def _validate_source(source: dict, *, allow_test: bool) -> bool:
         raise ValueError("allow_test=True requires an explicitly marked TEST_FIXTURE manifest")
     if not source["available_markets"]:
         raise ValueError("no verified KRX daily archive is available for this phase")
+    if not test and environment == "MING_LOCAL_FORWARD" and source.get("environment") != environment:
+        raise ValueError("MING evidence environment is missing or mismatched")
     return test
 
 
@@ -787,8 +793,13 @@ def _persist(
     validation_day: date,
     *,
     test: bool,
+    environment: str,
     before_replace: Callable[[], None] | None = None,
 ) -> None:
+    metadata = book.get(_METADATA_KEY)
+    expected_environment = "TEST_FIXTURE" if test else environment
+    if not isinstance(metadata, dict) or metadata.get("environment") != expected_environment:
+        raise ValueError("ledger environment changed before persistence")
     payload = json.dumps(book, ensure_ascii=False, sort_keys=True, indent=2, allow_nan=False) + "\n"
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary_path = None
@@ -826,10 +837,16 @@ def run_forward(
     ledger_path: Path,
     clock: Callable[[], datetime] = lambda: datetime.now(KST),
     allow_test: bool = False,
+    environment: str = "DESK_LOCAL_FORWARD",
 ) -> dict:
-    """Freeze a verified pre-open decision or settle an existing one, without networking."""
+    """The former KRX book is read-only. Only isolated TEST_FIXTURE replay may write."""
     if phase not in {"freeze", "settle"}:
         raise ValueError("phase must be freeze or settle")
+    if environment not in {"DESK_LOCAL_FORWARD", "MING_LOCAL_FORWARD"}:
+        raise ValueError("unsupported forward-paper environment")
+    validation_only = environment == "DESK_LOCAL_FORWARD" and not allow_test
+    if environment == "MING_LOCAL_FORWARD":
+        raise ValueError("KRX_LEGACY_READ_ONLY")
     input_path = Path(input_path).expanduser().absolute()
     archive_dir = Path(archive_dir).expanduser().absolute()
     ledger_path = Path(ledger_path).expanduser().absolute()
@@ -837,21 +854,24 @@ def run_forward(
         raise ValueError("evidence manifest and forward ledger must be separate files")
 
     lock_path = ledger_path.with_name(f"{ledger_path.name}.lock")
-    with exclusive_file_lock(lock_path):
+    with nullcontext() if validation_only else exclusive_file_lock(lock_path):
         source_check_time = _timestamp_now(clock)
         source = load_forward_input(
             input_path, archive_dir, phase=phase, now=source_check_time, allow_test=allow_test,
+            environment=environment,
         )
-        test = _validate_source(source, allow_test=allow_test)
+        test = _validate_source(source, allow_test=allow_test, environment=environment)
+        if validation_only:
+            raise ValueError("DESK_LOCAL_FORWARD is validation-only; KRX_LEGACY_READ_ONLY")
         now = _timestamp_now(clock)
         business_date = _date(source["date"])
 
         if ledger_path.exists():
-            book = _load_book(ledger_path, test=test)
+            book = _load_book(ledger_path, test=test, environment=environment)
         else:
             if phase != "freeze":
                 raise ValueError("settlement has no frozen A/B pre-open record and cannot be backfilled")
-            book = _empty_book(source, test=test)
+            book = _empty_book(source, test=test, environment=environment)
 
         if phase == "freeze":
             frozen = _freeze(book, source, now)
@@ -863,7 +883,8 @@ def run_forward(
                 if _timestamp_now(clock) >= open_at:
                     raise ValueError("the opening cutoff passed before the frozen decision could be saved")
 
-            _persist(book, ledger_path, business_date, test=test, before_replace=check_freeze_cutoff)
+            _persist(book, ledger_path, business_date, test=test, environment=environment,
+                     before_replace=check_freeze_cutoff)
             return frozen
 
         if not ledger_path.is_file():
@@ -903,7 +924,7 @@ def run_forward(
                 book["days"][index] = result["day"]
                 modified = True
         if modified:
-            _persist(book, ledger_path, business_date, test=test)
+            _persist(book, ledger_path, business_date, test=test, environment=environment)
         if not modified and all(
             day is not None and day["reconciliation"]["status"] == "RECONCILED"
             for day in days.values()

@@ -10,10 +10,12 @@ import { TOSS_OPENAPI_BASE_URL, readTossOpenApiConfig } from "../src/server/toss
 import { TossPriorityDailyCandlesService } from "../src/server/toss-priority-daily-candles.ts";
 import * as route from "../src/app/api/toss-priority-daily-candles/route.ts";
 
+import {approvedTestClient} from "./approved-toss-fixture.mjs";
+
 const businessDate = "2026-07-10";
 const clientId = "private-client-id-sentinel";
-const clientSecret = "private-client-secret-sentinel";
-const accessToken = "private-access-token-sentinel";
+const clientSecret = "synthetic-fixture-client-secret";
+const accessToken = "synthetic-fixture-access-token";
 
 function configured() {
   return readTossOpenApiConfig({
@@ -94,7 +96,7 @@ function pythonRouteFixture(projectRoot, tempRoot, databasePath) {
   return { status: 200, payload: JSON.parse(result.stdout) };
 }
 
-test("Next daily candles DTO matches the Python route and uses only stored Top2 symbols", async () => {
+test("Next daily candles DTO matches the Python route and uses only stored Top2 symbols", async (t) => {
   const projectRoot = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
   const tempRoot = mkdtempSync(join(tmpdir(), "stock-monitor-toss-candles-"));
   const databasePath = join(tempRoot, "fixture.db");
@@ -131,7 +133,7 @@ test("Next daily candles DTO matches the Python route and uses only stored Top2 
     };
     const service = new TossPriorityDailyCandlesService({
       config: configured(),
-      fetchImpl,
+      fetchImpl,client:await approvedTestClient(t,configured(),fetchImpl,()=>Date.parse("2026-07-13T01:00:00.000Z")),
       now: () => new Date("2026-07-13T01:00:00.000Z"),
     });
     const next = await service.getCandles(businessDate, 90);
@@ -185,7 +187,7 @@ test("disabled and empty Top2 candle requests do not call Toss", async () => {
   assert.equal(calls, 0);
 });
 
-test("future-only candle responses return the Python 409 DTO", async () => {
+test("future-only candle responses return the Python 409 DTO", async (t) => {
   const fetchImpl = async (input) => {
     const url = new URL(String(input));
     if (url.pathname === "/oauth2/token") return token();
@@ -193,7 +195,7 @@ test("future-only candle responses return the Python 409 DTO", async () => {
       { timestamp: "2026-07-13T00:00:00+09:00", openPrice: "1", highPrice: "2", lowPrice: "1", closePrice: "2", volume: "1", currency: "KRW" },
     ] } }));
   };
-  const service = new TossPriorityDailyCandlesService({ config: configured(), fetchImpl, loadSymbols: () => ["005930"] });
+  const service = new TossPriorityDailyCandlesService({ config: configured(), fetchImpl,client:await approvedTestClient(t,configured(),fetchImpl), loadSymbols: () => ["005930"] });
   const result = await service.getCandles(businessDate, 30);
   assert.equal(result.status, 409);
   assert.equal(result.payload.reason, "no_candles_before_top2_business_date");
@@ -201,7 +203,7 @@ test("future-only candle responses return the Python 409 DTO", async () => {
   assert.equal(result.payload.before, "2026-07-10T23:59:59+09:00");
 });
 
-test("upstream errors keep only safe metadata and abort the whole Top2 response", async () => {
+test("upstream errors keep only safe metadata and abort the whole Top2 response", async (t) => {
   let candleCalls = 0;
   const fetchImpl = async (input) => {
     const url = new URL(String(input));
@@ -210,7 +212,7 @@ test("upstream errors keep only safe metadata and abort the whole Top2 response"
     if (candleCalls === 1) return new Response(JSON.stringify({ result: { candles: [candleRows["005930"][0]] } }));
     return new Response(JSON.stringify({ code: "safe-provider_code-1", message: "private client-secret leaked here" }), { status: 503 });
   };
-  const service = new TossPriorityDailyCandlesService({ config: configured(), fetchImpl, loadSymbols: () => ["005930", "000660"] });
+  const service = new TossPriorityDailyCandlesService({ config: configured(), fetchImpl,client:await approvedTestClient(t,configured(),fetchImpl), loadSymbols: () => ["005930", "000660"] });
   const result = await service.getCandles(businessDate, 90);
   assert.equal(result.status, 502);
   assert.equal(result.payload.reason, "upstream_unavailable");
@@ -218,11 +220,11 @@ test("upstream errors keep only safe metadata and abort the whole Top2 response"
   assert.equal(result.payload.upstream_status, 503);
   assert.equal(result.payload.provider_code, "safe-provider_code-1");
   assert.deepEqual(result.payload.items, []);
-  assert.doesNotMatch(JSON.stringify(result.payload), /private client-secret leaked here|private-access-token-sentinel/);
+  assert.doesNotMatch(JSON.stringify(result.payload), /private client-secret leaked here|synthetic-fixture-access-token/);
   assert.equal(candleCalls, 2);
 });
 
-test("candles allow one automatic 401 token reissue and reject redirects and oversized data", async () => {
+test("candles never reissue after 401 and reject redirects and oversized data", async (t) => {
   let tokenCalls = 0;
   let candleCalls = 0;
   const fetchImpl = async (input) => {
@@ -232,19 +234,21 @@ test("candles allow one automatic 401 token reissue and reject redirects and ove
     if (candleCalls === 1) return new Response("private 401 body", { status: 401 });
     return new Response(JSON.stringify({ result: { candles: [candleRows["005930"][0]] } }));
   };
-  const service = new TossPriorityDailyCandlesService({ config: configured(), fetchImpl, loadSymbols: () => ["005930"] });
-  assert.equal((await service.getCandles(businessDate, 90)).status, 200);
-  assert.equal(tokenCalls, 2);
-  assert.equal(candleCalls, 2);
+  const service = new TossPriorityDailyCandlesService({ config: configured(), fetchImpl,client:await approvedTestClient(t,configured(),fetchImpl), loadSymbols: () => ["005930"] });
+  assert.equal((await service.getCandles(businessDate, 90)).status, 502);
+  assert.equal((await service.getCandles(businessDate, 90)).status, 502);
+  assert.equal(tokenCalls, 1);
+  assert.equal(candleCalls, 1);
 
   for (const response of [
     () => new Response("private redirect body", { status: 302, headers: { location: "https://attacker.example" } }),
     () => new Response(new Uint8Array(1_048_577), { status: 200 }),
   ]) {
+    const invalidFetch=async (input) => new URL(String(input)).pathname === "/oauth2/token" ? token() : response();
     const invalidService = new TossPriorityDailyCandlesService({
       config: configured(),
       loadSymbols: () => ["005930"],
-      fetchImpl: async (input) => new URL(String(input)).pathname === "/oauth2/token" ? token() : response(),
+      fetchImpl:invalidFetch,client:await approvedTestClient(t,configured(),invalidFetch),
     });
     const failed = await invalidService.getCandles(businessDate, 90);
     assert.equal(failed.status, 502);
@@ -265,4 +269,11 @@ test("daily candles route is GET-only and rejects invalid dates, integers, and c
   assert.equal((await unsupported.json()).reason, "unsupported_candle_count");
   const options = route.OPTIONS(new Request(`http://next.local/api/toss-priority-daily-candles?date=${businessDate}`, { method: "OPTIONS" }));
   assert.equal((await options).status, 405);
+});
+
+test("configured candle reader without owner grant sends no request",async()=>{
+ let calls=0;
+ const service=new TossPriorityDailyCandlesService({config:configured(),fetchImpl:async()=>{calls++;throw Error("unexpected");},loadSymbols:()=>["005930"]});
+ assert.equal((await service.getCandles(businessDate,90)).status,502);
+ assert.equal(calls,0);
 });

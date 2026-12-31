@@ -4,6 +4,7 @@ import type { DatabaseSync } from "node:sqlite";
 
 import { isBusinessDate } from "../domain/daily.ts";
 import { dateShift, isTradingBusinessDay, isTradingCalendarDateSupported } from "./observation-summary.ts";
+import { requiresSharedFinalProof, sharedFinalState } from "./shared-final-close.ts";
 
 const SOX_SOURCE_URL = "https://indexes.nasdaqomx.com/Index/History/SOX";
 const SEOUL = "Asia/Seoul";
@@ -100,6 +101,7 @@ export function buildMarketAtGlanceFromDatabase(
   if (!isBusinessDate(date) || date > today || (!current && !isTradingBusinessDay(date))) return null;
 
   const marketDate = current ? today : date;
+  if (requiresSharedFinalProof(marketDate) && sharedFinalState(database, marketDate)?.verified !== true) return null;
   const asOf = now.toISOString();
   const comparisonDate = adjacentTradingDay(marketDate, -1);
   const indexFilter = `

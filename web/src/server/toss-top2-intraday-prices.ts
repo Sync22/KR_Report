@@ -10,11 +10,12 @@ import {
   type Top2PriceSnapshot,
 } from "../domain/top2-intraday-prices.ts";
 import { isBusinessDate } from "../domain/daily.ts";
-import { localDateTime } from "./market-at-a-glance.ts";
+import { adjacentTradingDay, localDateTime } from "./market-at-a-glance.ts";
 import { isTradingBusinessDay } from "./observation-summary.ts";
 import { mainTossClient, type TossOpenApiClient, TossOpenApiError } from "./toss-openapi.ts";
 import { investorTradingForDate, readStoredContext } from "./toss-priority-quotes.ts";
 import { fetchNaverQuoteSnapshot } from "./priority-current-quotes.ts";
+import { productionKrDay } from "./toss-recurring-kr-proof.ts";
 
 // The verified calendar covers 2024–2026. The first session and CSAT open at 10:00.
 // On CSAT the feature still stops at 15:30, the upper bound for automatic reads.
@@ -210,6 +211,29 @@ export const tossTop2IntradayPricesService = new TossTop2IntradayPricesService(m
   readInvestorFlow: true,
 });
 
+function recurringCurrentDayRequired(date: string): boolean {
+  return date >= "2026-12-29" && process.env.NODE_ENV === "production" && process.env.COMPUTERNAME?.toUpperCase() === "UNCONFIGURED_OPERATOR";
+}
+
+export function currentTop2PreviousTradingDay(date: string, now: Date): string | null {
+  if (localDateTime(now, "Asia/Seoul").date !== date) return null;
+  if (recurringCurrentDayRequired(date)) {
+    const proof = productionKrDay(now.getTime(), date);
+    return proof?.state === "VERIFIED_TRADING_DAY" ? proof.previousTradingDay : null;
+  }
+  return adjacentTradingDay(date, -1);
+}
+
 export function currentTop2PriceSession(date: string, now: Date): Top2PriceSession | null {
-  return localDateTime(now, "Asia/Seoul").date === date ? top2PriceSession(date) : null;
+  if (localDateTime(now, "Asia/Seoul").date !== date) return null;
+  // The recurring owner, not the old year-bounded display calendar, determines
+  // today's operating window on MING. Never fall back to guessed hours when
+  // recurring proof is missing/closed/conflicting or approval is not active.
+  if (recurringCurrentDayRequired(date)) {
+    const proof = productionKrDay(now.getTime(), date);
+    if (!proof || proof.state !== "VERIFIED_TRADING_DAY" || proof.openAt === null || proof.closeAt === null) return null;
+    const end = Math.min(proof.closeAt, Date.parse(date + "T15:30:00+09:00"));
+    return proof.openAt < end ? { start: proof.openAt, end } : null;
+  }
+  return top2PriceSession(date);
 }

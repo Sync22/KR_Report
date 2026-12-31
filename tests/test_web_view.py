@@ -1472,7 +1472,7 @@ def test_web_view_archive_snapshot_batches_category_mapping_without_per_date_loo
     repository = StockMonitorRepository(config.db_path, timezone=config.timezone)
     repository.initialize()
     fetched_at = datetime(2026, 5, 8, 10, 0, 0)
-    for index, business_date in enumerate((date(2026, 5, 8), date(2026, 5, 9)), start=1):
+    for index, business_date in enumerate((date(2026, 5, 8), date(2026, 5, 11)), start=1):
         repository.insert_reports(
             [
                 Report(
@@ -5486,9 +5486,14 @@ def test_web_view_news_observation_keeps_unique_direct_evidence_after_later_empt
         _web_view_news_run(run_id="news-direct-repeat"),
         created_at=datetime(2026, 6, 2, 10, 5, 0),
     )
+    import hashlib
+    lanes=("flashnews","mainnews","ranknews","section_market_outlook","section_company_analysis")
+    digest=lambda value:hashlib.sha256(value.encode()).hexdigest()
+    source_receipt={"schema":1,"target_date":business_date.isoformat(),"expected_source_count":5,"fetched_source_count":5,"archived_source_count":5,"sources":[{"lane":lane,"fetched":True,"body_archived":True,"error_stage":None,"parse_state":"parsed","response_sha256":digest(lane),"parsed_count":1,"matched_count":0} for lane in lanes],"raw_archive_status":"stored","raw_archive_file":"synthetic/fixture.json","raw_archive_sha256":digest("synthetic archive"),"status":"complete"}
     later_empty_run = replace(
         _web_view_news_run(run_id="news-later-empty"),
         matched_count=0,
+        warnings=("source_receipt_v1:"+json.dumps(source_receipt),),
         created_at=datetime(2026, 6, 2, 15, 15, 0),
     )
     evidence = _web_view_news_evidence(run_id=first_run.run_id, evidence_key="same-direct-news")
@@ -8628,6 +8633,7 @@ def test_web_view_candidate_value_profile_keeps_report_basis_when_news_has_no_ma
         },
         news_badge={
             "available": True,
+            "latest_collection_status":"no_match",
             "display_label": "매칭 뉴스 없음",
             "direct_count": 0,
             "caution_count": 0,
@@ -8792,6 +8798,7 @@ def test_web_view_candidate_value_profile_keeps_no_match_from_reordering_support
         },
         news_badge={
             "available": True,
+            "latest_collection_status":"no_match",
             "display_label": "매칭 뉴스 없음",
             "direct_count": 0,
             "caution_count": 0,

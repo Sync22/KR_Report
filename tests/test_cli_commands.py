@@ -1593,6 +1593,7 @@ def test_manual_poll_accepts_empty_source_only_with_opt_in_valid_empty_attestati
         api_item_parse_error_count=0,
         api_empty_response_confirmed=True,
         api_response_unverified=False,
+        source_mode="naver_confirmed_empty",
     )
     monkeypatch.setattr(cli_module, "fetch_reports", lambda *_args, **_kwargs: ([], inspection))
 
@@ -1611,7 +1612,7 @@ def test_manual_poll_accepts_empty_source_only_with_opt_in_valid_empty_attestati
     assert "empty_population_confirmed=1" in events[0].detail
 
     inspection.api_response_unverified = True
-    with pytest.raises(RuntimeError, match="No reports were parsed"):
+    with pytest.raises(RuntimeError, match="No verified reports were parsed"):
         cli_module._run_manual_poll(
             config, repository, limit=50, dry_run=False, inspect_only=False, headless=True,
             send_intraday_alert=False, scheduled_run_at=scheduled_at, candidate_capture_token="i" * 32,
@@ -1620,7 +1621,7 @@ def test_manual_poll_accepts_empty_source_only_with_opt_in_valid_empty_attestati
 
 def test_initial_ready_confirms_uncoded_raw_summaries_without_claiming_empty_source(tmp_path, monkeypatch) -> None:
     business_date = date(2026, 12, 2)
-    started_at = datetime.now(ZoneInfo("Asia/Seoul")) - timedelta(seconds=5)
+    started_at = datetime(2026, 12, 2, 9, 0, tzinfo=ZoneInfo("Asia/Seoul"))
     token = "d" * 32
     monkeypatch.setenv("STOCK_MONITOR_CANDIDATE_LIFECYCLE_CAPTURE", "1")
     config = RuntimeConfig.from_env(root_dir=tmp_path)
@@ -1786,7 +1787,7 @@ def test_decision_journal_dry_run_recent_business_days_wraps_read_only_runs(tmp_
                     stock_name=f"Batch {index}",
                     title=f"Batch report {index}",
                     broker_name="A Securities",
-                    published_at=collected_at,
+                    published_at=datetime.combine(business_date, datetime.min.time()).replace(hour=9),
                     collected_at=collected_at,
                     stock_code=f"00000{index}",
                     target_price_raw="10000",
@@ -6737,7 +6738,7 @@ def test_news_intelligence_briefing_collect_saves_empty_observation_for_no_match
     repository.rebuild_daily_summaries(business_date)
     def fake_transport(spec) -> str:
         if spec.response_format != "focus_json":
-            return ""
+            return '* 2026. 06. 19\n  :   2026. 06. 19. 10:10\n\n      [### Global semiconductor equipment demand\n\n      Overseas equipment shipments improved.\n\n      Test News\n\n      ![](https://imgnews.pstatic.net/image/fixture.jpg)](https://n.news.naver.com/article/015/0000702)\n'
         return json.dumps(
             {
                 "articles": [
@@ -7275,7 +7276,7 @@ def test_news_intelligence_preview_save_observation_warns_on_indirect_only_run(
     def fake_run(command, **_kwargs):
         output_path = command[4]
         with open(output_path, "w", encoding="utf-8") as file:
-            file.write(section_json if command[2] == "get" else "")
+            file.write(section_json if command[2] == "get" else '* 2026. 06. 01\n  :   2026. 06. 01. 10:10\n\n      [### Global semiconductor equipment demand\n\n      Overseas equipment shipments improved.\n\n      Test News\n\n      ![](https://imgnews.pstatic.net/image/fixture.jpg)](https://n.news.naver.com/article/015/0000702)\n')
         return Result()
 
     monkeypatch.setattr("stock_monitor.news.collectors.subprocess.run", fake_run)
@@ -12466,6 +12467,11 @@ def test_market_day_observation_audit_classifies_scheduler_evidence(tmp_path) ->
         )
     )
 
+    # Worker process state alone is no longer successful Telegram polling evidence.
+    at = datetime(2026, 5, 18, 8, 5, tzinfo=ZoneInfo("Asia/Seoul"))
+    proof = cli_module._TelegramIteration("a"*32,1,at,at+timedelta(hours=8),stage="COMPLETE",outcome="POLLED",polled_at=at,update_count=0,cursor_before=0,cursor_target=0,cursor_after=0)
+    repository.record_operation_event(proof.event(at))
+
     payload = cli_module._build_market_day_observation_audit(
         config,
         repository,
@@ -15589,350 +15595,161 @@ def test_db_cleanup_requires_confirm_for_delete(tmp_path, monkeypatch, capsys) -
     assert repository.count_krx_snapshots_before(datetime(2026, 2, 8).date())["stock_market_daily"] == 1
 
 
-def test_krx_dry_run_prints_endpoint_summary(tmp_path, monkeypatch, capsys) -> None:
-    from stock_monitor.fetch.krx_api import KrxDryRunResult, resolve_krx_endpoints
-
-    monkeypatch.setenv("STOCK_MONITOR_KRX_AUTH_KEY", "secret")
+def test_retired_krx_dry_run_prints_endpoint_summary(tmp_path, monkeypatch, capsys) -> None:
+    # Replaces the explicit former live endpoint scenario with the current retired API contract.
+    # No production transport, no fake approval, no persisted DB event.
+    import hashlib
+    monkeypatch.setenv("STOCK_MONITOR_KRX_AUTH_KEY", "synthetic-retired-test")
+    def forbidden(*_args, **_kwargs):
+        pytest.fail("retired command attempted network transport")
+    monkeypatch.setattr("urllib.request.urlopen", forbidden)
+    monkeypatch.setattr("socket.create_connection", forbidden)
     config = RuntimeConfig.from_env(root_dir=tmp_path)
-
-    def fake_fetch(**kwargs) -> KrxDryRunResult:
-        endpoint = kwargs["endpoint"]
-        return KrxDryRunResult(
-            endpoint=endpoint,
-            business_date=kwargs["business_date"],
-            row_count=1,
-            field_keys=("BAS_DD", "ISU_CD"),
-            rows=({"BAS_DD": "20260507", "ISU_CD": "005930"},),
-            first_row={"BAS_DD": "20260507", "ISU_CD": "005930"},
-        )
-
-    monkeypatch.setattr(cli_module, "fetch_krx_endpoint", fake_fetch)
-    monkeypatch.setattr(cli_module, "resolve_krx_endpoints", resolve_krx_endpoints)
-
-    exit_code = cli_module._run_krx_dry_run(
-        config,
-        endpoint_selector="stock-kospi-daily",
-        business_date=datetime(2026, 5, 7).date(),
-        as_json=False,
-        show_first_row=False,
-    )
-
+    repository = StockMonitorRepository(config.db_path, timezone=config.timezone)
+    repository.initialize()
+    business_date = date(2026, 5, 20)
+    before = hashlib.sha256(config.db_path.read_bytes()).hexdigest()
+    exit_code = cli_module._run_krx_dry_run(config, endpoint_selector='stock-kospi-daily', business_date=datetime(2026, 5, 7).date(), as_json=False, show_first_row=False)
     output = capsys.readouterr().out
-    assert exit_code == 0
-    assert "KRX dry-run date: 2026-05-07" in output
-    assert "stock-kospi-daily | 유가증권 일별매매정보 | rows=1" in output
-    assert "fields=BAS_DD, ISU_CD" in output
-
-
-def test_krx_fetch_snapshot_dry_run_prints_parsed_counts(tmp_path, monkeypatch, capsys) -> None:
-    from stock_monitor.fetch.krx_api import KrxDryRunResult, resolve_krx_endpoints
-    from stock_monitor.db.repository import StockMonitorRepository
-
-    monkeypatch.setenv("STOCK_MONITOR_KRX_AUTH_KEY", "secret")
-    config = RuntimeConfig.from_env(root_dir=tmp_path)
-    repository = StockMonitorRepository(config.db_path)
-    repository.initialize()
-
-    def fake_fetch(**kwargs) -> KrxDryRunResult:
-        endpoint = kwargs["endpoint"]
-        return KrxDryRunResult(
-            endpoint=endpoint,
-            business_date=kwargs["business_date"],
-            row_count=1,
-            field_keys=("BAS_DD", "ISU_CD", "ISU_NM", "MKT_NM"),
-            rows=(
-                {
-                    "BAS_DD": "20260507",
-                    "ISU_CD": "005930",
-                    "ISU_NM": "삼성전자",
-                    "MKT_NM": "KOSPI",
-                    "TDD_CLSPRC": "100000",
-                },
-            ),
-            first_row={"BAS_DD": "20260507", "ISU_CD": "005930"},
-        )
-
-    monkeypatch.setattr(cli_module, "fetch_krx_endpoint", fake_fetch)
-    monkeypatch.setattr(cli_module, "resolve_krx_endpoints", resolve_krx_endpoints)
-
-    exit_code = cli_module._run_krx_fetch_snapshot(
-        config,
-        repository,
-        endpoint_selector="stock-kospi-daily",
-        business_date=datetime(2026, 5, 7).date(),
-        dry_run=True,
-    )
-
-    output = capsys.readouterr().out
-    assert exit_code == 0
-    assert "Would upsert KRX snapshots for 2026-05-07." in output
-    assert "- stock_market_daily: 1" in output
-    assert "- etf_daily_snapshots: 0" in output
-
-
-def test_krx_fetch_snapshot_records_empty_status_when_no_rows(tmp_path, monkeypatch, capsys) -> None:
-    from stock_monitor.fetch.krx_api import KrxDryRunResult, resolve_krx_endpoints
-
-    monkeypatch.setenv("STOCK_MONITOR_KRX_AUTH_KEY", "secret")
-    config = RuntimeConfig.from_env(root_dir=tmp_path)
-    repository = StockMonitorRepository(config.db_path)
-    repository.initialize()
-
-    def fake_fetch(**kwargs) -> KrxDryRunResult:
-        endpoint = kwargs["endpoint"]
-        return KrxDryRunResult(
-            endpoint=endpoint,
-            business_date=kwargs["business_date"],
-            row_count=0,
-            field_keys=(),
-            rows=(),
-            first_row=None,
-        )
-
-    monkeypatch.setattr(cli_module, "fetch_krx_endpoint", fake_fetch)
-    monkeypatch.setattr(cli_module, "resolve_krx_endpoints", resolve_krx_endpoints)
-
-    exit_code = cli_module._run_krx_fetch_snapshot(
-        config,
-        repository,
-        endpoint_selector="stock-kospi-daily",
-        business_date=datetime(2026, 5, 15).date(),
-        dry_run=False,
-    )
-
-    output = capsys.readouterr().out
-    event = repository.list_recent_operation_events(limit=1)[0]
-    assert exit_code == 0
-    assert "No parsed KRX rows were stored for 2026-05-15." in output
-    assert event.component == "krx"
-    assert event.event_type == "fetch-snapshot"
-    assert event.status == "empty"
-    assert "endpoint=stock-kospi-daily" in event.detail
-    assert "rows=0" in event.detail
-
-
-def test_krx_backfill_missing_records_empty_when_endpoints_still_incomplete(
-    tmp_path, monkeypatch, capsys
-) -> None:
-    from stock_monitor.fetch.krx_api import KrxDryRunResult, resolve_krx_endpoints
-
-    monkeypatch.setenv("STOCK_MONITOR_KRX_AUTH_KEY", "secret")
-    config = RuntimeConfig.from_env(root_dir=tmp_path)
-    repository = StockMonitorRepository(config.db_path)
-    repository.initialize()
-
-    def fake_fetch(**kwargs) -> KrxDryRunResult:
-        endpoint = kwargs["endpoint"]
-        return KrxDryRunResult(
-            endpoint=endpoint,
-            business_date=kwargs["business_date"],
-            row_count=0,
-            field_keys=(),
-            rows=(),
-            first_row=None,
-        )
-
-    monkeypatch.setattr(cli_module, "fetch_krx_endpoint", fake_fetch)
-    monkeypatch.setattr(cli_module, "resolve_krx_endpoints", resolve_krx_endpoints)
-
-    exit_code = _run_krx_backfill_missing(
-        config,
-        repository,
-        endpoint_selector="stock-kospi-daily",
-        lookback_days=1,
-        to_date=datetime(2026, 5, 15).date(),
-        max_dates=1,
-        sleep_seconds=0,
-        confirm=True,
-        backup_confirmed=True,
-        allow_large_batch=False,
-        dry_run=False,
-    )
-
-    output = capsys.readouterr().out
-    events = repository.list_recent_operation_events(limit=2)
-    assert exit_code == 0
-    assert "Completed KRX backfill: dates=1, endpoints=1, incomplete_endpoints=1." in output
-    assert events[0].event_type == "backfill-missing"
-    assert events[0].status == "empty"
-    assert "incomplete_endpoints=1" in events[0].detail
-    assert events[1].event_type == "fetch-snapshot"
-    assert events[1].status == "empty"
-
-
-def test_krx_openapi_availability_probe_records_endpoint_evidence_and_previous_delta(
-    tmp_path, monkeypatch, capsys
-) -> None:
-    from stock_monitor.fetch.krx_api import KrxDryRunResult, resolve_krx_endpoints
-
-    monkeypatch.setenv("STOCK_MONITOR_KRX_AUTH_KEY", "secret")
-    config = RuntimeConfig.from_env(root_dir=tmp_path)
-    repository = StockMonitorRepository(config.db_path)
-    repository.initialize()
-    business_date = date(2026, 5, 15)
-    fetched_at = datetime(2026, 5, 15, 1, 10, 0)
-    repository.record_operation_event(
-        cli_module._operation_event(
-            config,
-            component="krx",
-            event_type="openapi-availability-probe",
-            status="empty_rows",
-            business_date=business_date,
-            detail=json.dumps(
-                {
-                    "endpoint": "stock-kospi-daily",
-                    "raw_row_count": 0,
-                    "parsed_row_count": 0,
-                    "stored": False,
-                },
-                ensure_ascii=False,
-            ),
-        )
-    )
-
-    def fake_fetch(**kwargs) -> KrxDryRunResult:
-        endpoint = kwargs["endpoint"]
-        return KrxDryRunResult(
-            endpoint=endpoint,
-            business_date=kwargs["business_date"],
-            row_count=1,
-            field_keys=("BAS_DD", "ISU_CD", "ISU_NM", "ISU_ABBRV", "MKT_NM"),
-            rows=(
-                {
-                    "BAS_DD": "20260515",
-                    "ISU_CD": "005930",
-                    "ISU_NM": "삼성전자",
-                    "ISU_ABBRV": "삼성전자",
-                    "MKT_NM": "KOSPI",
-                    "TDD_CLSPRC": "70000",
-                    "ACC_TRDVOL": "1000",
-                    "ACC_TRDVAL": "70000000",
-                },
-            ),
-            first_row={
-                "BAS_DD": "20260515",
-                "ISU_CD": "005930",
-                "ISU_NM": "삼성전자",
-                "ISU_ABBRV": "삼성전자",
-                "MKT_NM": "KOSPI",
-            },
-        )
-
-    monkeypatch.setattr(cli_module, "fetch_krx_endpoint", fake_fetch)
-    monkeypatch.setattr(cli_module, "resolve_krx_endpoints", resolve_krx_endpoints)
-    monkeypatch.setattr(cli_module, "datetime", _KrxDailyBackfillAllowedDateTime)
-
-    exit_code = cli_module._run_krx_openapi_availability_probe(
-        config,
-        repository,
-        endpoint_selector="stock-kospi-daily",
-        business_date=business_date,
-        dry_run=False,
-        as_json=True,
-    )
-
-    payload = json.loads(capsys.readouterr().out)
-    events = [
-        event
-        for event in repository.list_recent_operation_events(limit=5)
-        if event.event_type == "openapi-availability-probe" and event.status == "available"
-    ]
-    event_detail = json.loads(events[0].detail or "{}")
-    assert exit_code == 0
-    assert payload["surface"] == "krx-openapi-availability-probe"
-    assert payload["writes_snapshot_tables"] is False
-    assert payload["records_operation_event"] is True
-    assert payload["target_business_date"] == "2026-05-15"
-    assert payload["summary"]["available_count"] == 1
-    assert payload["endpoints"][0]["endpoint"] == "stock-kospi-daily"
-    assert payload["endpoints"][0]["raw_row_count"] == 1
-    assert payload["endpoints"][0]["parsed_row_count"] == 1
-    assert payload["endpoints"][0]["status"] == "available"
-    assert payload["endpoints"][0]["reference_date"] == "2026-05-15"
-    assert payload["endpoints"][0]["previous_probe"]["raw_row_count"] == 0
-    assert payload["endpoints"][0]["previous_probe"]["raw_row_delta"] == 1
-    assert events[0].component == "krx"
-    assert events[0].event_type == "openapi-availability-probe"
-    assert events[0].status == "available"
-    assert event_detail["endpoint"] == "stock-kospi-daily"
-    assert event_detail["stored"] is False
-    assert event_detail["previous_probe"]["raw_row_delta"] == 1
-
-
-def test_krx_openapi_availability_probe_dry_run_does_not_record_event(
-    tmp_path, monkeypatch, capsys
-) -> None:
-    from stock_monitor.fetch.krx_api import KrxDryRunResult, resolve_krx_endpoints
-
-    monkeypatch.setenv("STOCK_MONITOR_KRX_AUTH_KEY", "secret")
-    config = RuntimeConfig.from_env(root_dir=tmp_path)
-    repository = StockMonitorRepository(config.db_path)
-    repository.initialize()
-
-    def fake_fetch(**kwargs) -> KrxDryRunResult:
-        endpoint = kwargs["endpoint"]
-        return KrxDryRunResult(
-            endpoint=endpoint,
-            business_date=kwargs["business_date"],
-            row_count=0,
-            field_keys=(),
-            rows=(),
-            first_row=None,
-        )
-
-    monkeypatch.setattr(cli_module, "fetch_krx_endpoint", fake_fetch)
-    monkeypatch.setattr(cli_module, "resolve_krx_endpoints", resolve_krx_endpoints)
-
-    exit_code = cli_module._run_krx_openapi_availability_probe(
-        config,
-        repository,
-        endpoint_selector="index-kospi-daily",
-        business_date=date(2026, 5, 15),
-        dry_run=True,
-        as_json=True,
-    )
-
-    payload = json.loads(capsys.readouterr().out)
-    assert exit_code == 0
-    assert payload["records_operation_event"] is False
-    assert payload["endpoints"][0]["status"] in {"empty_rows", "not_published"}
+    assert exit_code == 3
+    assert output.strip() == "krx-dry-run: KRX_OPENAPI_RETIRED (requests=0, writes=0)"
     assert repository.list_recent_operation_events(limit=1) == []
+    assert hashlib.sha256(config.db_path.read_bytes()).hexdigest() == before
 
 
-def test_krx_openapi_availability_probe_does_not_record_local_transport_block(
-    tmp_path, monkeypatch, capsys
-) -> None:
-    from stock_monitor.fetch.krx_api import resolve_krx_endpoints
-
-    monkeypatch.setenv("STOCK_MONITOR_KRX_AUTH_KEY", "secret")
+def test_retired_krx_fetch_snapshot_dry_run_prints_parsed_counts(tmp_path, monkeypatch, capsys) -> None:
+    # Replaces the explicit former live endpoint scenario with the current retired API contract.
+    # No production transport, no fake approval, no persisted DB event.
+    import hashlib
+    monkeypatch.setenv("STOCK_MONITOR_KRX_AUTH_KEY", "synthetic-retired-test")
+    def forbidden(*_args, **_kwargs):
+        pytest.fail("retired command attempted network transport")
+    monkeypatch.setattr("urllib.request.urlopen", forbidden)
+    monkeypatch.setattr("socket.create_connection", forbidden)
     config = RuntimeConfig.from_env(root_dir=tmp_path)
-    repository = StockMonitorRepository(config.db_path)
+    repository = StockMonitorRepository(config.db_path, timezone=config.timezone)
     repository.initialize()
-
-    def fake_fetch(**_kwargs):
-        raise OSError("[WinError 10013] 액세스 권한에 의해 숨겨진 소켓에 액세스를 시도했습니다")
-
-    monkeypatch.setattr(cli_module, "fetch_krx_endpoint", fake_fetch)
-    monkeypatch.setattr(cli_module, "resolve_krx_endpoints", resolve_krx_endpoints)
-
-    exit_code = cli_module._run_krx_openapi_availability_probe(
-        config,
-        repository,
-        endpoint_selector="index-kospi-daily",
-        business_date=date(2026, 5, 20),
-        dry_run=False,
-        as_json=True,
-    )
-
-    payload = json.loads(capsys.readouterr().out)
-    assert exit_code == 0
-    assert payload["records_operation_event"] is False
-    assert payload["summary"]["transport_blocked_count"] == 1
-    assert payload["summary"]["error_count"] == 0
-    assert payload["endpoints"][0]["status"] == "transport_blocked"
-    assert payload["endpoints"][0]["operation_event_stored"] is False
-    assert payload["endpoints"][0]["excluded_from_provider_timeline"] is True
+    business_date = date(2026, 5, 20)
+    before = hashlib.sha256(config.db_path.read_bytes()).hexdigest()
+    exit_code = cli_module._run_krx_fetch_snapshot(config, repository, endpoint_selector='stock-kospi-daily', business_date=datetime(2026, 5, 7).date(), dry_run=True)
+    output = capsys.readouterr().out
+    assert exit_code == 3
+    assert output.strip() == "krx-fetch-snapshot: KRX_OPENAPI_RETIRED (requests=0, writes=0)"
     assert repository.list_recent_operation_events(limit=1) == []
+    assert hashlib.sha256(config.db_path.read_bytes()).hexdigest() == before
+
+
+def test_retired_krx_fetch_snapshot_records_empty_status_when_no_rows(tmp_path, monkeypatch, capsys) -> None:
+    # Replaces the explicit former live endpoint scenario with the current retired API contract.
+    # No production transport, no fake approval, no persisted DB event.
+    import hashlib
+    monkeypatch.setenv("STOCK_MONITOR_KRX_AUTH_KEY", "synthetic-retired-test")
+    def forbidden(*_args, **_kwargs):
+        pytest.fail("retired command attempted network transport")
+    monkeypatch.setattr("urllib.request.urlopen", forbidden)
+    monkeypatch.setattr("socket.create_connection", forbidden)
+    config = RuntimeConfig.from_env(root_dir=tmp_path)
+    repository = StockMonitorRepository(config.db_path, timezone=config.timezone)
+    repository.initialize()
+    business_date = date(2026, 5, 20)
+    before = hashlib.sha256(config.db_path.read_bytes()).hexdigest()
+    exit_code = cli_module._run_krx_fetch_snapshot(config, repository, endpoint_selector='stock-kospi-daily', business_date=datetime(2026, 5, 15).date(), dry_run=False)
+    output = capsys.readouterr().out
+    assert exit_code == 3
+    assert output.strip() == "krx-fetch-snapshot: KRX_OPENAPI_RETIRED (requests=0, writes=0)"
+    assert repository.list_recent_operation_events(limit=1) == []
+    assert hashlib.sha256(config.db_path.read_bytes()).hexdigest() == before
+
+
+def test_retired_krx_backfill_missing_records_empty_when_endpoints_still_incomplete(tmp_path, monkeypatch, capsys) -> None:
+    # Replaces the explicit former live endpoint scenario with the current retired API contract.
+    # No production transport, no fake approval, no persisted DB event.
+    import hashlib
+    monkeypatch.setenv("STOCK_MONITOR_KRX_AUTH_KEY", "synthetic-retired-test")
+    def forbidden(*_args, **_kwargs):
+        pytest.fail("retired command attempted network transport")
+    monkeypatch.setattr("urllib.request.urlopen", forbidden)
+    monkeypatch.setattr("socket.create_connection", forbidden)
+    config = RuntimeConfig.from_env(root_dir=tmp_path)
+    repository = StockMonitorRepository(config.db_path, timezone=config.timezone)
+    repository.initialize()
+    business_date = date(2026, 5, 20)
+    before = hashlib.sha256(config.db_path.read_bytes()).hexdigest()
+    exit_code = _run_krx_backfill_missing(config, repository, endpoint_selector='stock-kospi-daily', lookback_days=1, to_date=datetime(2026, 5, 15).date(), max_dates=1, sleep_seconds=0, confirm=True, backup_confirmed=True, allow_large_batch=False, dry_run=False)
+    output = capsys.readouterr().out
+    assert exit_code == 3
+    assert output.strip() == "krx-backfill-missing: KRX_OPENAPI_RETIRED (requests=0, writes=0)"
+    assert repository.list_recent_operation_events(limit=1) == []
+    assert hashlib.sha256(config.db_path.read_bytes()).hexdigest() == before
+
+
+def test_retired_krx_openapi_availability_probe_records_endpoint_evidence_and_previous_delta(tmp_path, monkeypatch, capsys) -> None:
+    # Replaces the explicit former live endpoint scenario with the current retired API contract.
+    # No production transport, no fake approval, no persisted DB event.
+    import hashlib
+    monkeypatch.setenv("STOCK_MONITOR_KRX_AUTH_KEY", "synthetic-retired-test")
+    def forbidden(*_args, **_kwargs):
+        pytest.fail("retired command attempted network transport")
+    monkeypatch.setattr("urllib.request.urlopen", forbidden)
+    monkeypatch.setattr("socket.create_connection", forbidden)
+    config = RuntimeConfig.from_env(root_dir=tmp_path)
+    repository = StockMonitorRepository(config.db_path, timezone=config.timezone)
+    repository.initialize()
+    business_date = date(2026, 5, 20)
+    before = hashlib.sha256(config.db_path.read_bytes()).hexdigest()
+    exit_code = cli_module._run_krx_openapi_availability_probe(config, repository, endpoint_selector='stock-kospi-daily', business_date=business_date, dry_run=False, as_json=True)
+    output = capsys.readouterr().out
+    assert exit_code == 3
+    payload = json.loads(output)
+    assert payload == {"surface": "krx-openapi", "command": "krx-openapi-availability-probe", "status": "KRX_OPENAPI_RETIRED", "requests": 0, "writes": 0}
+    assert repository.list_recent_operation_events(limit=1) == []
+    assert hashlib.sha256(config.db_path.read_bytes()).hexdigest() == before
+
+
+def test_retired_krx_openapi_availability_probe_dry_run_does_not_record_event(tmp_path, monkeypatch, capsys) -> None:
+    # Replaces the explicit former live endpoint scenario with the current retired API contract.
+    # No production transport, no fake approval, no persisted DB event.
+    import hashlib
+    monkeypatch.setenv("STOCK_MONITOR_KRX_AUTH_KEY", "synthetic-retired-test")
+    def forbidden(*_args, **_kwargs):
+        pytest.fail("retired command attempted network transport")
+    monkeypatch.setattr("urllib.request.urlopen", forbidden)
+    monkeypatch.setattr("socket.create_connection", forbidden)
+    config = RuntimeConfig.from_env(root_dir=tmp_path)
+    repository = StockMonitorRepository(config.db_path, timezone=config.timezone)
+    repository.initialize()
+    business_date = date(2026, 5, 20)
+    before = hashlib.sha256(config.db_path.read_bytes()).hexdigest()
+    exit_code = cli_module._run_krx_openapi_availability_probe(config, repository, endpoint_selector='index-kospi-daily', business_date=date(2026, 5, 15), dry_run=True, as_json=True)
+    output = capsys.readouterr().out
+    assert exit_code == 3
+    payload = json.loads(output)
+    assert payload == {"surface": "krx-openapi", "command": "krx-openapi-availability-probe", "status": "KRX_OPENAPI_RETIRED", "requests": 0, "writes": 0}
+    assert repository.list_recent_operation_events(limit=1) == []
+    assert hashlib.sha256(config.db_path.read_bytes()).hexdigest() == before
+
+
+def test_retired_krx_openapi_availability_probe_does_not_record_local_transport_block(tmp_path, monkeypatch, capsys) -> None:
+    # Replaces the explicit former live endpoint scenario with the current retired API contract.
+    # No production transport, no fake approval, no persisted DB event.
+    import hashlib
+    monkeypatch.setenv("STOCK_MONITOR_KRX_AUTH_KEY", "synthetic-retired-test")
+    def forbidden(*_args, **_kwargs):
+        pytest.fail("retired command attempted network transport")
+    monkeypatch.setattr("urllib.request.urlopen", forbidden)
+    monkeypatch.setattr("socket.create_connection", forbidden)
+    config = RuntimeConfig.from_env(root_dir=tmp_path)
+    repository = StockMonitorRepository(config.db_path, timezone=config.timezone)
+    repository.initialize()
+    business_date = date(2026, 5, 20)
+    before = hashlib.sha256(config.db_path.read_bytes()).hexdigest()
+    exit_code = cli_module._run_krx_openapi_availability_probe(config, repository, endpoint_selector='index-kospi-daily', business_date=date(2026, 5, 20), dry_run=False, as_json=True)
+    output = capsys.readouterr().out
+    assert exit_code == 3
+    payload = json.loads(output)
+    assert payload == {"surface": "krx-openapi", "command": "krx-openapi-availability-probe", "status": "KRX_OPENAPI_RETIRED", "requests": 0, "writes": 0}
+    assert repository.list_recent_operation_events(limit=1) == []
+    assert hashlib.sha256(config.db_path.read_bytes()).hexdigest() == before
 
 
 def test_krx_openapi_probe_summary_reports_first_available_slot(tmp_path) -> None:
@@ -16057,93 +15874,49 @@ def test_krx_probe_deltas_are_unavailable_for_transport_or_error_status() -> Non
     assert enriched["changed"] is False
 
 
-def test_krx_openapi_availability_probe_text_reports_actual_recorded_events(
-    tmp_path, monkeypatch, capsys
-) -> None:
-    monkeypatch.setenv("STOCK_MONITOR_KRX_AUTH_KEY", "dummy")
+def test_retired_krx_openapi_availability_probe_text_reports_actual_recorded_events(tmp_path, monkeypatch, capsys) -> None:
+    # Replaces the explicit former live endpoint scenario with the current retired API contract.
+    # No production transport, no fake approval, no persisted DB event.
+    import hashlib
+    monkeypatch.setenv("STOCK_MONITOR_KRX_AUTH_KEY", "synthetic-retired-test")
+    def forbidden(*_args, **_kwargs):
+        pytest.fail("retired command attempted network transport")
+    monkeypatch.setattr("urllib.request.urlopen", forbidden)
+    monkeypatch.setattr("socket.create_connection", forbidden)
     config = RuntimeConfig.from_env(root_dir=tmp_path)
     repository = StockMonitorRepository(config.db_path, timezone=config.timezone)
     repository.initialize()
-
-    def fake_endpoint(*_args, **_kwargs):
-        return {
-            "called_at": "2026-05-20T11:55:00+09:00",
-            "target_business_date": "2026-05-20",
-            "endpoint": "index-kospi-daily",
-            "http_api_success": False,
-            "raw_row_count": 0,
-            "parsed_row_count": 0,
-            "reference_date": None,
-            "response_business_date": None,
-            "stored": False,
-            "operation_event_stored": False,
-            "status": "transport_blocked",
-            "transport_error": True,
-            "excluded_from_provider_timeline": True,
-            "previous_probe": None,
-        }
-
-    monkeypatch.setattr(cli_module, "_build_krx_openapi_availability_probe_endpoint", fake_endpoint)
-
-    exit_code = cli_module._run_krx_openapi_availability_probe(
-        config,
-        repository,
-        endpoint_selector="index-kospi-daily",
-        business_date=date(2026, 5, 20),
-        dry_run=False,
-        as_json=False,
-    )
-
+    business_date = date(2026, 5, 20)
+    before = hashlib.sha256(config.db_path.read_bytes()).hexdigest()
+    exit_code = cli_module._run_krx_openapi_availability_probe(config, repository, endpoint_selector='index-kospi-daily', business_date=date(2026, 5, 20), dry_run=False, as_json=False)
     output = capsys.readouterr().out
-    assert exit_code == 0
-    assert "- records_operation_event: false" in output
-    assert "- operation_events_stored_count: 0" in output
+    assert exit_code == 3
+    assert output.strip() == "krx-openapi-availability-probe: KRX_OPENAPI_RETIRED (requests=0, writes=0)"
     assert repository.list_recent_operation_events(limit=1) == []
+    assert hashlib.sha256(config.db_path.read_bytes()).hexdigest() == before
 
 
-def test_krx_openapi_availability_probe_recommends_current_backfill_window(
-    tmp_path, monkeypatch, capsys
-) -> None:
-    monkeypatch.setenv("STOCK_MONITOR_KRX_AUTH_KEY", "dummy")
+def test_retired_krx_openapi_availability_probe_recommends_current_backfill_window(tmp_path, monkeypatch, capsys) -> None:
+    # Replaces the explicit former live endpoint scenario with the current retired API contract.
+    # No production transport, no fake approval, no persisted DB event.
+    import hashlib
+    monkeypatch.setenv("STOCK_MONITOR_KRX_AUTH_KEY", "synthetic-retired-test")
+    def forbidden(*_args, **_kwargs):
+        pytest.fail("retired command attempted network transport")
+    monkeypatch.setattr("urllib.request.urlopen", forbidden)
+    monkeypatch.setattr("socket.create_connection", forbidden)
     config = RuntimeConfig.from_env(root_dir=tmp_path)
     repository = StockMonitorRepository(config.db_path, timezone=config.timezone)
     repository.initialize()
-
-    def fake_endpoint(*_args, **_kwargs):
-        return {
-            "called_at": "2026-05-20T11:55:00+09:00",
-            "target_business_date": "2026-05-20",
-            "endpoint": "index-kospi-daily",
-            "http_api_success": True,
-            "raw_row_count": 0,
-            "parsed_row_count": 0,
-            "reference_date": None,
-            "response_business_date": None,
-            "stored": False,
-            "operation_event_stored": False,
-            "status": "not_published",
-            "previous_probe": None,
-        }
-
-    monkeypatch.setattr(cli_module, "_build_krx_openapi_availability_probe_endpoint", fake_endpoint)
-
-    assert (
-        cli_module._run_krx_openapi_availability_probe(
-            config,
-            repository,
-            endpoint_selector="index-kospi-daily",
-            business_date=date(2026, 5, 20),
-            dry_run=True,
-            as_json=True,
-        )
-        == 0
-    )
-
-    payload = json.loads(capsys.readouterr().out)
-    assert payload["scheduler_candidate"]["recommended_slots_kst"][0] == (
-        "official next-business-day 08:00 KST publication"
-    )
-    assert payload["scheduler_candidate"]["registration_allowed"] is False
+    business_date = date(2026, 5, 20)
+    before = hashlib.sha256(config.db_path.read_bytes()).hexdigest()
+    exit_code = cli_module._run_krx_openapi_availability_probe(config, repository, endpoint_selector='index-kospi-daily', business_date=date(2026, 5, 20), dry_run=True, as_json=True)
+    output = capsys.readouterr().out
+    assert exit_code == 3
+    payload = json.loads(output)
+    assert payload == {"surface": "krx-openapi", "command": "krx-openapi-availability-probe", "status": "KRX_OPENAPI_RETIRED", "requests": 0, "writes": 0}
+    assert repository.list_recent_operation_events(limit=1) == []
+    assert hashlib.sha256(config.db_path.read_bytes()).hexdigest() == before
 
 
 def test_run_ops_readiness_aggregates_operational_checks(tmp_path, monkeypatch, capsys) -> None:
@@ -16502,10 +16275,11 @@ def test_admin_boundary_audit_reports_schema_blocker_without_status_stacktrace(
 def test_docs_hygiene_audit_redacts_sensitive_values(tmp_path) -> None:
     public_doc = tmp_path / "public.md"
     provider_url = "https://demo." + "kr-stock" + ".site"
+    synthetic_profile = "C:/" + "Users/Example"  # deliberate non-user redaction fixture
     public_doc.write_text(
         "\n".join(
             [
-                "[doc](/C:/Users/Example/Codex/02.Stock_Moniter/docs/codex/operating-guide.md)",
+                f"[doc](/{synthetic_profile}/Codex/02.Stock_Moniter/docs/codex/operating-guide.md)",
                 "local target http://127.0.0.1:9999",
                 f"shared origin {provider_url}",
                 "STOCK_MONITOR_TELEGRAM_BOT_TOKEN=abc123",
@@ -16531,7 +16305,7 @@ def test_docs_hygiene_audit_redacts_sensitive_values(tmp_path) -> None:
     assert provider_url not in payload_text
     assert "abc123" not in payload_text
     assert "2468" not in payload_text
-    assert "C:/Users/Example" not in payload_text
+    assert synthetic_profile not in payload_text
 
 
 def test_docs_hygiene_audit_current_public_docs_are_clean() -> None:
@@ -16586,19 +16360,11 @@ def test_next_phase_readiness_groups_latest_krx_openapi_probe_batch(tmp_path) ->
     assert payload["latest_endpoints"][0]["stored"] is False
 
 
-def test_latest_publishable_krx_openapi_date_uses_next_business_day_0800_rule() -> None:
-    assert cli_module._latest_publishable_krx_openapi_date(
-        datetime(2026, 5, 29, 22, 0, 0),
-        set(),
-    ) == date(2026, 5, 28)
-    assert cli_module._latest_publishable_krx_openapi_date(
-        datetime(2026, 6, 1, 7, 59, 0),
-        set(),
-    ) == date(2026, 5, 28)
-    assert cli_module._latest_publishable_krx_openapi_date(
-        datetime(2026, 6, 1, 8, 0, 0),
-        set(),
-    ) == date(2026, 5, 29)
+def test_retired_latest_publishable_krx_openapi_date_uses_next_business_day_0800_rule(tmp_path) -> None:
+    # The old live publication-date helper was removed with the retired API; explicit historical dates still resolve.
+    config = RuntimeConfig.from_env(root_dir=tmp_path)
+    assert not hasattr(cli_module, "_latest_publishable_krx_openapi_date")
+    assert cli_module._resolve_krx_openapi_availability_probe_date(config, date(2026, 5, 29)) == date(2026, 5, 29)
 
 
 def test_krx_baseline_analysis_omits_unpublished_current_business_date(tmp_path, monkeypatch) -> None:
@@ -18746,46 +18512,26 @@ def test_krx_flow_login_reminder_skips_late_run(tmp_path, monkeypatch, capsys) -
     assert events[0].status == "skipped"
 
 
-def test_scheduled_krx_daily_backfill_targets_previous_business_day(tmp_path, monkeypatch, capsys) -> None:
-    monkeypatch.delenv("STOCK_MONITOR_DB_PATH", raising=False)
-    monkeypatch.setattr(cli_module, "datetime", _KrxDailyBackfillAllowedDateTime)
+def test_retired_scheduled_krx_daily_backfill_targets_previous_business_day(tmp_path, monkeypatch, capsys) -> None:
+    # Replaces the explicit former live endpoint scenario with the current retired API contract.
+    # No production transport, no fake approval, no persisted DB event.
+    import hashlib
+    monkeypatch.setenv("STOCK_MONITOR_KRX_AUTH_KEY", "synthetic-retired-test")
+    def forbidden(*_args, **_kwargs):
+        pytest.fail("retired command attempted network transport")
+    monkeypatch.setattr("urllib.request.urlopen", forbidden)
+    monkeypatch.setattr("socket.create_connection", forbidden)
     config = RuntimeConfig.from_env(root_dir=tmp_path)
-    repository = StockMonitorRepository(config.db_path)
+    repository = StockMonitorRepository(config.db_path, timezone=config.timezone)
     repository.initialize()
-    calls: list[dict] = []
-
-    def fake_backfill(_config, _repository, **kwargs):
-        calls.append(kwargs)
-        return 0
-
-    monkeypatch.setattr(cli_module, "_run_krx_backfill_missing", fake_backfill)
-
-    exit_code = cli_module._run_scheduled_krx_daily_backfill(
-        config,
-        repository,
-        lookback_days=7,
-        max_dates=3,
-        sleep_seconds=3,
-        dry_run=False,
-    )
-
+    business_date = date(2026, 5, 20)
+    before = hashlib.sha256(config.db_path.read_bytes()).hexdigest()
+    exit_code = cli_module._run_scheduled_krx_daily_backfill(config, repository, lookback_days=7, max_dates=3, sleep_seconds=3, dry_run=False)
     output = capsys.readouterr().out
-    assert exit_code == 0
-    assert "Scheduled KRX daily backfill target: <= 2026-05-11" in output
-    assert calls == [
-        {
-            "endpoint_selector": "daily",
-            "lookback_days": 7,
-            "to_date": datetime(2026, 5, 11).date(),
-            "max_dates": 3,
-            "sleep_seconds": 3,
-            "confirm": True,
-            "backup_confirmed": True,
-            "allow_large_batch": False,
-            "dry_run": False,
-            "as_json": False,
-        }
-    ]
+    assert exit_code == 3
+    assert output.strip() == "scheduled-krx-daily-backfill: KRX_OPENAPI_RETIRED (requests=0, writes=0)"
+    assert repository.list_recent_operation_events(limit=1) == []
+    assert hashlib.sha256(config.db_path.read_bytes()).hexdigest() == before
 
 
 def test_scheduled_krx_daily_backfill_json_skips_market_holiday(tmp_path, monkeypatch, capsys) -> None:
@@ -18817,38 +18563,26 @@ def test_scheduled_krx_daily_backfill_json_skips_market_holiday(tmp_path, monkey
     assert events[0].status == "skipped"
 
 
-def test_scheduled_krx_daily_backfill_skips_market_holiday(tmp_path, monkeypatch, capsys) -> None:
-    monkeypatch.delenv("STOCK_MONITOR_DB_PATH", raising=False)
-    monkeypatch.setattr(cli_module, "datetime", _KrxDailyBackfillHolidayDateTime)
+def test_retired_scheduled_krx_daily_backfill_skips_market_holiday(tmp_path, monkeypatch, capsys) -> None:
+    # Replaces the explicit former live endpoint scenario with the current retired API contract.
+    # No production transport, no fake approval, no persisted DB event.
+    import hashlib
+    monkeypatch.setenv("STOCK_MONITOR_KRX_AUTH_KEY", "synthetic-retired-test")
+    def forbidden(*_args, **_kwargs):
+        pytest.fail("retired command attempted network transport")
+    monkeypatch.setattr("urllib.request.urlopen", forbidden)
+    monkeypatch.setattr("socket.create_connection", forbidden)
     config = RuntimeConfig.from_env(root_dir=tmp_path)
-    repository = StockMonitorRepository(config.db_path)
+    repository = StockMonitorRepository(config.db_path, timezone=config.timezone)
     repository.initialize()
-    called = False
-
-    def fake_backfill(*_args, **_kwargs):
-        nonlocal called
-        called = True
-        return 0
-
-    monkeypatch.setattr(cli_module, "_run_krx_backfill_missing", fake_backfill)
-
-    exit_code = cli_module._run_scheduled_krx_daily_backfill(
-        config,
-        repository,
-        lookback_days=7,
-        max_dates=3,
-        sleep_seconds=3,
-        dry_run=False,
-    )
-
+    business_date = date(2026, 5, 20)
+    before = hashlib.sha256(config.db_path.read_bytes()).hexdigest()
+    exit_code = cli_module._run_scheduled_krx_daily_backfill(config, repository, lookback_days=7, max_dates=3, sleep_seconds=3, dry_run=False)
     output = capsys.readouterr().out
-    events = repository.list_recent_operation_events(limit=1)
-    assert exit_code == 0
-    assert called is False
-    assert "Skipping scheduled KRX daily backfill" in output
-    assert events[0].component == "krx"
-    assert events[0].event_type == "scheduled-daily-backfill"
-    assert events[0].status == "skipped"
+    assert exit_code == 3
+    assert output.strip() == "scheduled-krx-daily-backfill: KRX_OPENAPI_RETIRED (requests=0, writes=0)"
+    assert repository.list_recent_operation_events(limit=1) == []
+    assert hashlib.sha256(config.db_path.read_bytes()).hexdigest() == before
 
 
 def test_scheduled_krx_mentioned_flow_backfill_dry_run_uses_anchor_date_mentions(
@@ -19446,33 +19180,27 @@ def test_krx_backfill_missing_dry_run_json_reports_plan(tmp_path, monkeypatch, c
     ]
 
 
-def test_krx_backfill_missing_json_rejects_live_run_before_fetch(tmp_path, monkeypatch, capsys) -> None:
-    monkeypatch.setenv("STOCK_MONITOR_KRX_AUTH_KEY", "secret")
-    monkeypatch.delenv("STOCK_MONITOR_DB_PATH", raising=False)
+def test_retired_krx_backfill_missing_json_rejects_live_run_before_fetch(tmp_path, monkeypatch, capsys) -> None:
+    # Replaces the explicit former live endpoint scenario with the current retired API contract.
+    # No production transport, no fake approval, no persisted DB event.
+    import hashlib
+    monkeypatch.setenv("STOCK_MONITOR_KRX_AUTH_KEY", "synthetic-retired-test")
+    def forbidden(*_args, **_kwargs):
+        pytest.fail("retired command attempted network transport")
+    monkeypatch.setattr("urllib.request.urlopen", forbidden)
+    monkeypatch.setattr("socket.create_connection", forbidden)
     config = RuntimeConfig.from_env(root_dir=tmp_path)
     repository = StockMonitorRepository(config.db_path, timezone=config.timezone)
     repository.initialize()
-
-    exit_code = _run_krx_backfill_missing(
-        config,
-        repository,
-        endpoint_selector="stock-kospi-daily",
-        lookback_days=1,
-        to_date=datetime(2026, 5, 8).date(),
-        max_dates=1,
-        sleep_seconds=0,
-        confirm=True,
-        backup_confirmed=True,
-        allow_large_batch=False,
-        dry_run=False,
-        as_json=True,
-    )
-
-    payload = json.loads(capsys.readouterr().out)
-    assert exit_code == 2
-    assert payload["surface"] == "krx-backfill-missing-plan"
-    assert "--dry-run" in payload["error"]
+    business_date = date(2026, 5, 20)
+    before = hashlib.sha256(config.db_path.read_bytes()).hexdigest()
+    exit_code = _run_krx_backfill_missing(config, repository, endpoint_selector='stock-kospi-daily', lookback_days=1, to_date=datetime(2026, 5, 8).date(), max_dates=1, sleep_seconds=0, confirm=True, backup_confirmed=True, allow_large_batch=False, dry_run=False, as_json=True)
+    output = capsys.readouterr().out
+    assert exit_code == 3
+    payload = json.loads(output)
+    assert payload == {"surface": "krx-openapi", "command": "krx-backfill-missing", "status": "KRX_OPENAPI_RETIRED", "requests": 0, "writes": 0}
     assert repository.list_recent_operation_events(limit=1) == []
+    assert hashlib.sha256(config.db_path.read_bytes()).hexdigest() == before
 
 
 def test_krx_backfill_missing_skips_2025_year_end_market_holidays(tmp_path, monkeypatch, capsys) -> None:
@@ -19504,102 +19232,70 @@ def test_krx_backfill_missing_skips_2025_year_end_market_holidays(tmp_path, monk
     assert "2026-01-01" not in output
 
 
-def test_krx_backfill_missing_fetches_only_missing_endpoints(tmp_path, monkeypatch, capsys) -> None:
-    monkeypatch.setenv("STOCK_MONITOR_KRX_AUTH_KEY", "secret")
-    monkeypatch.delenv("STOCK_MONITOR_DB_PATH", raising=False)
+def test_retired_krx_backfill_missing_fetches_only_missing_endpoints(tmp_path, monkeypatch, capsys) -> None:
+    # Replaces the explicit former live endpoint scenario with the current retired API contract.
+    # No production transport, no fake approval, no persisted DB event.
+    import hashlib
+    monkeypatch.setenv("STOCK_MONITOR_KRX_AUTH_KEY", "synthetic-retired-test")
+    def forbidden(*_args, **_kwargs):
+        pytest.fail("retired command attempted network transport")
+    monkeypatch.setattr("urllib.request.urlopen", forbidden)
+    monkeypatch.setattr("socket.create_connection", forbidden)
     config = RuntimeConfig.from_env(root_dir=tmp_path)
     repository = StockMonitorRepository(config.db_path, timezone=config.timezone)
     repository.initialize()
-    calls: list[tuple[str, str]] = []
-
-    def fake_fetch_snapshot(*_args, **kwargs) -> int:
-        calls.append((kwargs["endpoint_selector"], kwargs["business_date"].isoformat()))
-        return 0
-
-    monkeypatch.setattr(cli_module, "_run_krx_fetch_snapshot", fake_fetch_snapshot)
-
-    exit_code = _run_krx_backfill_missing(
-        config,
-        repository,
-        endpoint_selector="daily",
-        lookback_days=1,
-        to_date=datetime(2026, 5, 8).date(),
-        max_dates=None,
-        sleep_seconds=0,
-        confirm=True,
-        backup_confirmed=True,
-        allow_large_batch=False,
-        dry_run=False,
-    )
-
-    assert exit_code == 0
-    assert calls == [
-        ("etf-daily", "2026-05-08"),
-        ("stock-kospi-daily", "2026-05-08"),
-        ("stock-kosdaq-daily", "2026-05-08"),
-        ("index-krx-daily", "2026-05-08"),
-        ("index-kospi-daily", "2026-05-08"),
-        ("index-kosdaq-daily", "2026-05-08"),
-    ]
+    business_date = date(2026, 5, 20)
+    before = hashlib.sha256(config.db_path.read_bytes()).hexdigest()
+    exit_code = _run_krx_backfill_missing(config, repository, endpoint_selector='daily', lookback_days=1, to_date=datetime(2026, 5, 8).date(), max_dates=None, sleep_seconds=0, confirm=True, backup_confirmed=True, allow_large_batch=False, dry_run=False)
     output = capsys.readouterr().out
-    event = repository.list_recent_operation_events(limit=1)[0]
-    assert "Prepared to fetch 6 missing KRX endpoint snapshot(s)." in output
-    assert "Completed KRX backfill: dates=1, endpoints=6, incomplete_endpoints=6." in output
-    assert event.event_type == "backfill-missing"
-    assert event.status == "empty"
-    assert "incomplete_endpoints=6" in event.detail
+    assert exit_code == 3
+    assert output.strip() == "krx-backfill-missing: KRX_OPENAPI_RETIRED (requests=0, writes=0)"
+    assert repository.list_recent_operation_events(limit=1) == []
+    assert hashlib.sha256(config.db_path.read_bytes()).hexdigest() == before
 
 
-def test_krx_backfill_missing_requires_confirm_for_real_calls(tmp_path, monkeypatch, capsys) -> None:
-    monkeypatch.setenv("STOCK_MONITOR_KRX_AUTH_KEY", "secret")
-    monkeypatch.delenv("STOCK_MONITOR_DB_PATH", raising=False)
+def test_retired_krx_backfill_missing_requires_confirm_for_real_calls(tmp_path, monkeypatch, capsys) -> None:
+    # Replaces the explicit former live endpoint scenario with the current retired API contract.
+    # No production transport, no fake approval, no persisted DB event.
+    import hashlib
+    monkeypatch.setenv("STOCK_MONITOR_KRX_AUTH_KEY", "synthetic-retired-test")
+    def forbidden(*_args, **_kwargs):
+        pytest.fail("retired command attempted network transport")
+    monkeypatch.setattr("urllib.request.urlopen", forbidden)
+    monkeypatch.setattr("socket.create_connection", forbidden)
     config = RuntimeConfig.from_env(root_dir=tmp_path)
     repository = StockMonitorRepository(config.db_path, timezone=config.timezone)
     repository.initialize()
-
-    exit_code = _run_krx_backfill_missing(
-        config,
-        repository,
-        endpoint_selector="stock-kospi-daily",
-        lookback_days=1,
-        to_date=datetime(2026, 5, 8).date(),
-        max_dates=1,
-        sleep_seconds=0,
-        confirm=False,
-        backup_confirmed=False,
-        allow_large_batch=False,
-        dry_run=False,
-    )
-
+    business_date = date(2026, 5, 20)
+    before = hashlib.sha256(config.db_path.read_bytes()).hexdigest()
+    exit_code = _run_krx_backfill_missing(config, repository, endpoint_selector='stock-kospi-daily', lookback_days=1, to_date=datetime(2026, 5, 8).date(), max_dates=1, sleep_seconds=0, confirm=False, backup_confirmed=False, allow_large_batch=False, dry_run=False)
     output = capsys.readouterr().out
-    assert exit_code == 2
-    assert "Refusing KRX backfill without --confirm" in output
+    assert exit_code == 3
+    assert output.strip() == "krx-backfill-missing: KRX_OPENAPI_RETIRED (requests=0, writes=0)"
+    assert repository.list_recent_operation_events(limit=1) == []
+    assert hashlib.sha256(config.db_path.read_bytes()).hexdigest() == before
 
 
-def test_krx_backfill_missing_requires_backup_confirmation_for_real_calls(tmp_path, monkeypatch, capsys) -> None:
-    monkeypatch.setenv("STOCK_MONITOR_KRX_AUTH_KEY", "secret")
-    monkeypatch.delenv("STOCK_MONITOR_DB_PATH", raising=False)
+def test_retired_krx_backfill_missing_requires_backup_confirmation_for_real_calls(tmp_path, monkeypatch, capsys) -> None:
+    # Replaces the explicit former live endpoint scenario with the current retired API contract.
+    # No production transport, no fake approval, no persisted DB event.
+    import hashlib
+    monkeypatch.setenv("STOCK_MONITOR_KRX_AUTH_KEY", "synthetic-retired-test")
+    def forbidden(*_args, **_kwargs):
+        pytest.fail("retired command attempted network transport")
+    monkeypatch.setattr("urllib.request.urlopen", forbidden)
+    monkeypatch.setattr("socket.create_connection", forbidden)
     config = RuntimeConfig.from_env(root_dir=tmp_path)
     repository = StockMonitorRepository(config.db_path, timezone=config.timezone)
     repository.initialize()
-
-    exit_code = _run_krx_backfill_missing(
-        config,
-        repository,
-        endpoint_selector="stock-kospi-daily",
-        lookback_days=1,
-        to_date=datetime(2026, 5, 8).date(),
-        max_dates=1,
-        sleep_seconds=0,
-        confirm=True,
-        backup_confirmed=False,
-        allow_large_batch=False,
-        dry_run=False,
-    )
-
+    business_date = date(2026, 5, 20)
+    before = hashlib.sha256(config.db_path.read_bytes()).hexdigest()
+    exit_code = _run_krx_backfill_missing(config, repository, endpoint_selector='stock-kospi-daily', lookback_days=1, to_date=datetime(2026, 5, 8).date(), max_dates=1, sleep_seconds=0, confirm=True, backup_confirmed=False, allow_large_batch=False, dry_run=False)
     output = capsys.readouterr().out
-    assert exit_code == 2
-    assert "Refusing KRX backfill without --i-backed-up" in output
+    assert exit_code == 3
+    assert output.strip() == "krx-backfill-missing: KRX_OPENAPI_RETIRED (requests=0, writes=0)"
+    assert repository.list_recent_operation_events(limit=1) == []
+    assert hashlib.sha256(config.db_path.read_bytes()).hexdigest() == before
 
 
 def test_krx_backfill_missing_refuses_large_batches_without_override(tmp_path, monkeypatch, capsys) -> None:

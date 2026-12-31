@@ -1,4 +1,4 @@
-"""Run the existing DESK freeze/settle engine in next-session order."""
+"""Shared paper-cycle evidence helpers and the historical DESK cycle."""
 
 from __future__ import annotations
 
@@ -7,11 +7,11 @@ from hashlib import sha256
 import json
 import os
 from pathlib import Path
-import socket
 from tempfile import TemporaryDirectory
 import tomllib
 
-from stock_monitor.config import RuntimeConfig
+from stock_monitor.config import _test_workspace
+from stock_monitor.fetch.krx_api import KRX_OPENAPI_RETIRED, KrxOpenApiRetiredError
 from stock_monitor.file_lock import exclusive_file_lock
 from stock_monitor.paper_forward_ab import run_forward
 from stock_monitor.paper_forward_capture import capture_previous_market
@@ -30,9 +30,6 @@ CAPTURE_ISSUES = {
     "RESPONSE_TOO_LARGE", "INCOMPLETE_ATTEMPT",
 }
 APR_TASK_ID = "kr-report-krx-morning-capture-08-45-kst-desk-pc"
-KRX_ENV_KEYS = (
-    "STOCK_MONITOR_KRX_AUTH_KEY", "STOCK_MONITOR_KRX_BASE_URL", "STOCK_MONITOR_KRX_TIMEOUT_SECONDS",
-)
 
 
 def _read_object(path: Path) -> dict:
@@ -87,17 +84,7 @@ def _apr_attempt(settings: dict, run_day: str, basis: str) -> str | None:
 
 
 def _krx_credentials(settings: dict) -> tuple[str, str, float]:
-    if socket.gethostname().upper() != "DESK":
-        raise ValueError("Paper market capture is limited to DESK")
-    if any(key in os.environ for key in KRX_ENV_KEYS):
-        raise ValueError("process-level KRX overrides would shadow the existing Paper .env")
-    root = Path(settings["krx_config_root"]).resolve()
-    if not (root / ".env").is_file():
-        raise ValueError("the existing approved Paper .env was not found")
-    config = RuntimeConfig.from_env(root)
-    if not config.krx_auth_key or config.krx_base_url != "https://data-dbg.krx.co.kr":
-        raise ValueError("the existing approved KRX host and key are required")
-    return config.krx_base_url, config.krx_auth_key, config.krx_timeout_seconds
+    raise KrxOpenApiRetiredError(KRX_OPENAPI_RETIRED)
 
 
 def _approved_markets(settings: dict) -> dict[str, str]:
@@ -108,13 +95,13 @@ def _approved_markets(settings: dict) -> dict[str, str]:
     }
 
 
-def _ledger_days(state: Path) -> list[dict]:
+def _ledger_days(state: Path, environment: str = "DESK_LOCAL_FORWARD") -> list[dict]:
     path = state / "forward.json"
     if not path.is_file():
         return []
     data = _read_object(path)
-    if data.get("mode") != "FORWARD_PAPER" or data.get("_paper_forward_ab", {}).get("environment") != "DESK_LOCAL_FORWARD":
-        raise ValueError("cycle state requires the dedicated DESK forward ledger")
+    if data.get("mode") != "FORWARD_PAPER" or data.get("_paper_forward_ab", {}).get("environment") != environment:
+        raise ValueError("cycle state requires its dedicated forward ledger")
     return data["days"]
 
 
@@ -361,10 +348,16 @@ def run_cycle(phase: str, settings_path: Path, *, collect: bool = False,
     settings = _read_object(settings_path)
     if settings.get("schema_version") != 1:
         raise ValueError("expected Paper morning settings schema_version 1")
+    if settings.get("environment") == "MING_LOCAL_FORWARD":
+        raise ValueError("Use the approved paper_ming entrypoint for MING formal state")
     if collect and phase not in {"morning", "final-settle", "recover-basis"}:
         raise ValueError("provider capture is allowed only in the verified morning window")
     state = Path(settings["state_dir"]).resolve()
     history = Path(settings["history_archive"]).resolve()
+    if phase != "status":
+        workspace = _test_workspace()
+        if workspace is None or not state.is_relative_to(workspace) or not history.is_relative_to(workspace):
+            raise ValueError("DESK Paper execution retired. Use the MING entrypoint.")
     if state == history or state in history.parents or history in state.parents:
         raise ValueError("Paper cycle state must be separate from the historical market archive")
     now = _now(clock)

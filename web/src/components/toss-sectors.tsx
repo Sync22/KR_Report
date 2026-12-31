@@ -6,11 +6,12 @@ import { sectorOperatorWindow } from "@/server/toss-sector-operator";
 import styles from "./toss-sectors.module.css";
 
 const messages = {
-  updated: "산업 데이터를 갱신했습니다.",
-  cached: "최근 저장한 순위를 사용합니다. 같은 거래 세션의 순위는 15분간 재사용합니다.",
+  updated: "현재 5분 구간의 산업 순위 12개를 새로 저장했습니다.",
+  partial: "일부 순위 또는 상세 자료를 갱신하지 못했습니다. 각 자료의 저장 시각을 확인하세요.",
+  cached: "저장된 순위를 사용합니다. 수동 조회는 같은 세션에서 최대 15분간 재사용하며 예약 수집은 5분 단위입니다.",
   no_session: "유효한 기존 토스 인증 세션이 없어 갱신하지 못했습니다.",
   closed: "토스 거래 일정상 현재 이 시장의 운영시간이 아닙니다.",
-  unauthorized: "토스가 기존 세션을 거부했습니다(401). 재발급이나 재시도 없이 중단했습니다.",
+  unauthorized: "토스가 기존 세션 또는 접근 권한을 거부했습니다. 재발급이나 재시도 없이 중단했습니다.",
   limited: "토스 호출 한도에 도달해 갱신을 중단했습니다.",
   calendar_error: "토스 거래 일정을 확인하지 못해 갱신을 보류했습니다.",
   failed: "산업 데이터 갱신을 완료하지 못했습니다. 저장 시각을 확인하세요.",
@@ -95,8 +96,8 @@ export default async function TossSectors({ query, stocks }: {
           </tr>;
         })}</tbody>
       </table>
-    </div> : <p>{stocks ? "저장 표본에서 일치하는 산업이 없습니다." : "해당 조건의 순위가 없습니다."}</p>}
-    <p className="data-note">기간별 순위는 1일 · 1주 · 1개월 · 3개월 · 1년 순입니다. 펼치면 등락률과 누적 거래대금(원)을 볼 수 있습니다.</p>
+    </div> : <p>{stocks ? "저장 표본에서 일치하는 산업이 없습니다." : "공급자가 해당 기간에 빈 순위 목록을 반환했습니다."}</p>}
+    <p className="data-note">기간별 순위는 1일 · 1주 · 1개월 · 3개월 · 6개월 · 1년 순입니다. 펼치면 등락률과 누적 거래대금(원)을 볼 수 있습니다.</p>
     <p className="data-note">대·중분류 최대 100개 · 미국도 원화 환산 · 산업 간 중복 소속 가능 · — 값 없음 또는 순위 미포함</p>
     {!stocks && board.categories.length > 0 && <details>
       <summary>토스 전체 산업 분류 {board.categories.length}개 · 시장 공통</summary>

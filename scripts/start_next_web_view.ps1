@@ -105,6 +105,7 @@ $runtimeKeys = @(
   'STOCK_MONITOR_DB_PATH',
   'STOCK_MONITOR_TIMEZONE',
   'STOCK_MONITOR_HOLIDAYS',
+  'STOCK_MONITOR_RUN_SUPPRESSED_DATES',
   'STOCK_MONITOR_ROTATION_OVERLAY_COORDINATES_PATH',
   'STOCK_MONITOR_TOSS_OPENAPI_READY',
   'STOCK_MONITOR_TOSS_OPENAPI_CLIENT_ID',
@@ -145,6 +146,7 @@ print(json.dumps({
     "STOCK_MONITOR_DB_PATH": str(db_path.resolve()),
     "STOCK_MONITOR_TIMEZONE": config.timezone,
     "STOCK_MONITOR_HOLIDAYS": ",".join(sorted(day.isoformat() for day in config.holiday_overrides)),
+    "STOCK_MONITOR_RUN_SUPPRESSED_DATES": ",".join(sorted(day.isoformat() for day in config.run_suppressed_dates)),
     "STOCK_MONITOR_ROTATION_OVERLAY_COORDINATES_PATH": str(config.rotation_overlay_coordinates_path.resolve()),
     "STOCK_MONITOR_TOSS_OPENAPI_READY": str(ready).lower(),
     "STOCK_MONITOR_TOSS_OPENAPI_CLIENT_ID": toss.client_id if ready else "",
@@ -183,6 +185,27 @@ $serverExitCode = 0
 $transcriptStarted = $false
 $locationPushed = $false
 try {
+  if ($env:COMPUTERNAME -eq 'UNCONFIGURED_OPERATOR' -and $Port -eq 8780) {
+    $env:STOCK_MONITOR_PAPER_SHADOW_ENABLED = '1'
+    $env:STOCK_MONITOR_PAPER_SHADOW_TRANSPORT = 'ws'
+    $env:STOCK_MONITOR_PAPER_MING_LOCAL_RECIPIENT = '1'
+    $env:STOCK_MONITOR_PAPER_PILOT_KEY_DIR = Join-Path $env:LOCALAPPDATA 'StockMonitor\PaperRelay'
+    $env:STOCK_MONITOR_PAPER_PILOT_WIRE_DIR = Join-Path (Split-Path -Parent $projectRoot) '_paper-relay-wire'
+    $env:STOCK_MONITOR_PAPER_MINUTE_OBSERVE_ENABLED = '1'
+    $env:STOCK_MONITOR_SECTOR_WORKER = '1'
+    $env:STOCK_MONITOR_SECTOR_DATA_DIR = Join-Path $projectRoot 'data\toss-sectors'
+    $env:STOCK_MONITOR_SECTOR_RECEIPT_DIR = Join-Path $HOME 'Documents\KR Report Ops Monitor\whole-check'
+    $env:STOCK_MONITOR_SHARED_PRELIMINARY_CLOSE = '1'
+    $env:STOCK_MONITOR_SHARED_CLOSE_DATA_DIR = Join-Path $projectRoot 'data'
+    if ([Environment]::MachineName -eq 'UNCONFIGURED_OPERATOR' -and $projectRoot -eq '__UNCONFIGURED_PROJECT_ROOT__') {
+      $env:STOCK_MONITOR_SHARED_FINAL_CLOSE = '1'
+      $env:STOCK_MONITOR_SHARED_FINAL_CLOSE_PORT = [string]$Port
+    }
+    else {
+      $env:STOCK_MONITOR_SHARED_FINAL_CLOSE = '0'
+      $env:STOCK_MONITOR_SHARED_FINAL_CLOSE_PORT = ''
+    }
+  }
   Push-Location $webRoot
   $locationPushed = $true
   $logDirectory = Join-Path $projectRoot 'logs'

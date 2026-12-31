@@ -18,7 +18,7 @@ type View = {
 };
 
 export function useTop2IntradayPrices(
-  date: string, codes: string[], session: Top2PriceSession | null, active: boolean,
+  date: string, codes: string[], session: Top2PriceSession | null, active: boolean, visiblePath?: string, forceReadOnly = false,
 ): View | null {
   const symbolKey = codes.join(",");
   const scope = date + ":" + symbolKey;
@@ -39,7 +39,7 @@ export function useTop2IntradayPrices(
     let nextExpiry = Infinity;
 
     const visible = () => document.visibilityState === "visible" &&
-      ["/", `/daily/${date}/main`].includes(window.location.pathname);
+      ["/", `/daily/${date}/main`, ...(visiblePath ? [visiblePath] : [])].includes(window.location.pathname);
     const wake = () => {
       clearTimeout(timeout);
       if (!visible() || cancellation.signal.aborted) return;
@@ -72,7 +72,7 @@ export function useTop2IntradayPrices(
       try {
         const response = await fetch("/api/toss-top2-intraday-prices?date=" + encodeURIComponent(date), {
           cache: "no-store",
-          ...(cacheOnly ? { headers: { [TOP2_PRICE_MODE_HEADER]: "cache-only" } } : {}),
+          ...(cacheOnly || forceReadOnly ? { headers: { [TOP2_PRICE_MODE_HEADER]: "cache-only" } } : {}),
           signal: AbortSignal.any([cancellation.signal, AbortSignal.timeout(65_000)]),
         });
         const payload: unknown = await response.json();
@@ -110,7 +110,7 @@ export function useTop2IntradayPrices(
       clearTimeout(timeout);
       document.removeEventListener("visibilitychange", wake);
     };
-  }, [active, date, end, scope, start, symbolKey]);
+  }, [active, date, end, scope, start, symbolKey, visiblePath, forceReadOnly]);
 
   return view?.scope === scope && session ? view : null;
 }

@@ -3,6 +3,7 @@ import "server-only";
 import type { DatabaseSync } from "node:sqlite";
 
 import { isBusinessDate } from "../domain/daily.ts";
+import { requiresSharedFinalProof, sharedFinalState } from "./shared-final-close.ts";
 
 const SOURCE = "toss_openapi";
 const ALLOWED_MISSING_DOMAINS = new Set([
@@ -12,6 +13,7 @@ const ALLOWED_MISSING_DOMAINS = new Set([
   "market_flow",
   "candidate_close_reassessment",
   "stock_universe",
+  "source_validation",
 ]);
 
 type SummaryRow = {
@@ -26,6 +28,8 @@ type CaptureState = {
   status: string;
   business_date: string | null;
   missing_domains: string[];
+  verified?: boolean;
+  event_time?: string | null;
 } | null;
 
 type DailyFreshnessOptions = {
@@ -33,7 +37,77 @@ type DailyFreshnessOptions = {
   candidateStockCodes: readonly string[];
   tossOpenApiReady: boolean;
   tossMarketReferenceDate?: string | null;
+  now?: Date;
 };
+
+type ReceiptSource = { table: string; timeColumn: string; filter?: string };
+
+function offsetTime(value: unknown): { raw: string; milliseconds: number } | null {
+  if (typeof value !== "string" ||
+      !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,6})?(?:Z|[+-]\d\d:\d\d)$/.test(value)) return null;
+  const milliseconds = Date.parse(value);
+  return Number.isFinite(milliseconds) ? { raw: value, milliseconds } : null;
+}
+
+function storedEvidence(
+  database: DatabaseSync,
+  referenceDate: string | null,
+  sources: readonly ReceiptSource[],
+  capture: CaptureState,
+  now: Date,
+): Record<string, unknown> {
+  if (!referenceDate) {
+    const complete = capture?.status === "complete" || capture?.status === "completed";
+    return {
+      state: capture?.status === "empty" || complete && !capture.missing_domains?.length
+        ? "empty" : capture ? "missing" : "unknown",
+      row_count: 0,
+      known_at: null,
+      age_seconds: null,
+      time_state: "no_receipt",
+      unverified_count: 0,
+    };
+  }
+  const rows = database.prepare(sources.map(({ table, timeColumn, filter }) =>
+    `SELECT ${timeColumn} AS known_at FROM ${table} WHERE business_date = ? AND source = ?${filter ? ` AND ${filter}` : ""}`,
+  ).join(" UNION ALL ")).all(...sources.flatMap(() => [referenceDate, SOURCE])) as unknown as Array<{ known_at: unknown }>;
+  const valid = rows.flatMap((row) => {
+    const value = row.known_at;
+    if (typeof value !== "string" || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,6})?(?:Z|[+-]\d\d:\d\d)$/.test(value)) return [];
+    const time = Date.parse(value);
+    return Number.isFinite(time) ? [{ value, time }] : [];
+  }).sort((left, right) => right.time - left.time);
+  const latest = valid[0];
+  const age = latest && latest.time <= now.getTime() ? Math.floor((now.getTime() - latest.time) / 1000) : null;
+  const proofCompleted = capture?.status === "complete" || capture?.status === "completed";
+  const dataState = rows.length ? "present"
+    : capture?.status === "empty" || proofCompleted && !(capture.missing_domains?.length) ? "empty"
+      : capture?.status === "partial" || capture?.status === "failed" ? capture.status
+        : capture ? "missing" : "unknown";
+  const timeState = !latest ? rows.length ? "unverified" : "no_receipt" : age === null ? "future" : "verified";
+  return {
+    state: dataState,
+    row_count: rows.length,
+    known_at: age === null ? null : latest.value,
+    age_seconds: age,
+    time_state: timeState,
+    unverified_count: rows.length - valid.length,
+  };
+}
+
+function captureProof(capture: CaptureState, now: Date): Record<string, unknown> {
+  const raw = capture?.event_time;
+  const parsed = typeof raw === "string" &&
+    /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,6})?(?:Z|[+-]\d\d:\d\d)$/.test(raw)
+      ? Date.parse(raw) : NaN;
+  const valid = Number.isFinite(parsed) && parsed <= now.getTime();
+  return {
+    status: capture?.status ?? "unknown",
+    known_at: valid ? raw : null,
+    age_seconds: valid ? Math.floor((now.getTime() - parsed) / 1000) : null,
+    time_state: valid ? "verified" : Number.isFinite(parsed) ? "future" : "unverified",
+  };
+}
 
 function status(referenceDate: string | null, businessDate: string): string {
   if (referenceDate === businessDate) return "exact";
@@ -126,14 +200,25 @@ function latestTossFlowDate(database: DatabaseSync, businessDate: string): strin
 }
 
 function tossCaptureState(database: DatabaseSync, businessDate: string): CaptureState {
+  if (requiresSharedFinalProof(businessDate)) {
+    const state = sharedFinalState(database, businessDate);
+    const event = database.prepare(
+      "SELECT event_time FROM operation_events WHERE component = ? AND event_type = ? AND business_date = ? ORDER BY id DESC LIMIT 1",
+    ).get("toss-market-context", "capture", businessDate) as { event_time?: string } | undefined;
+    return state ? {
+      status: state.status, business_date: state.business_date, missing_domains: state.missing_domains,
+      verified: state.verified,
+      event_time: event?.event_time ?? null,
+    } : { status: "partial", business_date: businessDate, missing_domains: ["source_validation"], verified: false };
+  }
   const row = database.prepare(`
-    SELECT status, business_date, detail
+    SELECT status, business_date, detail, event_time
     FROM operation_events
     WHERE component = ? AND event_type = ? AND business_date = ?
     ORDER BY event_time DESC, id DESC
     LIMIT 1
   `).get("toss-market-context", "capture", businessDate) as
-    | { status: string; business_date: string | null; detail: string | null }
+    | { status: string; business_date: string | null; detail: string | null; event_time: string }
     | undefined;
   if (!row) return null;
 
@@ -145,6 +230,7 @@ function tossCaptureState(database: DatabaseSync, businessDate: string): Capture
     status: row.status,
     business_date: row.business_date,
     missing_domains: missingRaw.split(",").filter((value) => ALLOWED_MISSING_DOMAINS.has(value)),
+    event_time: row.event_time,
   };
 }
 
@@ -230,11 +316,34 @@ function candidateFlowItem(
   };
 }
 
-function applyCaptureState(item: FreshnessItem, captureState: CaptureState): void {
+function applyCaptureState(item: FreshnessItem, captureState: CaptureState, businessDate: string, now: Date): void {
+  const checked = offsetTime(captureState?.event_time);
+  const proofAge = checked && checked.milliseconds <= now.getTime()
+    ? Math.floor((now.getTime() - checked.milliseconds) / 1000) : null;
+  item.data_state = item.reference_date === businessDate ? "present"
+    : item.reference_date ? "stale"
+      : captureState?.status === "empty" ? "empty"
+        : captureState?.status === "partial" || captureState?.status === "failed" ? captureState.status
+          : captureState ? "missing" : "unknown";
+  item.capture_proof = {
+    status: captureState?.status ?? "unknown",
+    known_at: proofAge === null ? null : checked?.raw ?? null,
+    age_seconds: proofAge,
+    time_state: !checked ? "unverified" : proofAge === null ? "future" : "verified",
+  };
   if (!captureState) return;
   item.capture_status = captureState.status;
   item.capture_date = captureState.business_date;
   item.missing_domains = captureState.missing_domains;
+  if (captureState.verified === false) {
+    item.status = "partial";
+    item.reference_date = null;
+    item.exact_date_available = false;
+    item.available = false;
+    item.missing_domains = ["source_validation"];
+    item.notice = "정식 공용 종가 원장과 저장 행의 정합성을 확인하지 못했습니다.";
+    return;
+  }
   if (["partial", "empty", "failed"].includes(captureState.status) && item.reference_date === captureState.business_date) {
     item.status = captureState.status === "empty" ? "missing" : "partial";
     item.exact_date_available = false;
@@ -247,6 +356,7 @@ export function buildDailySourceFreshnessFromDatabase(
   options: DailyFreshnessOptions,
 ): Record<string, unknown> {
   if (!isBusinessDate(businessDate)) throw new RangeError("Invalid daily source freshness date");
+  const now = options.now ?? new Date();
 
   const tossReferenceDate = options.tossMarketReferenceDate === undefined
     ? latestTossMarketDate(database, businessDate)
@@ -314,7 +424,30 @@ export function buildDailySourceFreshnessFromDatabase(
         : "Toss OpenAPI web-view current prices require .env.toss-openapi credentials and live opt-in.",
     },
   ];
-  applyCaptureState(items[1]!, tossCaptureState(database, businessDate));
+  const capture = tossCaptureState(database, businessDate);
+  const sources: Record<string, readonly ReceiptSource[]> = {
+    toss_market: [
+      { table: "toss_market_context_snapshots", timeColumn: "checked_at" },
+      { table: "stock_market_daily", timeColumn: "fetched_at", filter: "(change_amount IS NOT NULL OR change_percent IS NOT NULL OR volume IS NOT NULL OR turnover IS NOT NULL OR market_cap IS NOT NULL OR listed_shares IS NOT NULL OR open_price IS NOT NULL OR high_price IS NOT NULL OR low_price IS NOT NULL)" },
+      { table: "market_index_daily", timeColumn: "fetched_at" },
+    ],
+    toss_etf: [{ table: "etf_daily_snapshots", timeColumn: "fetched_at" }],
+    investor_flow: [
+      { table: "stock_investor_flow_daily", timeColumn: "fetched_at" },
+      { table: "market_investor_flow_daily", timeColumn: "fetched_at" },
+      { table: "investor_net_buy_top_daily", timeColumn: "fetched_at" },
+    ],
+  };
+  for (const item of items) {
+    const key = String(item.key);
+    if (sources[key]) item.stored_evidence = storedEvidence(database, item.reference_date as string | null, sources[key]!, capture, now);
+    if (key === "toss_market") applyCaptureState(item, capture, businessDate, now);
+    else if (key === "toss_etf" || key === "investor_flow") item.capture_proof = captureProof(capture, now);
+  }
+  if (requiresSharedFinalProof(businessDate) && capture?.verified === false) {
+    applyCaptureState(items[2]!, capture, businessDate, now);
+    applyCaptureState(items[3]!, capture, businessDate, now);
+  }
 
   return {
     source: "stored_source_freshness",

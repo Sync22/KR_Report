@@ -5,6 +5,7 @@ from __future__ import annotations
 import gzip
 import hashlib
 import json
+import re
 from datetime import datetime
 from pathlib import Path
 
@@ -79,6 +80,7 @@ def _calendar(data: dict, day: str) -> tuple[str, list[dict], int]:
 def _archived_day(
     folder: Path, market: str, session: dict, now: datetime, minimum_rows: int,
     expected_hash: str | None = None,
+    *, strict_archive: bool = False,
 ) -> tuple[dict[str, dict], str, str]:
     day = session["date"]
     endpoint = f"stock-{market.lower()}-daily"
@@ -93,6 +95,9 @@ def _archived_day(
         and isinstance(rows, list) and _integer(data["row_count"], minimum_rows) and data["row_count"] == len(rows),
         f"incomplete KRX response in {path.name}",
     )
+    if strict_archive:
+        from stock_monitor.paper_forward_capture import _archive_rows
+        rows = _archive_rows(market, _date(day), rows)
     received = _timestamp(data["received_at"])
     requested = _timestamp(data["requested_at"])
     _require(_timestamp(session["close_at"]) <= requested <= received <= now,
@@ -109,9 +114,12 @@ def _archived_day(
     return verified_rows, received.isoformat(), f"{path.name} sha256:{digest}"
 
 
-def archived_market_codes(archive_dir: Path, market: str, session: dict, now: datetime) -> set[str]:
+def archived_market_codes(archive_dir: Path, market: str, session: dict, now: datetime, *,
+                          strict_archive: bool = False) -> set[str]:
     """Return validated stock codes from a complete archived market response."""
-    rows, _, _ = _archived_day(archive_dir, market, session, now, _MINIMUM_MARKET_ROWS)
+    rows, _, _ = _archived_day(
+        archive_dir, market, session, now, _MINIMUM_MARKET_ROWS, strict_archive=strict_archive,
+    )
     return set(rows)
 
 
@@ -186,15 +194,19 @@ def _entry_checks(market_rows: list[dict], histories: dict, proofs: dict, ready:
 
 def load_forward_input(
     input_path: Path, archive_dir: Path, *, phase: str, now: datetime, allow_test: bool = False,
+    environment: str | None = None,
 ) -> dict:
     """Admit raw archived files using an operator's explicit KRX evidence and the wall clock."""
     try:
-        return _load_forward_input(input_path, archive_dir, phase, now, allow_test)
+        return _load_forward_input(input_path, archive_dir, phase, now, allow_test, environment)
     except (TypeError, AttributeError, KeyError) as exc:
         raise ValueError("invalid calendar, market, or eligibility evidence format") from exc
 
 
-def _load_forward_input(input_path: Path, archive_dir: Path, phase: str, now: datetime, allow_test: bool) -> dict:
+def _load_forward_input(
+    input_path: Path, archive_dir: Path, phase: str, now: datetime, allow_test: bool,
+    environment: str | None = None,
+) -> dict:
     evidence = json.loads(input_path.read_text(encoding="utf-8-sig"))
     day = evidence["date"]
     mode = evidence["mode"]
@@ -211,6 +223,7 @@ def _load_forward_input(input_path: Path, archive_dir: Path, phase: str, now: da
     basis_session = previous if phase == "freeze" else session
     minimum_rows = 1 if test else _MINIMUM_MARKET_ROWS
     markets = evidence["markets"]
+    strict_archive = environment == "MING_LOCAL_FORWARD"
     available, entry_ready, errors, refs = set(), set(), {}, {}
     market_rows, histories, observations, prior_codes, prior_marks = [], {}, {}, set(), {}
     history_breaks = {}
@@ -223,10 +236,13 @@ def _load_forward_input(input_path: Path, archive_dir: Path, phase: str, now: da
             _market_attestation(attestation)
             rows, received, ref = _archived_day(
                 archive_dir, market, basis_session, now, minimum_rows, attestation["archive_sha256"],
+                strict_archive=strict_archive,
             )
             if not test and phase == "settle":
                 try:
-                    prior_codes = archived_market_codes(archive_dir, market, previous, now)
+                    prior_codes = archived_market_codes(
+                        archive_dir, market, previous, now, strict_archive=strict_archive,
+                    )
                 except (KeyError, OSError, TypeError, ValueError):
                     pass
                 else:
@@ -249,13 +265,13 @@ def _load_forward_input(input_path: Path, archive_dir: Path, phase: str, now: da
             _collect_observations(evidence.get("halts", {}), observations, rows, market, received, ref, day)
             continue
         try:
-            lookback = [_archived_day(archive_dir, market, older, now, minimum_rows)
+            lookback = [_archived_day(archive_dir, market, older, now, minimum_rows, strict_archive=strict_archive)
                         for older in sessions[index - 21:index - 1]]
             if not test:
                 if index > 21:
                     try:
                         first_prior_codes = archived_market_codes(
-                            archive_dir, market, sessions[index - 22], now,
+                            archive_dir, market, sessions[index - 22], now, strict_archive=strict_archive,
                         )
                     except (KeyError, OSError, TypeError, ValueError):
                         pass
@@ -287,16 +303,77 @@ def _load_forward_input(input_path: Path, archive_dir: Path, phase: str, now: da
         if proof["status"] in {"CLEAR", "BLOCKED"} and _text(proof["reference"])
     }
     entry_checks = _entry_checks(market_rows, histories, proofs, entry_ready, errors) if phase == "freeze" else {}
-    return {
+    source = {
         "date": day, "session": session, "calendar_through": through, "sessions": sessions,
         "previous_date": previous["date"], "test": test,
+        "environment": evidence.get("environment"),
+        "ordinary_codes": evidence.get("ordinary_codes"),
+        "ordinary_reference": evidence.get("ordinary_reference"),
+        "ordinary_basis_day": evidence.get("ordinary_basis_day"),
+        "ordinary_sha256": evidence.get("ordinary_sha256"),
         "prior_marks": prior_marks,
         "available_markets": available, "entry_ready_markets": entry_ready, "market_refs": refs,
         "market_rows": market_rows, "histories": histories, "history_breaks": history_breaks,
         "market_errors": errors, "entry_checks": entry_checks,
         "eligible_codes": {code for code, status in proofs.items() if status == "CLEAR"},
+        "eligibility_proofs": proofs,
         "observations": observations,
     }
+    if environment == "MING_LOCAL_FORWARD":
+        _require(not test and evidence.get("environment") == environment,
+                 "MING forward-paper evidence environment is missing or incompatible")
+        if phase == "freeze":
+            restrict_to_ordinary_roster(source)
+    return source
+
+
+def restrict_to_ordinary_roster(source: dict) -> dict:
+    """Limit MING pre-open ranking to its separately pinned previous-session common-share roster."""
+    if source.get("test") is True or source.get("environment") != "MING_LOCAL_FORWARD":
+        raise ValueError("ordinary-share roster is restricted to the MING production lane")
+    if source.get("available_markets") != set(MARKETS) or source.get("entry_ready_markets") != set(MARKETS):
+        raise ValueError("both complete KRX markets and 21-session histories are required")
+    ordinary = source.get("ordinary_codes")
+    if not isinstance(ordinary, dict) or set(ordinary) != set(MARKETS):
+        raise ValueError("the pinned ordinary-share roster must cover both KRX markets")
+    normalized: dict[str, list[str]] = {}
+    all_codes: set[str] = set()
+    for market in MARKETS:
+        values = ordinary[market]
+        if not isinstance(values, list) or not values:
+            raise ValueError(f"the pinned ordinary-share roster is empty for {market}")
+        if (any(not isinstance(code, str) or not re.fullmatch(r"\d{6}", code) for code in values)
+                or len(values) != len(set(values)) or all_codes.intersection(values)):
+            raise ValueError(f"the pinned ordinary-share roster has invalid or duplicate codes for {market}")
+        normalized[market] = sorted(values)
+        all_codes.update(values)
+    reference = source.get("ordinary_reference")
+    basis_day = source.get("ordinary_basis_day")
+    pinned_hash = source.get("ordinary_sha256")
+    if not isinstance(reference, str) or not reference.strip() or basis_day != source["previous_date"]:
+        raise ValueError("the ordinary-share roster must name the exact previous KRX session")
+    if not isinstance(pinned_hash, str) or not re.fullmatch(r"[0-9a-f]{64}", pinned_hash):
+        raise ValueError("the ordinary-share roster digest is missing")
+    canonical = json.dumps(normalized, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    digest = hashlib.sha256(canonical).hexdigest()
+    if digest != pinned_hash:
+        raise ValueError("the ordinary-share roster digest does not match its codes")
+    raw_by_market: dict[str, set[str]] = {market: set() for market in MARKETS}
+    for row in source["market_rows"]:
+        raw_by_market[row["market"]].add(row["stock_code"])
+    for market in MARKETS:
+        if not set(normalized[market]) <= raw_by_market[market]:
+            raise ValueError(f"the ordinary-share roster exceeds the raw {market} archive")
+        source["market_refs"][market].append(f"{reference.strip()} sha256:{digest}")
+    source["ordinary_codes"] = normalized
+    source["market_rows"] = [row for row in source["market_rows"] if row["stock_code"] in all_codes]
+    source["histories"] = {code: closes for code, closes in source["histories"].items() if code in all_codes}
+    source["eligible_codes"].intersection_update(all_codes)
+    source["entry_checks"] = _entry_checks(
+        source["market_rows"], source["histories"], source["eligibility_proofs"],
+        source["entry_ready_markets"], source["market_errors"],
+    )
+    return source
 
 
 def _nonnegative_close(row: dict) -> int:

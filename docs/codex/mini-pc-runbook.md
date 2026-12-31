@@ -1286,3 +1286,7 @@ zip 제외:
 남은 작업:
 - 본컴에서 확인해야 할 diff/주의사항
 ```
+
+
+## Public source release boundary
+The public branch deliberately excludes machine-specific authority, provider receipts, owner policies, runtime data, keys and scheduler registrations. Review public-release-safety.md before separately preparing any private deployment. A clean public source checkout does not establish operation or authorize production changes.

@@ -1,0 +1,8 @@
+# Public source vs private operations
+This branch contains generic code, read-only research capability, source-level reliability changes, synthetic regression fixtures and documentation only. Private runtime bundles, live observations, provider journals, actual approval identifiers, fingerprints, owner/account identity, scheduler XML, machine paths and credentials are not source dependencies and must never be committed.
+
+The published WS/recurring owner source is deliberately **unarmed**: placeholder owner identifiers are not a deployment configuration; an empty approval or unbound pin must fail closed. It must not replace a separately reviewed private operating package. Historical tests use synthetic authority or explicit local fixture injection only. Real market clocks and authority must be revalidated against current local sources, never inferred. No real provider call, token issuance, worker activation, formal freeze or order is established by a public test or build.
+
+V2 local research requires a separately reviewed local configuration and data publication. Without it, the surface remains unavailable/read-only. Do not publish actual collected data or a portable data cache, vendor binaries or signed authority artifacts. The frontend and source package can be built independently of private data. Dependency installs are separate local setup steps.
+
+Deployment on the operating host remains a distinct scoped action: verify exact source/config pins, process identities, approved budgets and real operation; preserve rollback and independent lanes. Keep actual operator monitor binaries, XML and task receipts outside Git. Do not merge or deploy from this public branch without the owner's approval.

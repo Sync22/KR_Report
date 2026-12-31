@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import json
+import os
 import re
+import socket
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
-from datetime import date, datetime
+from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from types import MappingProxyType
@@ -394,6 +396,33 @@ def build_toss_readonly_probe_plan(
     }
 
 
+def _assert_no_live_quote_slot_for_python_grant() -> None:
+    """Never invalidate the MING publisher's grant from a second process."""
+    local_appdata = os.getenv("LOCALAPPDATA")
+    if not local_appdata:
+        return
+    now = datetime.now(timezone(timedelta(hours=9)))
+    if not time(8, 30) <= now.time() < time(15, 30):
+        return
+    slot = Path(local_appdata) / "StockMonitor" / "PaperRelay" / "shadow-ws-slot.json"
+    try:
+        with slot.open(encoding="utf-8-sig") as handle:
+            raw = handle.read(4097)
+        if len(raw) > 4096:
+            raise ValueError("oversized reservation")
+        manifest = json.loads(raw)
+        session = date.fromisoformat(manifest["session"])
+        enabled = manifest["enabled"]
+        if type(enabled) is not bool:
+            raise ValueError("invalid reservation state")
+    except FileNotFoundError:
+        return
+    except (UnicodeError, OSError, ValueError, TypeError, KeyError):
+        raise TossOpenApiSafetyError("Cannot verify the reserved Toss quote slot; separate Python grant blocked.") from None
+    if enabled and session == now.date():
+        raise TossOpenApiSafetyError("Toss quote slot is reserved today; separate Python grant blocked.")
+
+
 def issue_toss_access_token(
     *,
     base_url: str,
@@ -409,6 +438,14 @@ def issue_toss_access_token(
         raise TossOpenApiSafetyError("Token issuance requires explicit live enablement.")
     if not confirm_token_reissue:
         raise TossOpenApiSafetyError("Token issuance requires token-reissue confirmation.")
+    issuer_host = os.getenv("STOCK_MONITOR_TOSS_ISSUER_HOST")
+    if issuer_host is not None and (
+        not issuer_host.strip() or socket.gethostname().casefold() != issuer_host.strip().casefold()
+    ):
+        raise TossOpenApiSafetyError("Toss token issuance is restricted to the configured host.")
+    if socket.gethostname().casefold().split(".", 1)[0] == "unconfigured_operator":
+        raise TossOpenApiSafetyError("Toss token issuance on MING belongs to the MING shared web process.")
+    _assert_no_live_quote_slot_for_python_grant()
     if not client_id or not client_secret:
         raise TossOpenApiSafetyError("Toss OpenAPI client credentials are required for a live probe.")
     body = parse.urlencode(

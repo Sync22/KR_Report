@@ -7,7 +7,7 @@ import { withReadOnlyDatabase } from "./sqlite.ts";
 import {
   TossOpenApiClient,
   TossOpenApiError,
-  readTossOpenApiConfig,
+  mainTossClient,
   type TossOpenApiConfig,
 } from "./toss-openapi.ts";
 import { buildPriorityIndicatorProjection } from "./web-view-indicators.ts";
@@ -161,11 +161,12 @@ export class PriorityIndicatorsService {
   constructor(options: {
     config?: TossOpenApiConfig;
     fetchImpl?: typeof fetch;
+    client?: TossOpenApiClient;
     loadCandidates?: (date: string) => PriorityCandidate[];
     now?: () => Date;
     timezone?: string;
   } = {}) {
-    this.client = new TossOpenApiClient(options.config ?? readTossOpenApiConfig(), options.fetchImpl);
+    this.client = options.client ?? (options.config && options.fetchImpl ? new TossOpenApiClient(options.config, options.fetchImpl) : mainTossClient());
     this.loadCandidates = options.loadCandidates ?? selectedCandidates;
     this.now = options.now ?? (() => new Date());
     this.timezone = (options.timezone ?? process.env.STOCK_MONITOR_TIMEZONE?.trim()) || "Asia/Seoul";

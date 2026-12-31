@@ -1,7 +1,18 @@
+import { kstDay } from "./toss-recurring-kr-proof.ts";
+import { socketEvidence } from "./toss-paper-observation-diagnostic.ts";
 import "server-only";
+import { createHash, randomUUID } from "node:crypto";
+import { closeSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, unlinkSync, writeFileSync, fsyncSync } from "node:fs";
+import { isAbsolute, join } from "node:path";
 
 export const TOSS_OPENAPI_BASE_URL = "https://openapi.tossinvest.com";
 export const TOSS_OPENAPI_MAX_RESPONSE_BYTES = 1_048_576;
+
+// Keep the original numeric profile and only the two approved KRX identifiers.
+// This does not add members to the existing watchlist.
+export function isPaperMinuteSymbol(symbol:string) {
+  return /^\d{6}$/.test(symbol) || symbol === "0091L0" || symbol === "0035S0";
+}
 
 export type TossOpenApiConfig = {
   clientId: string | null;
@@ -10,16 +21,149 @@ export type TossOpenApiConfig = {
   baseUrl: string;
   timeoutSeconds: number;
   configured: boolean;
+  explicitGrantOnly?: true;
 };
 
 type TossPayload = Record<string, unknown>;
 type TossToken = { accessToken: string; expiresAt: number };
+export class PaperSocketImportError extends Error {}
+type PaperOrderbookStage = "live_disabled" | "existing_session_unavailable" | "provider_response"
+  | "provider_contract_rejected" | "provider_timestamp_rejected" | "provider_book_rejected" | "provider_book_validated" | "request_not_started";
+export type PaperOrderbookRejectReason = "BID_INVALID" | "ASK_INVALID" | "BOTH_INVALID" | "CROSSED_OR_LOCKED";
+export type ObservePaperOrderbook = (stage: PaperOrderbookStage, http: number | null, reason?: PaperOrderbookRejectReason) => void;
+
+export type PaperOrderbookQuote = {
+  symbol: string; timestamp: string; market: "TOSS_KR_INTEGRATED";
+  bid: number; bidSize: number; ask: number; askSize: number;
+};
 export type TossReadonlyResponse = { result: unknown; rateLimit: Record<string, string> };
+export type TossOperatorApproval = { approvalId: string; assertOpen: () => void; recurringDay?: string };
+export type TossOperatorGrantClaim = { approvalHash:string; instanceId:string; startedAt:number };
+export type TossOperatorGrantJournal = {
+  claim:(approvalId:string,now:number,recurringDay?:string)=>TossOperatorGrantClaim | null;
+  reject?:(now:number)=>void;
+  complete:(claim:TossOperatorGrantClaim,expiresAt:number,now:number)=>boolean;
+};
 export type TossKrxMarketDay = { date: string; regularMarket: { startTime: string; endTime: string } | null };
 type Market = "KOSPI" | "KOSDAQ";
+export type TossStockUniverseMarket = Market | "KR_ETC";
 export type TossSectorMarketCountry = "KR" | "US";
 export type TossSectorDuration = "1d" | "1w" | "1mo" | "3mo" | "6mo" | "1y";
 export type TossSectorRankingType = "TOP_GAINERS" | "MARKET_TRADING_AMOUNT";
+
+type OperatorGrantOwner = {
+  schema:1; state:"ATTEMPTING" | "ISSUED"; approvalHash:string; instanceId:string; ownerPid:number;
+  startedAt:number; expiresAt:number | null;
+};
+
+function parseGrantOwner(raw:Buffer):OperatorGrantOwner | null {
+  if(raw.length>2_048)return null;
+  try {
+    const value:unknown=JSON.parse(raw.toString("utf8"));
+    if(!isRecord(value) || value.schema!==1 || !["ATTEMPTING","ISSUED"].includes(String(value.state)) ||
+       typeof value.approvalHash!=="string" || !/^[a-f0-9]{64}$/.test(value.approvalHash) ||
+       typeof value.instanceId!=="string" || !/^[a-f0-9-]{36}$/.test(value.instanceId) ||
+       !Number.isSafeInteger(value.ownerPid) || !Number.isFinite(value.startedAt) ||
+       (value.state==="ATTEMPTING" ? value.expiresAt!==null : !Number.isFinite(value.expiresAt)))return null;
+    return value as OperatorGrantOwner;
+  }catch{return null;}
+}
+
+// The journal contains no bearer token or credential. A stale lock or an
+// uncertain ATTEMPTING row is intentionally fail-closed after process death.
+export function createTossOperatorGrantJournal(directory:string,instanceId=randomUUID(),ownerPid=process.pid):TossOperatorGrantJournal {
+  const validDirectory=isAbsolute(directory) && /^[A-Za-z]:[\\/]/.test(directory);
+  const lockPath=join(directory,"operator-grant-owner.lock"),ownerPath=join(directory,"operator-grant-owner.json");
+  const rejectPath=join(directory,"operator-grant-auth-rejected.json");
+  function locked<T>(work:()=>T):T | null {
+    if(!validDirectory)return null;
+    let fd:number, lockInode:bigint;
+    try {
+      mkdirSync(directory,{recursive:true});
+      fd=openSync(lockPath,"wx",0o600);
+      lockInode=fstatSync(fd,{bigint:true}).ino;
+    }catch{return null;}
+    try {
+      writeFileSync(fd,JSON.stringify({instanceId,ownerPid}));
+      fsyncSync(fd);
+      return work();
+    }catch{return null;}
+    finally {
+      try{closeSync(fd);}catch{}
+      try{if(lstatSync(lockPath,{bigint:true}).ino===lockInode)unlinkSync(lockPath);}catch{}
+    }
+  }
+  function readOwner():OperatorGrantOwner | null | false {
+    try {
+      const info=lstatSync(ownerPath);
+      if(!info.isFile() || info.size>2_048)return false;
+      const owner=parseGrantOwner(readFileSync(ownerPath));
+      return owner ?? false;
+    }catch(error){return (error as NodeJS.ErrnoException).code==="ENOENT"?null:false;}
+  }
+  function writeOwner(owner:OperatorGrantOwner):boolean {
+    try {
+      const raw=JSON.stringify(owner), existed=readOwner();
+      if(existed===false)return false;
+      const fd=openSync(ownerPath,existed===null?"wx":"w",0o600);
+      try{writeFileSync(fd,raw);fsyncSync(fd);}finally{closeSync(fd);}
+      return true;
+    }catch{return false;}
+  }
+  return {
+    claim(approvalId,now,recurringDay){
+      if(!/^[a-f0-9]{64}$/.test(approvalId) || !Number.isFinite(now))return null;
+      return locked(()=>{
+        const approvalHash=createHash("sha256").update(approvalId).digest("hex");
+        // A rejected/uncertain shared token is never re-issued by a recurring owner.
+        try{lstatSync(rejectPath);return null;}catch(error){if((error as NodeJS.ErrnoException).code!=="ENOENT")return null;}
+        if(recurringDay!==undefined && (recurringDay<= "2026-12-28" || recurringDay!==kstDay(now)))return null;
+        const attemptPath=join(directory,"operator-grant-attempt-"+approvalHash+".json");
+        const prior=readOwner();
+        const historyMissing=prior===null&&readdirSync(directory).some(name=>/^operator-grant-attempt-[a-f0-9]{64}\.json$/.test(name));
+        if(historyMissing)return null;
+        if(prior===false || prior?.state==="ATTEMPTING" || (prior?.state==="ISSUED" &&
+           (prior.expiresAt===null || prior.expiresAt>now)))return null;
+        if(recurringDay===undefined){
+          try{lstatSync(join(directory,"operator-grant-day-"+kstDay(now)+".json"));return null;}
+          catch(error){if((error as NodeJS.ErrnoException).code!=="ENOENT")return null;}
+        }
+        if(recurringDay!==undefined){
+          if(prior && kstDay(prior.startedAt)===recurringDay)return null;
+          const dayPath=join(directory,"operator-grant-day-"+recurringDay+".json");
+          let dayFd:number;
+          try{dayFd=openSync(dayPath,"wx",0o600);}catch{return null;}
+          try{writeFileSync(dayFd,JSON.stringify({schema:1,session:recurringDay,approvalHash,instanceId,ownerPid,startedAt:now}));fsyncSync(dayFd);}
+          catch{return null;}finally{closeSync(dayFd);}
+        }
+        let attemptFd:number;
+        try{attemptFd=openSync(attemptPath,"wx",0o600);}catch{return null;}
+        try{writeFileSync(attemptFd,JSON.stringify({schema:1,approvalHash,instanceId,ownerPid,startedAt:now}));fsyncSync(attemptFd);}
+        catch{return null;}
+        finally{closeSync(attemptFd);}
+        const owner:OperatorGrantOwner={schema:1,state:"ATTEMPTING",approvalHash,instanceId,ownerPid,startedAt:now,expiresAt:null};
+        return writeOwner(owner)?{approvalHash,instanceId,startedAt:now}:null;
+      });
+    },
+    reject(now){
+      if(!Number.isFinite(now)||!validDirectory)return;
+      try{
+        const fd=openSync(rejectPath,"wx",0o600);
+        try{writeFileSync(fd,JSON.stringify({schema:1,reason:"AUTH_REJECTED",checkedAt:now,instanceId,ownerPid}));fsyncSync(fd);}
+        finally{closeSync(fd);}
+      }catch{/* Existing marker or storage failure remains fail-closed in memory. */}
+    },
+    complete(claim,expiresAt,now){
+      if(!Number.isFinite(expiresAt) || expiresAt<=now)return false;
+      return locked(()=>{
+        const prior=readOwner();
+        if(prior===false || !prior || prior.state!=="ATTEMPTING" || prior.approvalHash!==claim.approvalHash ||
+           prior.instanceId!==claim.instanceId || prior.startedAt!==claim.startedAt)return false;
+        return writeOwner({...prior,state:"ISSUED",expiresAt});
+      })===true;
+    },
+  };
+}
 
 const SECTOR_FIELDS = ["sectorId", "name", "depth", "parentSectorId"];
 const SECTOR_RANKING_FIELDS = ["rank", "sectorId", "name", "changeRate", "tradingAmount", "marketCapitalization", "currency"];
@@ -149,20 +293,22 @@ function rateLimit(headers: Headers): Record<string, string> {
 export class TossOpenApiClient {
   private token: TossToken | null = null;
   private tokenRequest: Promise<TossToken> | null = null;
-  private automaticReissueUsed = false;
   private nextBorrowedSessionInvalidation = 0;
   readonly config: TossOpenApiConfig;
   private readonly fetchImpl: typeof fetch;
   private readonly now: () => number;
+  private readonly operatorGrantJournal?: TossOperatorGrantJournal;
 
   constructor(
     config: TossOpenApiConfig = readTossOpenApiConfig(),
     fetchImpl: typeof fetch = fetch,
     now: () => number = Date.now,
+    operatorGrantJournal?: TossOperatorGrantJournal,
   ) {
-    this.config = config;
+    this.config = { ...config, explicitGrantOnly: true };
     this.fetchImpl = fetchImpl;
     this.now = now;
+    this.operatorGrantJournal = operatorGrantJournal;
   }
 
   get configured(): boolean {
@@ -262,7 +408,7 @@ export class TossOpenApiClient {
   }
 
   async getChartAlertMinuteCandles(symbol: string, before: string): Promise<TossReadonlyResponse> {
-    if (!this.configured || !/^\d{6}$/.test(symbol) || !isOffsetDateTime(before)) {
+    if (!this.configured || !isPaperMinuteSymbol(symbol) || !isOffsetDateTime(before)) {
       throw new TossOpenApiError("Toss chart-alert candle request is outside the fixed read-only profile.");
     }
     const url = new URL("/api/v1/candles", TOSS_OPENAPI_BASE_URL);
@@ -411,6 +557,20 @@ export class TossOpenApiClient {
       if (detail === undefined || detail === null) continue;
       if (!isRecord(detail) || !hasOnlyKeys(detail, ["liquidationTrading", "nxtSupported", "krxTradingSuspended", "nxtTradingSuspended"]) ||
         !hasScalarValues(detail)) throw new TossOpenApiError("Toss Korean market metadata had an unexpected shape.");
+    }
+    return response;
+  }
+
+  async getFinalStockUniverse(market: TossStockUniverseMarket): Promise<TossReadonlyResponse> {
+    if (!["KOSPI", "KOSDAQ", "KR_ETC"].includes(market)) {
+      throw new TossOpenApiError("Toss stock-universe request is outside the fixed read-only profile.");
+    }
+    const response = await this.getMarketContextResult("stock universe", "/api/v1/stocks/all", { market });
+    const rows = objectList(response.result, ["symbol", "name", "securityType", "isCommonShare", "isinCode"]);
+    if (rows.some((row) => !["symbol", "name", "securityType", "isCommonShare", "isinCode"].every((key) => Object.hasOwn(row, key)) ||
+      !hasScalarValues(row))) {
+      throw new TossOpenApiError("Toss stock-universe item had an unexpected shape.",
+        undefined, undefined, undefined, "invalid_provider_response");
     }
     return response;
   }
@@ -587,22 +747,141 @@ export class TossOpenApiClient {
     return { result: days.sort((a, b) => a.date.localeCompare(b.date)), rateLimit: response.rateLimit };
   }
 
-  private sectorOperatorGrantUsed = false;
-  async ensureSectorOperatorSession(assertWindow: () => void): Promise<boolean> {
-    assertWindow();
+  private operatorGrantAttempted = false;
+  private operatorTokenIssued = false;
+  private readonly operatorApprovalIds = new Set<string>();
+  private operatorTokenRejected = false;
+  private operatorGrantRequest: Promise<boolean> | null = null;
+  async ensureSectorOperatorSession(approval: TossOperatorApproval): Promise<boolean> {
+    if (!approval || !/^[a-f0-9]{64}$/.test(approval.approvalId) || typeof approval.assertOpen !== "function") {
+      throw new TypeError("Invalid Toss operator approval.");
+    }
+    approval.assertOpen();
+    if (this.operatorGrantRequest) return this.operatorGrantRequest;
+    const pending = this.ensureApprovedOperatorSession(approval);
+    this.operatorGrantRequest = pending;
+    try {
+      return await pending;
+    } finally {
+      if (this.operatorGrantRequest === pending) this.operatorGrantRequest = null;
+    }
+  }
+
+  private async ensureApprovedOperatorSession(approval: TossOperatorApproval): Promise<boolean> {
     if (!this.configured || this.now() < this.nextBorrowedSessionInvalidation) return false;
     try {
       if (await this.existingToken()) return true;
-      assertWindow();
-      if (this.sectorOperatorGrantUsed) return await this.hasExistingToken();
-      this.sectorOperatorGrantUsed = true;
-      await this.getToken();
+      approval.assertOpen();
+      if (this.operatorTokenRejected) return false;
+      if (this.operatorGrantAttempted) {
+        if (!this.operatorTokenIssued || !this.token || this.token.expiresAt > this.now() ||
+            this.operatorApprovalIds.has(approval.approvalId)) return false;
+      }
+      const claim=this.operatorGrantJournal?.claim(approval.approvalId,this.now(),approval.recurringDay);
+      if(!claim)return false;
+      this.operatorGrantAttempted = true;
+      this.operatorApprovalIds.add(approval.approvalId);
+      approval.assertOpen();
+      const token=await this.getToken(false, true);
+      if(!this.operatorGrantJournal?.complete(claim,token.expiresAt,this.now())) {
+        this.operatorTokenRejected=true;
+        this.token=null;
+        return false;
+      }
+      this.operatorTokenIssued = true;
       return true;
     } catch {
       return false;
     }
   }
 
+  rejectOperatorSession(): void {
+    this.operatorTokenRejected = true;
+    this.operatorGrantJournal?.reject?.(this.now());
+    this.token = null;
+  }
+
+  async openPaperOrderbookSocket(diagnostic?:(event:Record<string,unknown>)=>void, permitsOpen?:()=>boolean): Promise<import("ws").default | null> {
+    if (!this.configured || !this.config.liveEnabled) return null;
+    const token = await this.existingToken(false);
+    if (!token) return null;
+    let WebSocket:typeof import("ws").default;
+    try {
+      ({default:WebSocket}=await import("ws"));
+      if (typeof WebSocket !== "function") throw new TypeError("Invalid WebSocket module");
+    } catch(error) {
+      diagnostic?.(socketEvidence("import",error));
+      throw new PaperSocketImportError("WebSocket module unavailable before handshake");
+    }
+    if (permitsOpen && !permitsOpen()) return null;
+    if (this.token !== token || token.expiresAt - this.now() <= 30_000) return null;
+    // A fixed WSS origin, with the existing token used only for this in-process handshake.
+    try { return new WebSocket("wss://openapi-ws.tossinvest.com/ws/v1", {
+      headers: { authorization: "Bearer " + token.accessToken },
+      followRedirects: false,
+      handshakeTimeout: 10_000,
+      maxPayload: 64 * 1024,
+      perMessageDeflate: false,
+    }); } catch(error) { diagnostic?.(socketEvidence("constructor",error)); throw error; }
+  }
+
+  async borrowPaperOrderbook(symbol: string, observe?: ObservePaperOrderbook, allowed?: () => boolean): Promise<PaperOrderbookQuote | null> {
+    if (!/^[A-Z0-9]{6}$/.test(symbol)) throw new TypeError("Invalid paper orderbook symbol");
+    if (!this.configured || !this.config.liveEnabled) {
+      observe?.("live_disabled", null);
+      return null;
+    }
+    const token = await this.existingToken(false);
+    if (!token) {
+      observe?.("existing_session_unavailable", null);
+      return null;
+    }
+    const url = new URL("/api/v1/orderbook", TOSS_OPENAPI_BASE_URL);
+    url.searchParams.set("symbol", symbol);
+    // This read does not use the grant, reissue, or token-invalidation paths.
+    let http: number | null = null;
+    if (allowed && !allowed()) { observe?.("request_not_started", null); return null; }
+    const { payload } = await this.get(url,token.accessToken,"paper orderbook",false,status => {
+      http = status;
+      observe?.("provider_response", http);
+    });
+    const value = payload.result;
+    if (!isRecord(value) || value.currency !== "KRW" ||
+        typeof value.timestamp !== "string" || !isOffsetDateTime(value.timestamp)) {
+      observe?.("provider_contract_rejected", http);
+      return null;
+    }
+    const age = this.now() - Date.parse(value.timestamp);
+    if (age < 0 || age > 4_000) {
+      observe?.("provider_timestamp_rejected", http);
+      return null;
+    }
+    function top(rows: unknown, bid: boolean) {
+      if (!Array.isArray(rows) || rows.length < 1 || rows.length > 20) return null;
+      let best: { price: number; size: number } | null = null;
+      const seen = new Set<number>();
+      for (const row of rows) {
+        if (!isRecord(row) || typeof row.price !== "string" || !/^\d+$/.test(row.price) ||
+            typeof row.volume !== "string" || !/^\d+$/.test(row.volume)) return null;
+        const price = Number(row.price), size = Number(row.volume);
+        if (!Number.isSafeInteger(price) || !Number.isSafeInteger(size) || price > 10**10 || size > 10**10) return null;
+        if (price === 0 || size === 0) continue;
+        if (seen.has(price)) return null;
+        seen.add(price);
+        if (!best || (bid ? price > best.price : price < best.price)) best = { price, size };
+      }
+      return best;
+    }
+    const bid = top(value.bids,true), ask = top(value.asks,false);
+    if (!bid || !ask || bid.price >= ask.price) {
+      const reason:PaperOrderbookRejectReason=!bid&&!ask?"BOTH_INVALID":!bid?"BID_INVALID":!ask?"ASK_INVALID":"CROSSED_OR_LOCKED";
+      observe?.("provider_book_rejected", http, reason);
+      return null;
+    }
+    observe?.("provider_book_validated", http);
+    return { symbol, timestamp:value.timestamp, market:"TOSS_KR_INTEGRATED",
+             bid:bid.price, bidSize:bid.size, ask:ask.price, askSize:ask.size };
+  }
 
   async hasExistingToken(): Promise<boolean> {
     return (await this.existingToken()) !== null;
@@ -611,14 +890,16 @@ export class TossOpenApiClient {
   async ensureMarketSummarySession(assertOpen: () => void): Promise<boolean> {
     assertOpen();
     if (!this.configured || this.now() < this.nextBorrowedSessionInvalidation) return false;
-    // Use the same cached token and in-flight grant as the Top2 price path.
+    // Use the same cached token and in-flight request as the Top2 price path.
+    // Production explicit-grant-only clients do not mint here.
     await this.getToken();
     assertOpen();
     return true;
   }
 
-  private async existingToken(): Promise<TossToken | null> {
+  private async existingToken(includePending = true): Promise<TossToken | null> {
     if (this.token && this.token.expiresAt - this.now() > 30_000) return this.token;
+    if (!includePending) return null;
     const pending = await this.tokenRequest;
     return pending && pending.expiresAt - this.now() > 30_000 ? pending : null;
   }
@@ -639,12 +920,14 @@ export class TossOpenApiClient {
       const response = await this.get(url, token.accessToken, action);
       return { result: response.payload.result, rateLimit: response.rateLimit };
     } catch (error) {
-      // Borrowers never grant or retry. Let the next normal price read replace
-      // a rejected session, but don't churn tokens for a persistently denied scope.
+      // Borrowers never grant or retry; an owner 401 blocks future operator renewals.
       const now = this.now();
+      if (error instanceof TossOpenApiError && error.statusCode === 401 &&
+          this.config.explicitGrantOnly && this.operatorTokenIssued) this.operatorTokenRejected = true;
       if (invalidateBorrowedTokenOn401 && error instanceof TossOpenApiError && error.statusCode === 401 &&
           this.token === token && now >= this.nextBorrowedSessionInvalidation) {
         this.token = null;
+        if (this.config.explicitGrantOnly && this.operatorTokenIssued) this.operatorTokenRejected = true;
         this.nextBorrowedSessionInvalidation = now + 15 * 60_000;
       }
       throw error;
@@ -657,21 +940,20 @@ export class TossOpenApiClient {
       return await this.get(url, failedToken.accessToken, action, captureProviderCode);
     } catch (error) {
       if (!(error instanceof TossOpenApiError) || error.statusCode !== 401) throw error;
-      let retryToken = this.token;
-      if (retryToken === failedToken) {
-        if (this.automaticReissueUsed) throw new TossOpenApiError("Toss automatic token reissue budget is exhausted.", 401);
-        this.automaticReissueUsed = true;
+      if (this.token === failedToken) {
         this.token = null;
-        retryToken = null;
+        if (this.operatorTokenIssued) this.operatorTokenRejected = true;
       }
-      retryToken ??= await this.getToken(captureProviderCode);
-      return this.get(url, retryToken.accessToken, action, captureProviderCode);
+      throw error;
     }
   }
 
-  private async getToken(captureProviderCode = false): Promise<TossToken> {
+  private async getToken(captureProviderCode = false, approvedOperatorGrant = false): Promise<TossToken> {
     if (this.token && this.token.expiresAt - this.now() > 30_000) return this.token;
     if (this.tokenRequest) return this.tokenRequest;
+    if (this.config.explicitGrantOnly && !approvedOperatorGrant) {
+      throw new TossOpenApiError("Existing Toss session is unavailable.",undefined,undefined,undefined,"provider_unavailable");
+    }
     this.tokenRequest = (async () => {
       const body = new URLSearchParams({
         grant_type: "client_credentials",
@@ -699,14 +981,23 @@ export class TossOpenApiClient {
     }
   }
 
-  private async get(url: URL, accessToken: string, action: string, captureProviderCode = false) {
-    return this.request(url, {
-      method: "GET",
-      headers: { accept: "application/json", authorization: `Bearer ${accessToken}` },
-    }, action, captureProviderCode);
+  private async get(url: URL, accessToken: string, action: string, captureProviderCode = false, observeHttp?: (status: number) => void) {
+    try {
+      return await this.request(url, {
+        method: "GET",
+        headers: { accept: "application/json", authorization: `Bearer ${accessToken}` },
+      }, action, captureProviderCode, observeHttp);
+    } catch(error) {
+      // A late 401 from an expired old token must not poison a different new token.
+      if(error instanceof TossOpenApiError&&error.statusCode===401&&this.operatorTokenIssued&&this.token?.accessToken===accessToken){
+        this.operatorTokenRejected=true;
+        this.operatorGrantJournal?.reject?.(this.now());
+      }
+      throw error;
+    }
   }
 
-  private async request(url: URL, init: RequestInit, action: string, captureProviderCode = false): Promise<{ payload: TossPayload; rateLimit: Record<string, string> }> {
+  private async request(url: URL, init: RequestInit, action: string, captureProviderCode = false, observeHttp?: (status: number) => void): Promise<{ payload: TossPayload; rateLimit: Record<string, string> }> {
     if (url.origin !== TOSS_OPENAPI_BASE_URL) throw new TossOpenApiError("Toss request origin is outside the official allowlist.");
     let response: Response;
     try {
@@ -720,6 +1011,7 @@ export class TossOpenApiClient {
       const reason = error instanceof Error && error.name === "TimeoutError" ? "provider_timeout" : "provider_unavailable";
       throw new TossOpenApiError(`Toss ${action} failed (transport error).`, undefined, undefined, undefined, reason);
     }
+    observeHttp?.(response.status);
     const limits = rateLimit(response.headers);
     if (!response.ok) {
       const providerCode = captureProviderCode ? await safeProviderCode(response, [this.config.clientId, this.config.clientSecret, this.token?.accessToken]) : undefined;
@@ -770,13 +1062,18 @@ async function safeProviderCode(response: Response, privateValues: (string | nul
   }
 }
 
-// Existing Main price and explicit market requests can mint a token. Automatic
-// market requests only borrow it, including across bundles in the same process.
+// Production readers share one in-process explicit-grant-only client. A
+// separately approved operator window owns token issuance; ordinary readers borrow.
 const mainTossClientKey = Symbol.for("kr-report.main-toss-client");
 const tossProcess = globalThis as typeof globalThis & { [mainTossClientKey]?: TossOpenApiClient };
 
 export function mainTossClient(): TossOpenApiClient {
-  return tossProcess[mainTossClientKey] ??= new TossOpenApiClient();
+  const existing=tossProcess[mainTossClientKey];
+  if(existing)return existing;
+  const localAppData=process.env.LOCALAPPDATA?.trim() ?? "";
+  const grantJournal=isAbsolute(localAppData) && /^[A-Za-z]:[\\/]/.test(localAppData)
+    ? createTossOperatorGrantJournal(join(localAppData,"StockMonitor","TossAuth")) : undefined;
+  return tossProcess[mainTossClientKey]=new TossOpenApiClient({ ...readTossOpenApiConfig(), explicitGrantOnly: true },fetch,Date.now,grantJournal);
 }
 
 function isOffsetDateTime(value: string): boolean {

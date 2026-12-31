@@ -45,6 +45,8 @@ def _inspection(row_count: int) -> object:
             "api_items": [{} for _ in range(row_count)],
             "candidate_rows": [object() for _ in range(row_count)],
             "api_item_parse_error_count": 0,
+            "source_mode": "naver_api",
+            "api_response_unverified": False,
         },
     )()
 

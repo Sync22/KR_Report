@@ -1,0 +1,290 @@
+[
+  {
+    "run_id": "synthetic-2026-12-24-900010",
+    "target_date": "2026-12-24",
+    "stock_code": "900010",
+    "source_mode": "synthetic_5_lane_fixture",
+    "parsed_count": 16,
+    "matched_count": 0,
+    "created_at": "2026-12-24T10:00:00+09:00",
+    "receipt": {
+      "schema": 1,
+      "target_date": "2026-12-24",
+      "expected_source_count": 5,
+      "fetched_source_count": 2,
+      "archived_source_count": 2,
+      "raw_archive_file": "2026-12-24/bb8b2995843fad6be9dd262106d7d7ec17571e8f717ffcd62ccfd59ffc9ac54a.json",
+      "raw_archive_sha256": "583fe58c791746857d2fc4a115093294cd86969e380ab76fded4653271efe03c",
+      "raw_archive_status": "stored",
+      "sources": [
+        {
+          "lane": "flashnews",
+          "fetched": true,
+          "body_archived": true,
+          "error_stage": null,
+          "parse_state": "parsed",
+          "response_sha256": "93aa2a2fff36a3866239a98255639eb0e985f281f9156ae2cf44648a665f3f15",
+          "parsed_count": 8,
+          "matched_count": 0
+        },
+        {
+          "lane": "mainnews",
+          "fetched": true,
+          "body_archived": true,
+          "error_stage": null,
+          "parse_state": "parsed",
+          "response_sha256": "d9dce0ac8ea2a9cbd726f03b68ee4f2f517dd20b440a72eb9b1688a95211c2a0",
+          "parsed_count": 8,
+          "matched_count": 0
+        },
+        {
+          "lane": "ranknews",
+          "fetched": false,
+          "body_archived": false,
+          "error_stage": null,
+          "parse_state": "not_attempted",
+          "response_sha256": null,
+          "parsed_count": 0,
+          "matched_count": 0
+        },
+        {
+          "lane": "section_market_outlook",
+          "fetched": false,
+          "body_archived": false,
+          "error_stage": null,
+          "parse_state": "not_attempted",
+          "response_sha256": null,
+          "parsed_count": 0,
+          "matched_count": 0
+        },
+        {
+          "lane": "section_company_analysis",
+          "fetched": false,
+          "body_archived": false,
+          "error_stage": null,
+          "parse_state": "not_attempted",
+          "response_sha256": null,
+          "parsed_count": 0,
+          "matched_count": 0
+        }
+      ],
+      "status": "partial"
+    }
+  },
+  {
+    "run_id": "synthetic-2026-12-24-900011",
+    "target_date": "2026-12-24",
+    "stock_code": "900011",
+    "source_mode": "synthetic_5_lane_fixture",
+    "parsed_count": 16,
+    "matched_count": 0,
+    "created_at": "2026-12-24T10:00:00+09:00",
+    "receipt": {
+      "schema": 1,
+      "target_date": "2026-12-24",
+      "expected_source_count": 5,
+      "fetched_source_count": 2,
+      "archived_source_count": 2,
+      "raw_archive_file": "2026-12-24/47f7ff530b6c2239e3624ca04efefaf8413dde2005fe5671f6029639b4c4dff3.json",
+      "raw_archive_sha256": "563fc0a3d4c760324632aae37763f7801f3d224ed10b2a8858a6ce8e924abdfe",
+      "raw_archive_status": "stored",
+      "sources": [
+        {
+          "lane": "flashnews",
+          "fetched": true,
+          "body_archived": true,
+          "error_stage": null,
+          "parse_state": "parsed",
+          "response_sha256": "ac99bf7ca3c54eea9c6fb33a34c67a40a911ccd79bb9d6ad10e309979674a89a",
+          "parsed_count": 8,
+          "matched_count": 0
+        },
+        {
+          "lane": "mainnews",
+          "fetched": true,
+          "body_archived": true,
+          "error_stage": null,
+          "parse_state": "parsed",
+          "response_sha256": "b6e5bd01b67210458fb76f7635f39f841e53c7a9eec2421214d85ac85c77cd39",
+          "parsed_count": 8,
+          "matched_count": 0
+        },
+        {
+          "lane": "ranknews",
+          "fetched": false,
+          "body_archived": false,
+          "error_stage": null,
+          "parse_state": "not_attempted",
+          "response_sha256": null,
+          "parsed_count": 0,
+          "matched_count": 0
+        },
+        {
+          "lane": "section_market_outlook",
+          "fetched": false,
+          "body_archived": false,
+          "error_stage": null,
+          "parse_state": "not_attempted",
+          "response_sha256": null,
+          "parsed_count": 0,
+          "matched_count": 0
+        },
+        {
+          "lane": "section_company_analysis",
+          "fetched": false,
+          "body_archived": false,
+          "error_stage": null,
+          "parse_state": "not_attempted",
+          "response_sha256": null,
+          "parsed_count": 0,
+          "matched_count": 0
+        }
+      ],
+      "status": "partial"
+    }
+  },
+  {
+    "run_id": "synthetic-2026-12-30-900012",
+    "target_date": "2026-12-30",
+    "stock_code": "900012",
+    "source_mode": "synthetic_5_lane_fixture",
+    "parsed_count": 40,
+    "matched_count": 0,
+    "created_at": "2026-12-30T10:00:00+09:00",
+    "receipt": {
+      "schema": 1,
+      "target_date": "2026-12-30",
+      "expected_source_count": 5,
+      "fetched_source_count": 5,
+      "archived_source_count": 5,
+      "raw_archive_file": "2026-12-30/3671215541eafb93b67a198787d78678771a26f4c925e5d7642cc41e6f571348.json",
+      "raw_archive_sha256": "dd6fb7d3e7d9d3670fe1ae0aae7e2b7dc6097f04698f29dea8b3f687093eb825",
+      "raw_archive_status": "stored",
+      "sources": [
+        {
+          "lane": "flashnews",
+          "fetched": true,
+          "body_archived": true,
+          "error_stage": null,
+          "parse_state": "parsed",
+          "response_sha256": "ef9fd4b9133a70d80cbad936a663e9cf109a96ba8e7b86e3d9e2da41a9ca8150",
+          "parsed_count": 8,
+          "matched_count": 0
+        },
+        {
+          "lane": "mainnews",
+          "fetched": true,
+          "body_archived": true,
+          "error_stage": null,
+          "parse_state": "parsed",
+          "response_sha256": "db36806dfacae2ef067c58f13cd709321f56691be8f8a7d53dd6f8223d08ee68",
+          "parsed_count": 8,
+          "matched_count": 0
+        },
+        {
+          "lane": "ranknews",
+          "fetched": true,
+          "body_archived": true,
+          "error_stage": null,
+          "parse_state": "parsed",
+          "response_sha256": "cec2d2f22f1ad6d19cfbc210b09ac66aba78ae39c7920a90ef2986df3e7f2a3a",
+          "parsed_count": 8,
+          "matched_count": 0
+        },
+        {
+          "lane": "section_market_outlook",
+          "fetched": true,
+          "body_archived": true,
+          "error_stage": null,
+          "parse_state": "parsed",
+          "response_sha256": "26c998113fe268587fa104555e29a998be5494636f349d4839ebfe7eeeb644bc",
+          "parsed_count": 8,
+          "matched_count": 0
+        },
+        {
+          "lane": "section_company_analysis",
+          "fetched": true,
+          "body_archived": true,
+          "error_stage": null,
+          "parse_state": "parsed",
+          "response_sha256": "fba7aaf80f708577fcb36f91ae94934cb90b46802b701f4fe83fc3d32d615d9d",
+          "parsed_count": 8,
+          "matched_count": 0
+        }
+      ],
+      "status": "complete"
+    }
+  },
+  {
+    "run_id": "synthetic-2026-12-30-900013",
+    "target_date": "2026-12-30",
+    "stock_code": "900013",
+    "source_mode": "synthetic_5_lane_fixture",
+    "parsed_count": 40,
+    "matched_count": 0,
+    "created_at": "2026-12-30T10:00:00+09:00",
+    "receipt": {
+      "schema": 1,
+      "target_date": "2026-12-30",
+      "expected_source_count": 5,
+      "fetched_source_count": 5,
+      "archived_source_count": 5,
+      "raw_archive_file": "2026-12-30/2a63e8c02a6cc71e380cb155b045d7f5b697813f5c5dede3af9777b565d5d387.json",
+      "raw_archive_sha256": "5b6f88182f9f5dbad6b650d25d905200aaf98f2a195e7dfefe8a7ee467184352",
+      "raw_archive_status": "stored",
+      "sources": [
+        {
+          "lane": "flashnews",
+          "fetched": true,
+          "body_archived": true,
+          "error_stage": null,
+          "parse_state": "parsed",
+          "response_sha256": "751f047504cc1a82b4a54d73e94b0935f22f8ae0810ca5706768e32a1c1e7909",
+          "parsed_count": 8,
+          "matched_count": 0
+        },
+        {
+          "lane": "mainnews",
+          "fetched": true,
+          "body_archived": true,
+          "error_stage": null,
+          "parse_state": "parsed",
+          "response_sha256": "9559d7ebe3035313e3b79770157d1a17e28b803b15a08fc1c6a96cde319d0938",
+          "parsed_count": 8,
+          "matched_count": 0
+        },
+        {
+          "lane": "ranknews",
+          "fetched": true,
+          "body_archived": true,
+          "error_stage": null,
+          "parse_state": "parsed",
+          "response_sha256": "036eaf8862e30f3e486ece29b8afbffb872936f7a9eba6ee24892c339d1b7d5c",
+          "parsed_count": 8,
+          "matched_count": 0
+        },
+        {
+          "lane": "section_market_outlook",
+          "fetched": true,
+          "body_archived": true,
+          "error_stage": null,
+          "parse_state": "parsed",
+          "response_sha256": "e786f54e907f03d509277a90b72dd6a5ee0dbc05e058465c0dbeef6a216700f8",
+          "parsed_count": 8,
+          "matched_count": 0
+        },
+        {
+          "lane": "section_company_analysis",
+          "fetched": true,
+          "body_archived": true,
+          "error_stage": null,
+          "parse_state": "parsed",
+          "response_sha256": "0524e396cd191111eb7765e7d009de963dd1746d3c7ea3dbab402ca58cd5391e",
+          "parsed_count": 8,
+          "matched_count": 0
+        }
+      ],
+      "status": "complete"
+    }
+  }
+]

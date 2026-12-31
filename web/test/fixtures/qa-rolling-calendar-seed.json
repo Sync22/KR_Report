@@ -1,0 +1,25 @@
+{
+  "from": "2000-01-03",
+  "through": "2000-01-05",
+  "reference": "SYNTHETIC_TEST_ONLY; no production authority",
+  "service_reference": "SYNTHETIC_TEST_ONLY",
+  "sessions": [
+    {
+      "date": "2000-01-03",
+      "open_at": "2000-01-03T09:00:00+09:00",
+      "close_at": "2000-01-03T15:30:00+09:00"
+    },
+    {
+      "date": "2000-01-05",
+      "open_at": "2000-01-05T09:00:00+09:00",
+      "close_at": "2000-01-05T15:30:00+09:00"
+    }
+  ],
+  "closed_dates": [
+    "2000-01-04"
+  ],
+  "service_days": [
+    "2000-01-03",
+    "2000-01-05"
+  ]
+}

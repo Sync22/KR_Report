@@ -443,7 +443,7 @@ def test_ambiguous_intraday_batch_is_not_selected_for_automatic_retry(tmp_path, 
                 target_price_value=92_000,
                 opinion_raw="매수",
                 opinion_normalized=Opinion.BUY.value,
-                source_url="https://example.test/report/1",
+                source_url="https://stock.naver.com/research/company/synthetic-1",
                 source_id="1",
                 identity_key="report-1",
             )
@@ -490,7 +490,7 @@ def test_ambiguous_scheduled_intraday_batch_is_held(tmp_path, monkeypatch) -> No
                 target_price_value=92_000,
                 opinion_raw="매수",
                 opinion_normalized=Opinion.BUY.value,
-                source_url="https://example.test/report/1",
+                source_url="https://stock.naver.com/research/company/synthetic-1",
                 source_id="1",
                 identity_key="report-1",
             )

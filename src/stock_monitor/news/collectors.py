@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from hashlib import sha256
 import re
 import subprocess
 import tempfile
@@ -88,6 +89,10 @@ class NewsSourcePreview:
     fetch_error: str | None
     parsed_count: int
     matched_count: int
+    response_sha256: str | None = None
+    error_stage: str | None = None
+    parse_state: str = "not_attempted"
+    response_text: str | None = None
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -102,6 +107,9 @@ class NewsSourcePreview:
             "fetch_error": self.fetch_error,
             "parsed_count": self.parsed_count,
             "matched_count": self.matched_count,
+            "response_sha256": self.response_sha256,
+            "error_stage": self.error_stage,
+            "parse_state": self.parse_state,
         }
 
 
@@ -161,6 +169,50 @@ def build_naver_news_request_specs(target_date: date) -> list[NaverNewsRequestSp
     ]
 
 
+def _parse_heading_first_naver_cards(
+    content: str, *, source: NewsSource, target_date: date,
+) -> list[NewsArticle]:
+    # Rendered Naver cards changed from date-first to title-first. Only parse
+    # exact independently dated cards and their own canonical Naver article link.
+    headings = list(re.finditer(r"(?m)^[ \t]*(?:[:*])[ \t]+\[###[ \t]+([^\r\n]+?)[ \t]*$", content))
+    articles: list[NewsArticle] = []
+    seen: set[str] = set()
+    for index, heading in enumerate(headings):
+        stop = headings[index+1].start() if index+1 < len(headings) else len(content)
+        block = content[heading.end():stop]
+        dates = list(re.finditer(r"(?m)^[ \t]+(\d{4})\.\s*(\d{1,2})\.\s*(\d{1,2})\.\s*(\d{2}):(\d{2})[ \t]*$", block))
+        if len(dates) != 1:
+            continue
+        match = dates[0]
+        try:
+            published_at = datetime(*map(int, match.groups()), tzinfo=KST)
+        except ValueError:
+            continue
+        if published_at.date() != target_date:
+            continue
+        links = list(re.finditer(r"\]\((https://n\.news\.naver\.com/(?:mnews/)?article/\d{3}/\d{7,20})(?=[\s)\"])", block))
+        if len(links) != 1 or links[0].start() <= match.end():
+            continue
+        link = links[0]
+        # Source and summary are between this card's date and its link, never
+        # inherited from an adjacent card, calendar header or external href.
+        link_line_start = block.rfind("\n", 0, link.start())+1
+        lines = [line.strip() for line in block[match.end():link_line_start].splitlines() if line.strip()]
+        if len(lines)<2 or any(line.startswith(("![", "* [", ": [", "[###")) for line in lines):
+            continue
+        source_name = lines[-1]
+        if len(source_name)>100 or "https://" in source_name:
+            continue
+        title = heading.group(1).strip()
+        url = link.group(1)
+        if not title or not source_name or url in seen:
+            continue
+        seen.add(url)
+        articles.append(NewsArticle(title=title, summary=" ".join(lines[:-1]).strip(),
+            source=source_name, published_at=published_at, url=url, source_lane=source.value))
+    return articles
+
+
 def parse_naver_news_markdown(
     content: str,
     *,
@@ -199,6 +251,12 @@ def parse_naver_news_markdown(
                 source_lane=source.value,
             )
         )
+    # Preserve the existing date-first path; merge the new strict layout
+    # without duplicate canonical links if both are present.
+    seen = {article.url for article in articles}
+    for article in _parse_heading_first_naver_cards(content, source=source, target_date=target_date):
+        if article.url not in seen:
+            articles.append(article); seen.add(article.url)
     return articles
 
 
@@ -277,27 +335,27 @@ class NaverStockNewsCollector:
         self._transport = transport
 
     def collect(self, query: StockNewsQuery) -> list[NewsArticle]:
-        target_date = query.target_date or datetime.now(tz=KST).date()
-        collected: list[NewsArticle] = []
-        for spec in build_naver_news_request_specs(target_date):
-            response_text = self._transport(spec.page_url)
-            if spec.response_format == "focus_json":
-                collected.extend(
-                    parse_naver_focus_news_json(
-                        response_text,
-                        source=spec.source,
-                        target_date=target_date,
-                    )
-                )
-            else:
-                collected.extend(
-                    parse_naver_news_markdown(
-                        response_text,
-                        source=spec.source,
-                        target_date=target_date,
-                    )
-                )
-        return match_articles_to_stock(deduplicate_articles(collected), query)
+        preview = self.collect_with_coverage(query)
+        failed_sources = [
+            source.source.value
+            for source in preview.sources
+            if source.error_stage is not None or source.parse_state == "unverified_empty"
+        ]
+        if failed_sources:
+            raise NewsCollectionError(preview, failed_sources)
+        return [match.article for match in preview.articles]
+
+    def collect_with_coverage(self, query: StockNewsQuery) -> NewsCollectionPreview:
+        return collect_naver_news_preview(query, transport=lambda spec: self._transport(spec.page_url))
+
+
+class NewsCollectionError(RuntimeError):
+    def __init__(self, preview: NewsCollectionPreview, failed_sources: list[str]) -> None:
+        self.preview = preview
+        self.failed_sources = tuple(failed_sources)
+        super().__init__(
+            "Naver news collection is incomplete for sources: " + ", ".join(self.failed_sources)
+        )
 
 
 class ScraplingNewsTransport:
@@ -372,12 +430,24 @@ def collect_naver_news_preview(
     for spec in build_naver_news_request_specs(target_date):
         fetched = False
         fetch_error: str | None = None
+        response_sha256: str | None = None
+        error_stage: str | None = None
+        parse_state = "not_attempted"
+        response_text: str | None = None
         parsed: list[NewsArticle] = []
         try:
             response_text = transport(spec)
+            response_sha256 = sha256(response_text.encode("utf-8")).hexdigest()
             fetched = True
-            parsed = _parse_naver_news_response(response_text, spec)
+            try:
+                parsed, parse_state = _parse_naver_news_response_with_state(response_text, spec)
+            except Exception:
+                error_stage = "parse"
+                parse_state = "failed"
+                raise
         except Exception as exc:
+            if not fetched:
+                error_stage = "transport"
             fetch_error = _public_error_message(exc)
             warnings.append(f"{spec.source.value}: {fetch_error}")
         source_previews.append(
@@ -393,8 +463,14 @@ def collect_naver_news_preview(
                 fetch_error=fetch_error,
                 parsed_count=len(parsed),
                 matched_count=len(match_articles_to_stock_with_reasons(parsed, query)),
+                response_sha256=response_sha256,
+                error_stage=error_stage,
+                parse_state=parse_state,
+                response_text=response_text,
             )
         )
+        if parse_state == "unverified_empty":
+            warnings.append(f"{spec.source.value}: response parsed no articles without an explicit empty-source marker.")
         all_articles.extend(parsed)
 
     deduped_articles = deduplicate_articles(all_articles)
@@ -430,6 +506,34 @@ def _parse_naver_news_response(response_text: str, spec: NaverNewsRequestSpec) -
         source=spec.source,
         target_date=spec.target_date,
     )
+
+
+def _parse_naver_news_response_with_state(
+    response_text: str,
+    spec: NaverNewsRequestSpec,
+) -> tuple[list[NewsArticle], str]:
+    if spec.response_format == "focus_json":
+        payload = json.loads(response_text)
+        if not isinstance(payload, dict) or not isinstance(payload.get("articles"), list):
+            raise ValueError("unrecognized_focus_news_payload")
+        articles = parse_naver_focus_news_json(
+            response_text,
+            source=spec.source,
+            target_date=spec.target_date,
+        )
+        if articles:
+            return articles, "parsed"
+        return [], "confirmed_empty" if not payload["articles"] else "unverified_empty"
+    articles = parse_naver_news_markdown(
+        response_text,
+        source=spec.source,
+        target_date=spec.target_date,
+    )
+    if articles:
+        return articles, "parsed"
+    if "검색결과가 없습니다" in response_text or "검색 결과가 없습니다" in response_text:
+        return [], "confirmed_empty"
+    return [], "unverified_empty"
 
 
 def _extract_article_url(block: str) -> str:

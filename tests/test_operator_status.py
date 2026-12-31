@@ -782,6 +782,12 @@ def test_operator_status_live_observation_uses_operation_events_when_scheduler_a
     ):
         repository.record_operation_event(event)
 
+    from datetime import timedelta
+    from zoneinfo import ZoneInfo
+    at = datetime(2026,5,6,16,29,tzinfo=ZoneInfo("Asia/Seoul"))
+    proof = cli_module._TelegramIteration("b"*32,1,at,at+timedelta(minutes=1),stage="COMPLETE",outcome="POLLED",polled_at=at,update_count=0,cursor_before=0,cursor_target=0,cursor_after=0)
+    repository.record_operation_event(proof.event(at))
+
     scheduler_tasks = [
         {
             "task_name": task_name,

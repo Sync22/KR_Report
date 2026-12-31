@@ -262,7 +262,10 @@ def save_control_state(path: Path, state: TelegramControlState) -> None:
     serialized = json.dumps(payload, ensure_ascii=False, indent=2)
     temp_path = path.with_name(f".{path.name}.{os.getpid()}.tmp")
     try:
-        temp_path.write_text(serialized, encoding="utf-8")
+        with temp_path.open("w", encoding="utf-8") as stream:
+            stream.write(serialized)
+            stream.flush()
+            os.fsync(stream.fileno())
         temp_path.replace(path)
     finally:
         if temp_path.exists():

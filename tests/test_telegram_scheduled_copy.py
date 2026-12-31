@@ -39,7 +39,7 @@ def _report(index, broker, target, *, day=REPORT_DAY):
         published_at=datetime(day.year, day.month, day.day, 9, tzinfo=KST),
         collected_at=datetime(day.year, day.month, day.day, 10, index, tzinfo=KST),
         business_date=day, target_price_raw=str(target), target_price_value=target,
-        opinion_raw="매수", opinion_normalized="buy", source_url=None, source_id=None,
+        opinion_raw="매수", opinion_normalized="buy", source_url=None, source_id=f"synthetic-{day}-{index}",
         identity_key=f"{day}-{index}",
     )
 
@@ -135,7 +135,7 @@ def test_opening_counts_unshown_reports_including_filtered_rows():
     kwargs = dict(briefing_date=NEXT_DAY, total_report_count=15, total_stock_count=8)
     message = format_report_opening_messages(REPORT_DAY, summaries, **kwargs)[0]
     assert "15건 / 8종목" in message and "이 외 3종목 · 5건" in message
-    assert "https://report.kr-stock.site/daily/2026-12-02/stocks?include_single=1" in message
+    assert "/daily/2026-12-02/stocks?include_single=1" in message
     assert "목표가" not in message and "의견 없음" not in message and "종목 5(" not in message
     no_match = format_report_opening_messages(REPORT_DAY, [], **kwargs)[0]
     assert "표시 조건에 맞는 종목 없음" in no_match and "신규 리포트 없음" not in no_match
@@ -333,6 +333,10 @@ def test_market_slots_send_time_qualified_core_first(transport, monkeypatch, cap
     monkeypatch.setattr(cli, "_market_briefing_manual_review_dates", lambda *_args: ["test1", "test2", "test3"])
     monkeypatch.setattr(cli, "_collect_scheduled_market_briefing_news_observations", lambda *_args, **_kwargs: {})
     monkeypatch.setattr(cli, "build_web_view_candidate_evidence_snapshot", lambda *_args, **_kwargs: {"rows": []})
+    # Scheduled calls only use the existing shared reader; the public default has no real one.
+    from stock_monitor.notify import briefing_market
+    assert briefing_market.approved_reader() is None
+    monkeypatch.setattr(briefing_market, "approved_reader", lambda: object())
     monkeypatch.setattr(cli, "_build_market_briefing_toss_priority_context", lambda *_args, **_kwargs: context)
     monkeypatch.setattr(cli, "_build_daily_briefing_market_reference_lines", lambda *_args, **_kwargs: prior_snapshot)
     assert cli._run_scheduled_market_briefing_slot(
@@ -361,8 +365,8 @@ def test_market_slots_send_time_qualified_core_first(transport, monkeypatch, cap
         assert ("당일 누적 리포트" in after) == (slot == "lunch")
         assert "거래대금 상위" not in after and "랭킹 기준" not in after
         assert "저장 종가·수급 참고" not in after and "26.12.02" not in after
-        assert "https://report.kr-stock.site/daily/2026-12-03/candidates" in after
-        assert "최근 저장 시장·ETF https://report.kr-stock.site/market" in after.splitlines()
+        assert "/daily/2026-12-03/candidates" in after
+        assert any(line.startswith('최근 저장 시장·ETF ') and line.endswith("/market") for line in after.splitlines())
     else:
         assert after.index("당일 지수") < after.index("거래대금 상위") < after.index("26.12.02 Toss 저장값")
         assert "랭킹 기준 " in after and "조회 " in after

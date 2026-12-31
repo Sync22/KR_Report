@@ -50,7 +50,7 @@ def _report(
         target_price_value=92_000,
         opinion_raw="중립",
         opinion_normalized=Opinion.NEUTRAL.value,
-        source_url=f"https://example.test/report/{identity}",
+        source_url=f"https://stock.naver.com/research/company/synthetic-{identity}",
         source_id=identity,
         identity_key=identity,
     )

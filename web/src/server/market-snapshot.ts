@@ -5,6 +5,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { isBusinessDate } from "../domain/daily.ts";
 import { captureMissingSummary, type MarketSnapshot } from "../domain/market.ts";
 import { withReadOnlyDatabase } from "./sqlite.ts";
+import { requiresSharedFinalProof, sharedFinalState } from "./shared-final-close.ts";
 
 const SOURCE = "toss_openapi";
 const STOCK_LIMIT = 5;
@@ -18,6 +19,7 @@ const ALLOWED_MISSING_DOMAINS = new Set([
   "market_flow",
   "candidate_close_reassessment",
   "stock_universe",
+  "source_validation",
 ]);
 
 type StockRow = {
@@ -117,6 +119,15 @@ function latestSnapshotDate(database: DatabaseSync, cutoff = SNAPSHOT_CUTOFF): s
 }
 
 function tossCaptureState(database: DatabaseSync, businessDate: string | null) {
+  if (businessDate !== null && requiresSharedFinalProof(businessDate)) {
+    const state = sharedFinalState(database, businessDate);
+    return state ? {
+      status: state.status, business_date: state.business_date,
+      missing_domains: state.missing_domains, verified: state.verified,
+    } : {
+      status: "partial", business_date: businessDate, missing_domains: ["source_validation"], verified: false,
+    };
+  }
   const row = businessDate === null
     ? database.prepare(`
         SELECT status, business_date, detail
@@ -140,6 +151,11 @@ function tossCaptureState(database: DatabaseSync, businessDate: string | null) {
       throw new Error("Invalid stored market capture date");
     }
     eventDate = row.business_date;
+  }
+  if (businessDate === null && eventDate && requiresSharedFinalProof(eventDate)) {
+    const state = sharedFinalState(database, eventDate);
+    return { status: state?.status ?? "partial", business_date: eventDate,
+      missing_domains: state?.missing_domains ?? ["source_validation"] };
   }
   const detail = typeof row.detail === "string" ? row.detail : "";
   const missingPart = detail.split(";").find((part) => part.trim().startsWith("missing_domains="));
@@ -200,43 +216,62 @@ export function buildMarketSnapshot(
   timezone = process.env.STOCK_MONITOR_TIMEZONE?.trim() || "Asia/Seoul",
   selectedDate?: string,
 ): MarketSnapshot {
+  const own = !database.isTransaction;
+  if (own) database.exec("BEGIN");
+  try { return readMarketSnapshot(database, now, timezone, selectedDate); }
+  finally { if (own) database.exec("ROLLBACK"); }
+}
+
+function readMarketSnapshot(database: DatabaseSync, now: Date, timezone: string, selectedDate?: string): MarketSnapshot {
   if (selectedDate !== undefined && !isBusinessDate(selectedDate)) throw new RangeError("Invalid market date");
-  const latestDate = latestSnapshotDate(database, selectedDate);
-  const snapshotDate = selectedDate === undefined || latestDate === selectedDate ? latestDate : null;
-  const captureState = tossCaptureState(database, selectedDate ?? snapshotDate);
   const latestCaptureAttempt = selectedDate === undefined ? tossCaptureState(database, null) : null;
-  const stockRows = database.prepare(`
+  let latestDate: string | null;
+  try { latestDate = latestSnapshotDate(database, selectedDate); }
+  catch (error) {
+    if (!(error instanceof Error) || !/no such (table|column):/i.test(error.message)) throw error;
+    const fallback = selectedDate ?? latestCaptureAttempt?.business_date;
+    latestDate = fallback && requiresSharedFinalProof(fallback) ? fallback : null;
+  }
+  const proposedSnapshotDate = selectedDate === undefined || latestDate === selectedDate ? latestDate : null;
+  const captureDate = selectedDate ?? latestDate;
+  const captureState = captureDate ? (latestCaptureAttempt?.business_date === captureDate
+    ? latestCaptureAttempt : tossCaptureState(database, captureDate)) : latestCaptureAttempt;
+  const gaps = new Set(captureState?.missing_domains ?? []);
+  const strict = proposedSnapshotDate && requiresSharedFinalProof(proposedSnapshotDate);
+  const snapshotDate = strict && (!captureState || gaps.has("source_validation")) ? null : proposedSnapshotDate;
+  const showStocks = snapshotDate && (!strict || !gaps.has("top20") && !gaps.has("stock_universe"));
+  const stockRows = () => database.prepare(`
     SELECT business_date, stock_code, stock_name, market, close_price, change_percent, volume, turnover, fetched_at
     FROM stock_market_daily
     WHERE business_date = ? AND market = ? AND source = ?
     ORDER BY COALESCE(turnover, 0) DESC, stock_code ASC
     LIMIT ?
   `);
-  const etfRows = database.prepare(`
+  const etfRows = () => database.prepare(`
     SELECT business_date, etf_code, etf_name, close_price, change_percent, nav, volume, turnover, underlying_index_name
     FROM etf_daily_snapshots
     WHERE business_date = ? AND source = ?
     ORDER BY COALESCE(turnover, 0) DESC, etf_code ASC
     LIMIT ?
   `);
-  const indexRows = database.prepare(`
+  const indexRows = () => database.prepare(`
     SELECT business_date, index_series, index_name, close_index, change_percent, volume, turnover
     FROM market_index_daily
     WHERE business_date = ? AND source = ?
     ORDER BY index_series ASC, index_name ASC
     LIMIT ?
   `);
-  const topKospiStocks = snapshotDate
-    ? (stockRows.all(snapshotDate, "KOSPI", SOURCE, STOCK_LIMIT) as unknown as StockRow[]).map(stockMarketItem)
+  const topKospiStocks = showStocks && snapshotDate
+    ? (stockRows().all(snapshotDate, "KOSPI", SOURCE, STOCK_LIMIT) as unknown as StockRow[]).map(stockMarketItem)
     : [];
-  const topKosdaqStocks = snapshotDate
-    ? (stockRows.all(snapshotDate, "KOSDAQ", SOURCE, STOCK_LIMIT) as unknown as StockRow[]).map(stockMarketItem)
+  const topKosdaqStocks = showStocks && snapshotDate
+    ? (stockRows().all(snapshotDate, "KOSDAQ", SOURCE, STOCK_LIMIT) as unknown as StockRow[]).map(stockMarketItem)
     : [];
-  const topEtfs = snapshotDate
-    ? (etfRows.all(snapshotDate, SOURCE, ETF_LIMIT) as unknown as EtfRow[]).map(etfItem)
+  const topEtfs = showStocks && snapshotDate
+    ? (etfRows().all(snapshotDate, SOURCE, ETF_LIMIT) as unknown as EtfRow[]).map(etfItem)
     : [];
-  const marketIndices = snapshotDate
-    ? (indexRows.all(snapshotDate, SOURCE, INDEX_LIMIT) as unknown as IndexRow[]).map(marketIndexItem)
+  const marketIndices = snapshotDate && (!strict || !gaps.has("market_indices"))
+    ? (indexRows().all(snapshotDate, SOURCE, INDEX_LIMIT) as unknown as IndexRow[]).map(marketIndexItem)
     : [];
 
   return {

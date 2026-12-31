@@ -1,6 +1,6 @@
 import { isBusinessDate } from "@/domain/daily";
 import { getStockDetailSnapshot } from "@/server/stock-detail";
-import { cachedStoredJsonResponse } from "../../../../../../server/stored-response-cache.ts";
+import { freshStoredJsonResponse } from "../../../../../../server/stored-response-cache.ts";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -33,7 +33,7 @@ export async function GET(request: Request, { params }: RouteContext): Promise<R
   if (!isBusinessDate(date)) return invalidDate();
   if (!/^\d{6}$/.test(stockCode)) return invalidStockCode();
   try {
-    return cachedStoredJsonResponse(request, [], () => getStockDetailSnapshot(date, stockCode));
+    return freshStoredJsonResponse(request, () => getStockDetailSnapshot(date, stockCode));
   } catch {
     return new Response("stock detail unavailable", {
       status: 503,

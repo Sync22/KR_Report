@@ -1,3 +1,5 @@
+param([string]$ApprovedWebBuildId = "")
+
 $ErrorActionPreference = "Stop"
 
 $ProjectRoot = Resolve-Path (Join-Path $PSScriptRoot "..")
@@ -9,6 +11,15 @@ if (-not (Test-Path -LiteralPath $Python)) {
 $LogDir = Join-Path $ProjectRoot "data\logs"
 New-Item -ItemType Directory -Force -Path $LogDir | Out-Null
 $LogFile = Join-Path $LogDir "realtime-first-review-snapshot.log"
+
+# The operator supplies the exact approved active build pin. Never infer approval
+# from whichever build happens to be on disk, and never inherit stale pin state.
+if ($ApprovedWebBuildId) {
+    if ($ApprovedWebBuildId -cnotmatch '^[A-Za-z0-9_-]{8,128}$') { throw "Invalid approved web build pin" }
+    $env:STOCK_MONITOR_BRIEFING_SHARED_BUILD_ID = $ApprovedWebBuildId
+} else {
+    Remove-Item Env:STOCK_MONITOR_BRIEFING_SHARED_BUILD_ID -ErrorAction SilentlyContinue
+}
 
 Push-Location $ProjectRoot
 try {

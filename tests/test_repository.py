@@ -1313,7 +1313,7 @@ def test_repository_counts_and_deletes_old_krx_snapshots_only(tmp_path) -> None:
             )
         ]
     )
-    repository.insert_reports([_report(business_date=date(2026, 1, 1), source_id="old-report")])
+    repository.insert_reports([_report(business_date=date(2026, 1, 2), published_at=datetime(2026, 1, 2, 10), collected_at=datetime(2026, 1, 2, 11), source_id="old-report")])
 
     counts = repository.count_krx_snapshots_before(date(2026, 2, 1))
     deleted = repository.delete_krx_snapshots_before(date(2026, 2, 1))
@@ -1439,9 +1439,9 @@ def test_insert_reports_can_queue_intraday_batches_by_business_date(tmp_path) ->
     second = _report(
         identity_key="identity-b",
         source_id="92000",
-        business_date=date(2026, 4, 25),
-        collected_at=datetime(2026, 4, 25, 8, 30, 0),
-        published_at=datetime(2026, 4, 25, 0, 0, 0),
+        business_date=date(2026, 4, 27),
+        collected_at=datetime(2026, 4, 27, 8, 30, 0),
+        published_at=datetime(2026, 4, 27, 0, 0, 0),
     )
 
     result = repository.insert_reports([first, second], queue_intraday_alerts=True)
@@ -1451,7 +1451,7 @@ def test_insert_reports_can_queue_intraday_batches_by_business_date(tmp_path) ->
 
     batches = repository.list_pending_intraday_alert_batches()
     assert len(batches) == 2
-    assert [batch.business_date.isoformat() for batch in batches] == ["2026-04-24", "2026-04-25"]
+    assert [batch.business_date.isoformat() for batch in batches] == ["2026-04-24", "2026-04-27"]
 
     queued_reports = repository.list_reports_for_intraday_batch(batches[0].batch_id)
     assert len(queued_reports) == 1
@@ -2546,13 +2546,14 @@ def test_repository_lists_sector_trend(tmp_path) -> None:
                 source_id="91003",
                 stock_name="HD현대중공업",
                 stock_code="329180",
-                business_date=date(2026, 4, 25),
-                published_at=datetime(2026, 4, 25, 9, 0, 0),
+                business_date=date(2026, 4, 27),
+                published_at=datetime(2026, 4, 27, 9, 0, 0),
+                collected_at=datetime(2026, 4, 27, 10, 0, 0),
             ),
         ]
     )
     repository.rebuild_daily_summaries(date(2026, 4, 24))
-    repository.rebuild_daily_summaries(date(2026, 4, 25))
+    repository.rebuild_daily_summaries(date(2026, 4, 27))
     repository.upsert_stock_metadata_many(
         [
             StockMetadata(
@@ -2575,7 +2576,7 @@ def test_repository_lists_sector_trend(tmp_path) -> None:
     trend = repository.list_sector_trend("조선")
 
     assert [(item.business_date, item.report_count, item.stock_count) for item in trend] == [
-        (date(2026, 4, 25), 1, 1),
+        (date(2026, 4, 27), 1, 1),
         (date(2026, 4, 24), 2, 2),
     ]
 
@@ -2733,13 +2734,14 @@ def test_repository_lists_theme_trend_deduped_by_visible_name(tmp_path) -> None:
                 source_id="91003",
                 stock_name="로봇A",
                 stock_code="111111",
-                business_date=date(2026, 4, 25),
-                published_at=datetime(2026, 4, 25, 9, 0, 0),
+                business_date=date(2026, 4, 27),
+                published_at=datetime(2026, 4, 27, 9, 0, 0),
+                collected_at=datetime(2026, 4, 27, 10, 0, 0),
             ),
         ]
     )
     repository.rebuild_daily_summaries(date(2026, 4, 24))
-    repository.rebuild_daily_summaries(date(2026, 4, 25))
+    repository.rebuild_daily_summaries(date(2026, 4, 27))
     repository.upsert_stock_theme_memberships(
         [
             StockThemeMembership(
@@ -2762,7 +2764,7 @@ def test_repository_lists_theme_trend_deduped_by_visible_name(tmp_path) -> None:
     trend = repository.list_theme_trend("로봇")
 
     assert [(item.business_date, item.report_count, item.stock_count) for item in trend] == [
-        (date(2026, 4, 25), 1, 1),
+        (date(2026, 4, 27), 1, 1),
         (date(2026, 4, 24), 2, 2),
     ]
 

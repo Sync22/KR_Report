@@ -21,9 +21,12 @@ export function parseMinuteCandles(value: unknown): ChartAlertMinuteBar[] {
   const bars = value.map((raw): ChartAlertMinuteBar => {
     if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new TypeError("invalid-minute-candle");
     const candle = raw as Record<string, unknown>;
-    const time = typeof candle.timestamp === "string" ? Date.parse(candle.timestamp) : Number.NaN;
-    const [open, high, low, close, volume] = [candle.openPrice, candle.highPrice, candle.lowPrice, candle.closePrice, candle.volume];
-    if (!Number.isFinite(time) || [open, high, low, close, volume].some((item) => typeof item !== "number" || !Number.isFinite(item)) ||
+    const timestamp = candle.timestamp;
+    const time = typeof timestamp === "string" && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:00(?:\.0{1,3})?(?:Z|[+-]\d{2}:\d{2})$/.test(timestamp)
+      ? Date.parse(timestamp) : Number.NaN;
+    const [open, high, low, close, volume] = [candle.openPrice, candle.highPrice, candle.lowPrice, candle.closePrice, candle.volume].map(item =>
+      typeof item === "number" ? item : typeof item === "string" && /^\d{1,16}(?:\.\d{1,6})?$/.test(item) ? Number(item) : Number.NaN);
+    if (!Number.isFinite(time) || [open, high, low, close, volume].some((item) => typeof item !== "number" || !Number.isFinite(item) || item > Number.MAX_SAFE_INTEGER) ||
       Number(open) <= 0 || Number(high) <= 0 || Number(low) <= 0 || Number(close) <= 0 || Number(volume) < 0 ||
       Number(high) < Math.max(Number(open), Number(low), Number(close)) || Number(low) > Math.min(Number(open), Number(high), Number(close))) {
       throw new TypeError("invalid-minute-candle");

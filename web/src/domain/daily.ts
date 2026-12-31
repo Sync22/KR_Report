@@ -163,7 +163,15 @@ export type DailyNewsObservationItem = {
   daily_evidence_retained: boolean;
 };
 
+export type ObservedReportStock = Pick<DailyStock,"business_date"|"stock_name"|"stock_code"|"mention_count"|"broker_display"|"target_price_min"|"target_price_max"|"dominant_opinion">;
+export type ObservedReportSummary = {
+  scope: "HISTORICAL_ARCHIVE_RECONCILED_OBSERVATION" | "DATE_WINDOW_VISIBLE_VERIFIED" | "DATE_BOUNDARY_OBSERVED_DOM_PARTIAL";
+  business_date: string; observed_at: string; report_count: number; summary_stock_count: number;
+  source_sha256: string; complete: false; formal_eligible: false; stocks: ObservedReportStock[];
+};
+
 export type DailySnapshot = {
+  observed_report_summary?: ObservedReportSummary;
   now: string;
   timezone: string;
   surface: "web-view";

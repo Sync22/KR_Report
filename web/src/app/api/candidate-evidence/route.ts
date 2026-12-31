@@ -1,6 +1,6 @@
 import { isBusinessDate } from "../../../domain/daily.ts";
 import { getCandidateEvidenceSnapshot, parseCandidateEvidenceLimit } from "../../../server/candidate-evidence.ts";
-import { cachedStoredJsonResponse } from "../../../server/stored-response-cache.ts";
+import { freshStoredJsonResponse } from "../../../server/stored-response-cache.ts";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -25,7 +25,7 @@ export function GET(request: Request): Response {
   if (!isBusinessDate(businessDate)) return invalidDate();
   try {
     const limit = parseCandidateEvidenceLimit(query.get("limit"));
-    return cachedStoredJsonResponse(request, [businessDate, limit], () => getCandidateEvidenceSnapshot(businessDate, limit));
+    return freshStoredJsonResponse(request, () => getCandidateEvidenceSnapshot(businessDate, limit));
   } catch {
     return new Response("candidate evidence unavailable", {
       status: 503,

@@ -362,7 +362,10 @@ def test_scheduled_slots_keep_mood_and_lunch_and_shorten_preclose(tmp_path, monk
             }
 
     monkeypatch.setattr(cli_module, "datetime", SlotDatetime)
-    monkeypatch.setattr(cli_module, "TossPriorityQuoteProvider", lambda **_: FakeToss())
+    from stock_monitor.notify import briefing_market
+    assert briefing_market.approved_reader() is None
+    monkeypatch.setattr(briefing_market,"approved_reader",lambda:FakeToss())
+    monkeypatch.setattr(cli_module,"TossPriorityQuoteProvider",lambda **_: (_ for _ in ()).throw(AssertionError("must use existing shared reader")))
     monkeypatch.setattr(
         cli_module, "_collect_scheduled_market_briefing_news_observations",
         lambda *_, **__: {"ok": True, "target_stock_codes": list(names)},
@@ -404,8 +407,8 @@ def test_scheduled_slots_keep_mood_and_lunch_and_shorten_preclose(tmp_path, monk
         "- 에이피알 · Toss 303,000원 · 조회 15:16",
         "- 롯데쇼핑 · 장중 시세 확인 불가" if partial else "- 롯데쇼핑 · Toss 81,300원 · 조회 15:16",
         "",
-        "후보·뉴스 근거 https://report.kr-stock.site/daily/2026-12-07/candidates",
-        "최근 저장 시장·ETF https://report.kr-stock.site/market",
+        "후보·뉴스 근거 /daily/2026-12-07/candidates",
+        "최근 저장 시장·ETF /market",
     ]
     assert naver_calls == (["023530"] if partial else [])
     assert lunch.splitlines() == [
@@ -422,8 +425,8 @@ def test_scheduled_slots_keep_mood_and_lunch_and_shorten_preclose(tmp_path, monk
         "- 에이피알 · Toss 313,500원 · 조회 12:02",
         "- 롯데쇼핑 · Toss 83,400원 · 조회 12:02",
         "",
-        "후보·뉴스 근거 https://report.kr-stock.site/daily/2026-12-07/candidates",
-        "최근 저장 시장·ETF https://report.kr-stock.site/market",
+        "후보·뉴스 근거 /daily/2026-12-07/candidates",
+        "최근 저장 시장·ETF /market",
     ]
     assert "09:15" not in lunch and "→" not in lunch
     phase = "lunch"

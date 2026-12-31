@@ -1,8 +1,10 @@
 import "server-only";
 import { readFileSync, readdirSync } from "node:fs";
 import { resolve } from "node:path";
+import { sectorSnapshotDirectory } from "./sector-snapshot-root.ts";
+import { MARKET_CAPTURE_INTERVAL_MS } from "./toss-sector-capture.ts";
 
-export const periods = { "1d": "1일", "1w": "1주일", "1mo": "1개월", "3mo": "3개월", "1y": "1년" };
+export const periods = { "1d": "1일", "1w": "1주일", "1mo": "1개월", "3mo": "3개월", "6mo": "6개월", "1y": "1년" };
 export type SectorQuery = Record<string, string | string[] | undefined>;
 
 type Ranking = {
@@ -43,7 +45,7 @@ const koreanDay = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Seoul" });
 
 export function readSectorBoard(query: SectorQuery, directory?: string) {
   if (directory) return readBoard(query, directory);
-  const local = resolve(process.cwd(), "../data/toss-sectors");
+  const local = sectorSnapshotDirectory();
   const shared = process.env.STOCK_MONITOR_SECTOR_READ_DIR;
   if (!shared) return readBoard(query, local);
   let here;
@@ -67,13 +69,19 @@ function readBoard(query: SectorQuery, dir: string) {
     return { fetchedAt, data, tradingDate, day: tradingDate ?? "legacy-" + koreanDay.format(new Date(fetchedAt)) };
   }
   const current = read(rankingFile);
-  const catalog: { name: string; sectorId: string; depth: number; parentSectorId: string | null }[] =
-    files.has("catalog.json") ? read("catalog.json").data.sectors : [];
+  const sameCapture = (snapshot: ReturnType<typeof read>) => snapshot.day === current.day &&
+    Math.floor(Date.parse(snapshot.fetchedAt) / MARKET_CAPTURE_INTERVAL_MS) ===
+    Math.floor(Date.parse(current.fetchedAt) / MARKET_CAPTURE_INTERVAL_MS);
+  let catalog: { name: string; sectorId: string; depth: number; parentSectorId: string | null }[] = [];
+  if (files.has("catalog.json")) {
+    try {
+      const entries = read("catalog.json").data.sectors;
+      if (Array.isArray(entries)) catalog = entries.filter(s => typeof s?.name === "string" &&
+        typeof s.sectorId === "string" && [0, 1, 2].includes(s.depth));
+    } catch { /* The catalog is optional for an independently validated ranking. */ }
+  }
   const names = new Map(catalog.map(s => [s.sectorId, s.name]));
   const categories = catalog.map(s => {
-    if (typeof s.name !== "string" || typeof s.sectorId !== "string" || ![0, 1, 2].includes(s.depth)) {
-      throw new Error("Invalid sector catalog");
-    }
     return { id: s.sectorId, name: s.name, depth: s.depth, parent: names.get(s.parentSectorId ?? "") };
   });
   const rows: Ranking[] = current.data.rankings.map(parseRanking);
@@ -81,10 +89,12 @@ function readBoard(query: SectorQuery, dir: string) {
   for (const key of Object.keys(periods)) {
     const file = `${market}-${key}-${sort}.json`;
     if (!files.has(file)) continue;
-    const snapshot = key === period ? current : read(file);
-    if (snapshot.day !== current.day) continue;
-    const items: Ranking[] = key === period ? rows : snapshot.data.rankings.map(parseRanking);
-    comparisons.set(key, new Map(items.map(row => [row.sectorId, row])));
+    try {
+      const snapshot = key === period ? current : read(file);
+      if (!sameCapture(snapshot)) continue;
+      const items: Ranking[] = key === period ? rows : snapshot.data.rankings.map(parseRanking);
+      comparisons.set(key, new Map(items.map(row => [row.sectorId, row])));
+    } catch { /* An unavailable comparison must not hide the selected ranking. */ }
   }
   const members = new Map<string, { name: string; symbol: string }[]>();
   const etfs = new Map<string, { name: string; symbol: string }[]>();
@@ -92,16 +102,17 @@ function readBoard(query: SectorQuery, dir: string) {
   for (const file of files) {
     const match = file.match(/^(KR|US)-([A-Za-z0-9_-]{1,40})-(stocks|etfs|detail)\.json$/);
     if (!match || match[1] !== market) continue;
-    const { data, day } = read(file);
-    if (day !== current.day) continue;
+    let snapshot;
+    try { snapshot = read(file); } catch { continue; }
+    if (!sameCapture(snapshot) || !snapshot.data) continue;
+    const { data } = snapshot;
     if (match[3] === "detail") {
       if (data.sectorId === match[2] && typeof data.summary === "string") summaries.set(match[2], data.summary);
       continue;
     }
-    const list = data[match[3]].map(({ name, symbol }: Record<string, unknown>) => {
-      if (typeof name !== "string" || typeof symbol !== "string") throw new Error("Invalid sector member");
-      return { name, symbol };
-    });
+    const source = data[match[3]];
+    if (!Array.isArray(source) || source.some(item => typeof item?.name !== "string" || typeof item?.symbol !== "string")) continue;
+    const list = source.map(({ name, symbol }) => ({ name, symbol }));
     (match[3] === "stocks" ? members : etfs).set(match[2], list);
   }
   return { market, sort, period, fetchedAt: current.fetchedAt, tradingDate: current.tradingDate, rows, members, etfs, comparisons, categories, summaries };

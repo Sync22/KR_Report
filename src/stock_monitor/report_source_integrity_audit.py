@@ -6,6 +6,7 @@ import argparse
 import hashlib
 import json
 import sqlite3
+import tempfile
 from contextlib import closing
 from dataclasses import replace
 from datetime import date, datetime
@@ -13,6 +14,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from stock_monitor.db.repository import StockMonitorRepository
+from stock_monitor.db.schema import apply_schema_migrations
 from stock_monitor.models import DailyStockSummary, Report, collapse_whitespace
 from stock_monitor.report_source_integrity import (
     CONFIRMED_MARKET_FIXTURE,
@@ -140,9 +142,12 @@ def _audit(connection: sqlite3.Connection) -> dict:
     }
 
 
-def _table_digest(connection: sqlite3.Connection, table: str) -> str:
+def _table_digest(connection: sqlite3.Connection, table: str, *, include_quarantine: bool = False) -> str:
     digest = hashlib.sha256()
-    for row in connection.execute(f"SELECT * FROM {table} ORDER BY rowid"):
+    query = f"SELECT * FROM {table} ORDER BY rowid"
+    if include_quarantine:
+        query = "SELECT * FROM reports UNION ALL SELECT * FROM source_integrity_report_quarantine ORDER BY id"
+    for row in connection.execute(query):
         digest.update(json.dumps(tuple(row), ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
         digest.update(b"\n")
     return digest.hexdigest()
@@ -201,7 +206,9 @@ def _check_unrelated_membership(
         raise ValueError(f"Rehearsal would change unrelated published report identities in {business_date}.")
 
 
-def _rehearse(connection: sqlite3.Connection, repository: StockMonitorRepository, before: dict) -> dict:
+def _rehearse(
+    connection: sqlite3.Connection, repository: StockMonitorRepository, before: dict, *, research: bool = False
+) -> dict:
     if before["schema_version"] != 14 or not {
         "report_membership_days", "report_membership_members"
     } <= _tables(connection):
@@ -245,10 +252,28 @@ def _rehearse(connection: sqlite3.Connection, repository: StockMonitorRepository
         if removal.rowcount != 1:
             raise RuntimeError("The reviewed market row could not be isolated in the copy.")
 
+    # Historical baseline and candidate queries also read reports without membership joins.
+    quarantined = 0
+    if research and excluded:
+        keys = tuple(sorted(excluded))
+        placeholders = ", ".join("?" for _ in keys)
+        connection.execute(
+            "CREATE TABLE source_integrity_report_quarantine AS "
+            f"SELECT * FROM reports WHERE identity_key IN ({placeholders})", keys,
+        )
+        quarantined = connection.execute(
+            f"DELETE FROM reports WHERE identity_key IN ({placeholders})", keys,
+        ).rowcount
+        original_reports = protected.pop("reports")
+        if quarantined != len(keys) or _table_digest(connection, "reports", include_quarantine=True) != original_reports:
+            raise RuntimeError("Research quarantine failed exact report reconciliation.")
+
     for table, digest in protected.items():
         if _table_digest(connection, table) != digest:
             raise RuntimeError(f"The rehearsal changed protected rows in {table}.")
     after = _audit(connection)
+    if research and (after["confirmed_report_fixture_count"] or after["confirmed_market_fixture_count"]):
+        raise RuntimeError("Confirmed fixtures remain in the research copy.")
     if any(scope["published_fixture_count"] for scope in after["report_scopes"]):
         raise RuntimeError("A confirmed fixture remained in the rehearsal publication.")
     if connection.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
@@ -258,6 +283,7 @@ def _rehearse(connection: sqlite3.Connection, repository: StockMonitorRepository
     connection.commit()
     return {
         "regenerated_dates": dates,
+        "quarantined_report_rows_in_copy": quarantined,
         "quarantined_market_rows_in_copy": before["confirmed_market_fixture_count"],
         "protected_table_contents_unchanged": list(protected),
         "after": after,
@@ -284,13 +310,45 @@ def _simulate(source: sqlite3.Connection, output: Path) -> dict:
         raise
 
 
-def run_audit(source: Path, simulation_copy: Path | None = None) -> dict:
+def _research_copy(source: sqlite3.Connection, output: Path) -> dict:
+    if not output.is_absolute():
+        raise ValueError("--research-copy requires an absolute path.")
+    if output.exists():
+        raise FileExistsError(output)
+    # Publish only the closed, verified database. Never replace an existing output.
+    with tempfile.TemporaryDirectory(dir=output.parent) as staging:
+        path = Path(staging) / "research.sqlite"
+        with closing(sqlite3.connect(path)) as connection, connection:
+            source.backup(connection)
+            connection.row_factory = sqlite3.Row
+            connection.execute("PRAGMA foreign_keys = ON")
+            connection.execute("PRAGMA journal_mode = DELETE")
+            before = _audit(connection)
+            inputs = before
+            if before["schema_version"] == 13:
+                apply_schema_migrations(connection)
+                connection.commit()
+                inputs = _audit(connection)
+            result = _rehearse(connection, StockMonitorRepository(path), inputs, research=True)
+        for suffix in ("-wal", "-shm", "-journal"):
+            sidecar = output.with_name(output.name + suffix)
+            if sidecar.exists() or sidecar.is_symlink():
+                raise FileExistsError(sidecar)
+        output.hardlink_to(path)
+    return {"mode": "research_copy", "research_copy": str(output), "before": before, **result}
+
+
+def run_audit(source: Path, simulation_copy: Path | None = None, *, research_copy: Path | None = None) -> dict:
+    if simulation_copy is not None and research_copy is not None:
+        raise ValueError("Choose only one copy mode.")
     if not source.is_absolute():
         raise ValueError("--db requires an absolute path.")
     source = source.resolve(strict=True)
     with closing(sqlite3.connect(f"{source.as_uri()}?mode=ro", uri=True, timeout=5)) as connection, connection:
         connection.row_factory = sqlite3.Row
         connection.execute("PRAGMA query_only = ON")
+        if research_copy is not None:
+            return _research_copy(connection, research_copy)
         if simulation_copy is not None:
             return {"mode": "simulation_copy", **_simulate(connection, simulation_copy)}
         connection.execute("BEGIN")
@@ -300,10 +358,13 @@ def run_audit(source: Path, simulation_copy: Path | None = None) -> dict:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--db", type=Path, required=True, help="Absolute SQLite input path, opened read-only.")
-    parser.add_argument("--simulation-copy", type=Path, help="New absolute file path for the disposable copy.")
+    copies = parser.add_mutually_exclusive_group()
+    copies.add_argument("--simulation-copy", type=Path, help="New absolute file path for the disposable copy.")
+    copies.add_argument("--research-copy", type=Path, help="New absolute path for isolated, fixture-free research inputs.")
     args = parser.parse_args()
     try:
-        print(json.dumps(run_audit(args.db, args.simulation_copy), ensure_ascii=True, indent=2))
+        result = run_audit(args.db, args.simulation_copy, research_copy=args.research_copy)
+        print(json.dumps(result, ensure_ascii=True, indent=2))
     except (OSError, sqlite3.Error, ValueError, RuntimeError) as error:
         parser.exit(2, f"{error}\n")
     return 0

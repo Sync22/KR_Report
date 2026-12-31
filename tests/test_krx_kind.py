@@ -9,7 +9,19 @@ from stock_monitor.models import DeliveryLog
 from stock_monitor.notify.telegram import TelegramRequestError
 import stock_monitor.fetch.krx_kind as krx_kind_module
 from stock_monitor.fetch.krx_kind import fetch_krx_kind_market_actions, parse_krx_kind_market_actions
-from stock_monitor.fetch.krx_kind import KrxKindMarketAction
+from stock_monitor.fetch.krx_kind import KrxKindMarketAction, KrxKindMarketActionReceipt
+
+
+def _fixture_receipt(notices):
+    # All original actual delivery assertions run with an explicit synthetic verified collection receipt.
+    import hashlib
+    rows = tuple(notices)
+    return KrxKindMarketActionReceipt(
+        notices=rows, page_index=1, requested_page_size=15, raw_row_count=len(rows),
+        parsed_count=len(rows), rejected_row_count=0, total_count=len(rows),
+        response_sha256=hashlib.sha256(repr(rows).encode("utf-8")).hexdigest(),
+        coverage_status="complete" if rows else "confirmed_empty", termination_reason="synthetic_fixture",
+    )
 
 
 def test_parse_krx_kind_market_actions_keeps_official_notice_identity_and_time() -> None:
@@ -57,7 +69,7 @@ def test_fetch_krx_kind_market_actions_posts_only_the_market_action_category(mon
 
     class _Response:
         def read(self, _limit: int) -> bytes:
-            return b"<table><tbody></tbody></table>"
+            return "<table><tbody></tbody></table><p>검색 결과가 없습니다</p>".encode("utf-8")
 
         def __enter__(self):
             return self
@@ -95,7 +107,7 @@ def test_kind_market_action_check_sends_each_official_notice_once(tmp_path, monk
             submitter="유가증권시장본부",
         )
     ]
-    monkeypatch.setattr(cli_module, "fetch_krx_kind_market_actions", lambda *_args, **_kwargs: notices)
+    monkeypatch.setattr(cli_module, "fetch_krx_kind_market_actions_with_receipt", lambda *_args, **_kwargs: _fixture_receipt(notices))
     sent_messages: list[str] = []
     monkeypatch.setattr(
         cli_module,
@@ -131,15 +143,15 @@ def test_kind_market_action_check_dry_run_never_sends_or_writes_delivery(tmp_pat
     repository = StockMonitorRepository(config.db_path, timezone=config.timezone)
     monkeypatch.setattr(
         cli_module,
-        "fetch_krx_kind_market_actions",
-        lambda *_args, **_kwargs: [
+        "fetch_krx_kind_market_actions_with_receipt",
+        lambda *_args, **_kwargs: _fixture_receipt([
             KrxKindMarketAction(
                 acceptance_number="20260729000240",
                 published_at=datetime(2026, 7, 29, 10, 55),
                 title="유가증권시장 매도 사이드카(Side car) 발동",
                 submitter="유가증권시장본부",
             )
-        ],
+        ]),
     )
     monkeypatch.setattr(cli_module, "send_telegram_message", lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError()))
 
@@ -169,7 +181,7 @@ def test_kind_market_action_claims_delivery_before_one_ambiguous_post(tmp_path, 
         title="유가증권시장 매매거래 일시중단",
         submitter="유가증권시장본부",
     )
-    monkeypatch.setattr(cli_module, "fetch_krx_kind_market_actions", lambda *_args, **_kwargs: [notice])
+    monkeypatch.setattr(cli_module, "fetch_krx_kind_market_actions_with_receipt", lambda *_args, **_kwargs: _fixture_receipt([notice]))
     calls = 0
 
     def ambiguous_send(*_args, **_kwargs):
@@ -225,7 +237,7 @@ def test_kind_market_action_claim_is_atomic_across_workers(tmp_path, monkeypatch
         title="유가증권시장 매매거래 일시중단",
         submitter="유가증권시장본부",
     )
-    monkeypatch.setattr(cli_module, "fetch_krx_kind_market_actions", lambda *_args, **_kwargs: [notice])
+    monkeypatch.setattr(cli_module, "fetch_krx_kind_market_actions_with_receipt", lambda *_args, **_kwargs: _fixture_receipt([notice]))
     send_entered = Event()
     release_send = Event()
     lock = Lock()
@@ -265,7 +277,7 @@ def test_kind_market_action_definite_rejection_is_failed_and_retryable(tmp_path,
         title="유가증권시장 매매거래 일시중단",
         submitter="유가증권시장본부",
     )
-    monkeypatch.setattr(cli_module, "fetch_krx_kind_market_actions", lambda *_args, **_kwargs: [notice])
+    monkeypatch.setattr(cli_module, "fetch_krx_kind_market_actions_with_receipt", lambda *_args, **_kwargs: _fixture_receipt([notice]))
     calls = 0
 
     def reject_once(*_args, **_kwargs):
@@ -312,15 +324,15 @@ def test_kind_market_action_stale_claim_becomes_ambiguous_without_resend(tmp_pat
     )
     monkeypatch.setattr(
         cli_module,
-        "fetch_krx_kind_market_actions",
-        lambda *_args, **_kwargs: [
+        "fetch_krx_kind_market_actions_with_receipt",
+        lambda *_args, **_kwargs: _fixture_receipt([
             KrxKindMarketAction(
                 acceptance_number="20260729000359",
                 published_at=datetime(2026, 7, 29, 12, 32),
                 title="유가증권시장 매매거래 일시중단",
                 submitter="유가증권시장본부",
             )
-        ],
+        ]),
     )
     sends: list[str] = []
     monkeypatch.setattr(cli_module, "send_telegram_message", lambda *_args, **_kwargs: sends.append("sent"))
@@ -354,15 +366,15 @@ def test_kind_market_action_explicit_retry_claims_after_marking_stale_send_ambig
     )
     monkeypatch.setattr(
         cli_module,
-        "fetch_krx_kind_market_actions",
-        lambda *_args, **_kwargs: [
+        "fetch_krx_kind_market_actions_with_receipt",
+        lambda *_args, **_kwargs: _fixture_receipt([
             KrxKindMarketAction(
                 acceptance_number="20260729000359",
                 published_at=datetime(2026, 7, 29, 12, 32),
                 title="유가증권시장 매매거래 일시중단",
                 submitter="유가증권시장본부",
             )
-        ],
+        ]),
     )
 
     def approved_send(*_args, **_kwargs):
@@ -394,3 +406,9 @@ def test_kind_market_action_retry_approval_flag_is_manual_and_defaults_off() -> 
 
     assert default_args.retry_ambiguous is False
     assert approved_args.retry_ambiguous is True
+
+
+def test_blank_kind_table_is_not_confirmed_empty():
+    receipt = krx_kind_module.inspect_krx_kind_market_actions("<table><tbody></tbody></table>")
+    assert receipt.coverage_status == "failed"
+    assert receipt.notices == ()

@@ -1,12 +1,14 @@
 import "server-only";
 
 import type { DatabaseSync } from "node:sqlite";
+import { requiresSharedFinalProof, sharedFinalState, type SharedFinalState } from "./shared-final-close.ts";
 
 import type { CandidateDecisionRow, CandidateDecisionSource, CandidateEvidenceReceipt } from "../domain/candidate-decision.ts";
 import { isBusinessDate } from "../domain/daily.ts";
 import type { CandidateEvidenceRow, CandidateEvidenceSnapshot } from "../domain/candidate-evidence.ts";
 import { withReadOnlyDatabase } from "./sqlite.ts";
 import { reportCountsSource, reportEvidenceForStock, reportRowsSource } from "./report-evidence.ts";
+import { newsCollectionStatus as receiptCollectionStatus,collectionLabel,collectionReason } from "./daily-news-observation.ts";
 
 const DEFAULT_LIMIT = 5;
 const MAX_LIMIT = 20;
@@ -123,6 +125,8 @@ type NewsRunRow = {
   stock_name: string;
   stock_code: string | null;
   matched_count: number;
+  parsed_count: number;
+  warnings_json: string;
   created_at: string;
   full_day_complete: number;
 };
@@ -437,22 +441,32 @@ function readMarketIndexes(database: DatabaseSync, businessDate: string, cutoff:
   return result;
 }
 
-function readTossBaselines(database: DatabaseSync, businessDate: string, stockCodes: string[], cutoff: string | null): Map<string, TossBaselineRow> {
+function readTossBaselines(
+  database: DatabaseSync,
+  businessDate: string,
+  stockCodes: string[],
+  cutoff: string | null,
+  finalCapture: SharedFinalState | null,
+): Map<string, TossBaselineRow> {
   const result = new Map<string, TossBaselineRow>();
   if (!stockCodes.length) return result;
+  if (requiresSharedFinalProof(businessDate)) {
+    if (!finalCapture?.verified || JSON.stringify(stockCodes.filter(code => /^[0-9]{6}$/.test(code)).sort()) !==
+        JSON.stringify(finalCapture.candidate_codes)) return result;
+  }
   const rows = database.prepare(`
     SELECT business_date, stock_code, stock_name, baseline_time, last_price, currency, source, fetched_at
     FROM toss_priority_quote_baselines
-    WHERE business_date = ? AND baseline_time = '20:00' AND stock_code IN (${placeholders(stockCodes.length)})${cutoffFilter("fetched_at", cutoff)}
+    WHERE business_date = ? AND baseline_time = '20:00' AND source = ? AND stock_code IN (${placeholders(stockCodes.length)})${cutoffFilter("fetched_at", cutoff)}
     ORDER BY fetched_at DESC, stock_code ASC
-  `).all(businessDate, ...stockCodes, ...cutoffParameters(cutoff)) as unknown as TossBaselineRow[];
+  `).all(businessDate, TURNOVER_SOURCE, ...stockCodes, ...cutoffParameters(cutoff)) as unknown as TossBaselineRow[];
   for (const row of rows) if (!result.has(row.stock_code)) result.set(row.stock_code, row);
   return result;
 }
 
 function readNews(database: DatabaseSync, businessDate: string, stockCodes: string[], nameByCode: Map<string, string>, cutoff: string | null): NewsInputs {
   const runs = database.prepare(`
-    SELECT run_id, target_date, stock_name, stock_code, matched_count, created_at, full_day_complete
+    SELECT run_id, target_date, stock_name, stock_code, matched_count, parsed_count, warnings_json, created_at, full_day_complete
     FROM news_intelligence_runs
     WHERE target_date = ?${cutoffFilter("created_at", cutoff)}
     ORDER BY created_at DESC, run_id DESC
@@ -501,7 +515,11 @@ function readNews(database: DatabaseSync, businessDate: string, stockCodes: stri
     const badge = rows.length ? candidateNewsBadge(rows, businessDate) : runRows.length ? collectedEmptyCandidateNewsBadge() : emptyNewsBadge();
     if (runRows.length) {
       const latest = [...runRows].sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at) || b.run_id.localeCompare(a.run_id))[0];
-      const latestStatus = Number(latest.matched_count || 0) > 0 ? "matched" : "no_match";
+      const latestStatus = receiptCollectionStatus(latest, stockCode);
+      if (!rows.length && latestStatus !== "no_match") {
+        const label=collectionLabel(latestStatus),reason=collectionReason(latestStatus);
+        Object.assign(badge,{display_label:label,reason,connection_label:label,connection_reason:reason});
+      }
       Object.assign(badge, {
         collection_run_count: runRows.length,
         latest_collection_at: latest.created_at,
@@ -1278,14 +1296,17 @@ function buildCandidateEvidenceSnapshot(
     ? indexReports(readReportsForDate(database, businessDate, null, publicReportSource))
     : reportsByCode;
   const namesByCode = new Map(summaries.filter((item) => item.stock_code).map((item) => [item.stock_code as string, item.stock_name]));
-  const marketRefs = readMarketReferences(database, businessDate, stockCodes, receiptCutoff);
-  const marketFlows = readMarketFlows(database, businessDate, receiptCutoff);
+  const finalCapture = requiresSharedFinalProof(businessDate) ? sharedFinalState(database, businessDate) : null;
+  const finalProof = !requiresSharedFinalProof(businessDate) || finalCapture?.verified === true;
+  const marketRefs = finalProof ? readMarketReferences(database, businessDate, stockCodes, receiptCutoff) : new Map();
+  const marketFlows = finalProof ? readMarketFlows(database, businessDate, receiptCutoff) : [];
   const recentDates = recentBusinessDates(businessDate, 5, holidays);
   const reportContext = readReportContext(database, businessDate, stockCodes, recentDates, summaries, receiptCutoff, rankingReportSource);
   const publicReportContext = publicReportSource
     ? readReportContext(database, businessDate, stockCodes, recentDates, summaries, null, publicReportSource, true)
     : reportContext;
   const flowRows = readStockFlows(database, businessDate, stockCodes, receiptCutoff);
+  if (!finalProof) flowRows.sameDay.clear();
   const marketHistory = readMarketHistory(database, businessDate, stockCodes, receiptCutoff);
   const hasEventMarketHistory = [...marketHistory.values()].some((history) =>
     history.some((row) => row.business_date === businessDate && row.close_price !== null && row.close_price > 0),
@@ -1293,7 +1314,7 @@ function buildCandidateEvidenceSnapshot(
   const marketIndexes = hasEventMarketHistory || captureDecisionSource
     ? readMarketIndexes(database, businessDate, receiptCutoff)
     : new Map<string, MarketIndexRow[]>();
-  const tossBaselines = readTossBaselines(database, businessDate, stockCodes, receiptCutoff);
+  const tossBaselines = readTossBaselines(database, businessDate, stockCodes, receiptCutoff, finalCapture);
   const newsInputs = readNews(database, businessDate, stockCodes, namesByCode, receiptCutoff);
   const newsBadges = newsInputs.badges;
   const indexBySeries = new Map<string, Map<string, MarketIndexRow>>();
@@ -2062,7 +2083,7 @@ function valueProfile(
   const newsLabel = String(news.display_label || news.connection_label || "").trim();
   const hasMatchedNews = directCount > 0 || cautionCount > 0 || marketContextCount > 0 ||
     independentCount > 0 || reportRecapCount > 0 || unknownCount > 0;
-  const newsNoMatch = newsAvailable && !hasMatchedNews;
+  const newsNoMatch = newsAvailable && !hasMatchedNews && news.latest_collection_status === "no_match";
   const hasMarket = !!market;
   const hasFlow = sameDayFlow.length > 0;
   const hasBaseline = baseline.available === true;
@@ -2074,9 +2095,11 @@ function valueProfile(
     if (hasMatchedNews) {
       direction = String(news.evidence_direction || newsLabel || "종목 뉴스 매칭");
       directionReason = String(news.evidence_direction_reason || news.connection_reason || "저장 뉴스가 후보와 매칭됐습니다.");
-    } else if (newsAvailable) {
+    } else if (newsNoMatch) {
       direction = "뉴스 매칭 없음";
       directionReason = "뉴스 수집은 완료됐지만 후보와 매칭된 기사는 없습니다.";
+    } else if(newsAvailable) {
+      direction=newsLabel;directionReason=String(news.connection_reason||collectionReason(String(news.latest_collection_status)));
     } else {
       direction = "뉴스 수집 전";
       directionReason = "후보 뉴스 수집이 아직 실행되지 않았습니다.";
@@ -2122,6 +2145,8 @@ function valueProfile(
     valueLabel = "리포트 기준 확인"; valueReason = "목표가 변화가 확인됐고 같은 날짜 뉴스 매칭은 없습니다.";
   } else if (newsNoMatch) {
     valueLabel = "뉴스 매칭 없음"; valueReason = "뉴스 수집은 완료됐지만 후보와 직접 연결된 기사는 없었습니다.";
+  } else if (newsAvailable && !hasMatchedNews) {
+    valueLabel=newsLabel;valueReason=String(news.connection_reason||collectionReason(String(news.latest_collection_status)));
   } else if (!newsAvailable && timeMode === "intraday") {
     valueLabel = "실시간 확인 대기"; valueReason = "장중에는 뉴스/거래대금 확인 후 우선순위를 다시 봐야 합니다.";
   } else {
@@ -2132,7 +2157,8 @@ function valueProfile(
     if (reportRecapCount > 0 && independentCount === 0) referenceNotes.push("뉴스: 리포트 재인용 매칭");
     else if (directCount > 0 || cautionCount > 0) referenceNotes.push("뉴스: 종목 직접 매칭");
     else referenceNotes.push("뉴스: 시장 맥락 근거 있음");
-  } else if (newsAvailable) referenceNotes.push("뉴스: 직접 매칭 없음");
+  } else if (newsNoMatch) referenceNotes.push("뉴스: 직접 매칭 없음");
+  else if (newsAvailable) referenceNotes.push("뉴스: "+newsLabel);
   else referenceNotes.push("뉴스: 수집 전");
   if (!hasMarket) referenceNotes.push("Toss: 선택일 저장값 없음");
   if (!hasFlow) referenceNotes.push("수급: 저장값 없음");

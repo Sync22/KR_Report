@@ -90,9 +90,13 @@ def test_positive_signatures_block_writes_and_preserve_published_generation(tmp_
     repo.insert_reports([near_report])
     published = repo.rebuild_daily_summaries(fixture.business_date)
 
-    with pytest.raises(RuntimeError, match="Report insert refused"):
-        repo.insert_reports([replace(near_report, title="another candidate"), fixture], queue_intraday_alerts=True)
-    assert len(repo.list_reports_for_business_date(fixture.business_date)) == 1
+    # Row-level quarantine preserves the valid lane but forbids partial-source alert batches.
+    result = repo.insert_reports([replace(near_report, title="another candidate"), fixture], queue_intraday_alerts=True)
+    assert result.attempted == 2 and result.inserted == 1
+    assert result.rejected_count == 1
+    assert dict(result.rejection_counts) == {"confirmed_test_fixture": 1}
+    assert result.intraday_batch_ids == ()
+    assert len(repo.list_reports_for_business_date(fixture.business_date)) == 2
     with repo.connect() as db, db:
         assert db.execute("SELECT COUNT(*) FROM intraday_alert_batches").fetchone()[0] == 0
         # Simulate pre-existing contaminated data without weakening the writer.
@@ -102,8 +106,8 @@ def test_positive_signatures_block_writes_and_preserve_published_generation(tmp_
             tuple(value.isoformat() if isinstance(value, date) else value for value in row.values()),
         )
 
-    with pytest.raises(RuntimeError, match="Report publication refused"):
-        repo.rebuild_daily_summaries(fixture.business_date)
+    # Existing contaminated rows must still prevent replacing the previously published generation.
+    assert repo.rebuild_daily_summaries(fixture.business_date) == published
     assert repo.list_daily_summaries(fixture.business_date) == published
     with repo.connect() as db:
         assert db.execute("SELECT COUNT(*) FROM report_membership_members").fetchone()[0] == 1

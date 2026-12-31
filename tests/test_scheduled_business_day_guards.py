@@ -1,4 +1,4 @@
-from datetime import datetime, time
+from datetime import date, datetime, time
 from types import SimpleNamespace
 
 import pytest
@@ -472,16 +472,24 @@ def test_scheduled_telegram_command_loop_skips_market_holiday(tmp_path, monkeypa
 
 def test_scheduled_telegram_command_loop_records_success_heartbeat(tmp_path, monkeypatch) -> None:
     monkeypatch.delenv("STOCK_MONITOR_DB_PATH", raising=False)
-    _LoopOnceDateTime.index = 0
-    monkeypatch.setattr(cli_module, "datetime", _LoopOnceDateTime)
-    monkeypatch.setattr(cli_module.time, "sleep", lambda _seconds: None)
+    class FixedLoopClock(datetime):
+        stopped=False
+        @classmethod
+        def now(cls,tz=None):
+            hour,minute=(16,31) if cls.stopped else (8,6)
+            return cls(2026,5,6,hour,minute,tzinfo=tz)
+    monkeypatch.setattr(cli_module,"datetime",FixedLoopClock)
+    monkeypatch.setattr(cli_module.time,"sleep",lambda _seconds:setattr(FixedLoopClock,"stopped",True))
+    monkeypatch.setattr(cli_module,"_run_krx_kind_market_action_check",lambda *_args,**_kwargs:0)
     config = RuntimeConfig.from_env(root_dir=tmp_path)
     repository = StockMonitorRepository(config.db_path, timezone=config.timezone)
     called = 0
 
-    def fake_process(_config, _repository):
+    def fake_process(_config, _repository, *, proof):
         nonlocal called
         called += 1
+        proof.stage="COMPLETE"; proof.outcome="POLLED"; proof.polled_at=proof.started_at
+        proof.update_count=0; proof.cursor_before=proof.cursor_target=proof.cursor_after=0
         return 0
 
     monkeypatch.setattr(cli_module, "_run_process_telegram_commands", fake_process)
@@ -502,3 +510,5 @@ def test_scheduled_telegram_command_loop_records_success_heartbeat(tmp_path, mon
     assert state.last_success_at is not None
     assert state.interval_seconds == 60
     assert state.end_time == "16:30"
+    events=repository.list_operation_events(component="telegram-command-loop",event_type="iteration",business_date=date(2026,5,6))
+    assert len(events)==1 and cli_module._verified_command_poll(events[0]) is not None

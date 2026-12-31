@@ -4,11 +4,18 @@ import type { DatabaseSync } from "node:sqlite";
 
 type NewsRunRow = {
   run_id: string;
+  target_date: string;
   stock_name: string;
   stock_code: string | null;
+  source_mode: string;
+  parsed_count: number;
+  deduped_count: number;
   matched_count: number;
+  warnings_json: string;
   created_at: string;
 };
+
+export type NewsCollectionReceiptRun = Pick<NewsRunRow,"stock_code"|"target_date"|"parsed_count"|"matched_count"|"warnings_json">;
 
 type NewsEvidenceRow = {
   run_id: string;
@@ -57,7 +64,8 @@ export function buildNewsObservationSummaryFromDatabase(
     .filter(Boolean);
   const requestedCodeSet = new Set(requestedCodes);
   const runs = database.prepare(`
-    SELECT run_id, stock_name, stock_code, matched_count, created_at
+    SELECT run_id, target_date, stock_name, stock_code, source_mode, parsed_count,
+           deduped_count, matched_count, warnings_json, created_at
     FROM news_intelligence_runs
     WHERE target_date = ?
     ORDER BY created_at DESC, run_id DESC
@@ -158,11 +166,22 @@ export function buildNewsObservationSummaryFromDatabase(
   let connectionReason: string;
   let connectionNote: string;
   if (!uniqueEvidence.length) {
-    displayLabel = "뉴스 수집 완료";
-    reason = "5-lane 뉴스 수집은 완료됐지만 우선 후보와 매칭된 기사는 없습니다.";
-    connectionLabel = "매칭 뉴스 없음";
-    connectionReason = "수집은 실행됐고, 선택 날짜의 후보와 직접 연결된 뉴스는 없었습니다.";
-    connectionNote = "뉴스 수집 결과 매칭 0건입니다.";
+    const statuses = items.map((item) => String(item.latest_collection_status ?? "unverified"));
+    const allNoMatch = statuses.length > 0 && statuses.every((status) => status === "no_match");
+    const allFailed = statuses.length > 0 && statuses.every((status) => status === "failed");
+    const hasPartial = statuses.some((status) => status === "partial");
+    displayLabel = allNoMatch ? "뉴스 수집 완료" : allFailed ? "뉴스 수집 실패"
+      : hasPartial ? "뉴스 일부 수집" : "뉴스 수집 상태 확인 필요";
+    reason = allNoMatch
+      ? "뉴스 수집 경로 확인을 마쳤지만 우선 후보와 매칭된 기사는 없습니다."
+      : allFailed
+        ? "뉴스 수집 경로가 모두 실패해 매칭 없음으로 판정할 수 없습니다."
+        : hasPartial
+          ? "일부 뉴스 수집 경로가 실패해 매칭 없음으로 판정할 수 없습니다."
+          : "뉴스 실행 기록만 있고 경로별 완전성 영수증이 없어 매칭 여부를 확정할 수 없습니다.";
+    connectionLabel = allNoMatch ? "매칭 뉴스 없음" : displayLabel;
+    connectionReason = reason;
+    connectionNote = allNoMatch ? "확인된 뉴스 수집 결과에서 매칭 0건입니다." : reason;
   } else {
     [displayLabel, reason] = observationConnection({
       directCount,
@@ -258,21 +277,24 @@ function observationSummaryItem(
 ): Record<string, unknown> {
   const collectionState = collectionStateFor(collectionRuns.length ? collectionRuns : [run], rows);
   if (!rows.length) {
+    const status = String(collectionState.latest_collection_status ?? "unverified");
+    const label = collectionLabel(status);
+    const reason = collectionReason(status);
     return {
       ...collectionState,
       available: true,
       stock_name: run.stock_name,
       stock_code: run.stock_code,
-      display_label: "매칭 뉴스 없음",
-      reason: "수집은 완료됐지만 이 후보와 직접 연결된 뉴스는 없었습니다.",
+      display_label: label,
+      reason,
       direct_count: 0,
       caution_count: 0,
       market_context_count: 0,
       krx_reference_status: "missing",
       observed_at: run.created_at,
       top_title: null,
-      connection_label: "매칭 뉴스 없음",
-      connection_reason: "수집은 실행됐고, 선택 날짜의 후보와 직접 연결된 뉴스는 없었습니다.",
+      connection_label: label,
+      connection_reason: reason,
     };
   }
   const badge = candidateNewsBadge(rows, businessDate);
@@ -311,13 +333,124 @@ function collectionStateFor(runs: NewsRunRow[], rows: NewsEvidence[]): Record<st
     };
   }
   const latest = latestRun(runs);
-  const status = Number(latest.matched_count || 0) > 0 ? "matched" : "no_match";
+  const status = newsCollectionStatus(latest);
   return {
     collection_run_count: runs.length,
     latest_collection_at: latest.created_at,
     latest_collection_status: status,
     daily_evidence_retained: status === "no_match" && Boolean(rows.length),
   };
+}
+
+export function newsCollectionStatus(run: NewsCollectionReceiptRun, expectedStockCode?: string): "matched"|"no_match"|"partial"|"failed"|"unverified" {
+  const receiptStatus = newsSourceReceiptStatus(run);
+  const laneFailure = hasLegacyLaneFailure(run.warnings_json);
+  const exactNegativeScope = Boolean(run.stock_code?.trim()) &&
+    (expectedStockCode === undefined || run.stock_code === expectedStockCode);
+  return receiptStatus === "complete"
+    ? (Number(run.matched_count || 0) > 0 ? "matched" : exactNegativeScope ? "no_match" : "unverified")
+    : receiptStatus === "partial" || receiptStatus === "failed"
+      ? receiptStatus
+      : laneFailure
+        ? (Number(run.parsed_count || 0) > 0 || Number(run.matched_count || 0) > 0 ? "partial" : "failed")
+        : Number(run.matched_count || 0) > 0 ? "matched" : "unverified";
+}
+
+function newsSourceReceiptStatus(run: NewsCollectionReceiptRun): "complete" | "partial" | "failed" | null {
+  let warnings: unknown;
+  try {
+    warnings = JSON.parse(run.warnings_json);
+  } catch {
+    return null;
+  }
+  if (!Array.isArray(warnings)) return null;
+  const receiptWarnings = warnings.filter((warning) =>
+    typeof warning === "string" && warning.startsWith("source_receipt_v1:")
+  ) as string[];
+  if (receiptWarnings.length !== 1) return null;
+  let receipt: unknown;
+  try {
+    receipt = JSON.parse(receiptWarnings[0].slice("source_receipt_v1:".length));
+  } catch {
+    return null;
+  }
+  if (!receipt || typeof receipt !== "object") return null;
+  const value = receipt as Record<string, unknown>;
+  const sources = value.sources;
+  const expected = Number(value.expected_source_count);
+  if (value.schema !== 1 || value.target_date !== run.target_date ||
+      !Array.isArray(sources) || !Number.isInteger(expected) || expected < 1 ||
+      sources.length !== expected || sources.some((source) => !validNewsSourceReceipt(source))) return null;
+  const uniqueLanes = new Set((sources as Array<Record<string, unknown>>).map((source) => source.lane));
+  if (uniqueLanes.size !== expected) return null;
+  const fetched = (sources as Array<Record<string, unknown>>).filter((source) => source.fetched === true);
+  const archived = (sources as Array<Record<string, unknown>>).filter((source) => source.body_archived === true);
+  if (Number(value.fetched_source_count) !== fetched.length) return null;
+  if (Number(value.archived_source_count) !== archived.length) return null;
+  const archiveFile = value.raw_archive_file;
+  if (archiveFile !== null && archiveFile !== undefined &&
+      (typeof archiveFile !== "string" || archiveFile.startsWith("/") || archiveFile.includes("\\") ||
+       archiveFile.split("/").some((part) => !part || part === "." || part === ".."))) return null;
+  const archiveComplete = (value.raw_archive_status === "stored" || value.raw_archive_status === "reused") &&
+    archived.length === fetched.length && typeof value.raw_archive_sha256 === "string" &&
+    /^[a-f0-9]{64}$/.test(value.raw_archive_sha256);
+  const sourceComplete = fetched.length === expected && fetched.every((source) =>
+    source.error_stage === null && typeof source.response_sha256 === "string" &&
+    (source.parse_state === "parsed" || source.parse_state === "confirmed_empty")
+  );
+  const complete = sourceComplete && archiveComplete;
+  const status = complete ? "complete" : fetched.length === 0 ? "failed" : "partial";
+  return value.status === status ? status : null;
+}
+
+function validNewsSourceReceipt(value: unknown): value is Record<string, unknown> {
+  if (!value || typeof value !== "object") return false;
+  const source = value as Record<string, unknown>;
+  return typeof source.lane === "string" && /^[a-z0-9_]{1,40}$/.test(source.lane) &&
+    typeof source.fetched === "boolean" &&
+    (source.error_stage === null || source.error_stage === "transport" ||
+      source.error_stage === "parse" || source.error_stage === "unknown_error") &&
+    (source.parse_state === "parsed" || source.parse_state === "confirmed_empty" ||
+      source.parse_state === "unverified_empty" || source.parse_state === "failed" || source.parse_state === "not_attempted") &&
+    typeof source.body_archived === "boolean" &&
+    (source.response_sha256 === null || (typeof source.response_sha256 === "string" && /^[a-f0-9]{64}$/.test(source.response_sha256))) &&
+    typeof source.parsed_count === "number" && Number.isInteger(source.parsed_count) && source.parsed_count >= 0 &&
+    typeof source.matched_count === "number" && Number.isInteger(source.matched_count) && source.matched_count >= 0 &&
+    (source.fetched === false || typeof source.response_sha256 === "string");
+}
+
+function hasLegacyLaneFailure(warningsJson: string): boolean {
+  let warnings: unknown;
+  try {
+    warnings = JSON.parse(warningsJson);
+  } catch {
+    return false;
+  }
+  if (!Array.isArray(warnings)) return false;
+  const lanes = new Set([
+    "flashnews", "mainnews", "ranknews", "section_market_outlook", "section_company_analysis", "top2_search",
+  ]);
+  return warnings.some((warning) => {
+    if (typeof warning !== "string") return false;
+    const separator = warning.indexOf(":");
+    return separator > 0 && lanes.has(warning.slice(0, separator));
+  });
+}
+
+export function collectionLabel(status: string): string {
+  if (status === "no_match") return "매칭 뉴스 없음";
+  if (status === "partial") return "뉴스 일부 수집";
+  if (status === "failed") return "뉴스 수집 실패";
+  if (status === "matched") return "뉴스 매칭";
+  return "뉴스 수집 상태 확인 필요";
+}
+
+export function collectionReason(status: string): string {
+  if (status === "no_match") return "수집 경로를 확인했고, 이 후보와 직접 연결된 뉴스는 없었습니다.";
+  if (status === "partial") return "일부 뉴스 수집 경로가 실패해 매칭 없음으로 판정하지 않았습니다.";
+  if (status === "failed") return "뉴스 수집 경로가 실패해 매칭 여부를 판정할 수 없습니다.";
+  if (status === "matched") return "저장된 뉴스 근거가 이 후보와 연결돼 있습니다.";
+  return "경로별 완전성 영수증이 없어 매칭 여부를 확정할 수 없습니다.";
 }
 
 function candidateNewsBadge(rows: NewsEvidence[], businessDate: string): Record<string, unknown> {

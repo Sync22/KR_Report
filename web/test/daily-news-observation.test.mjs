@@ -203,8 +203,8 @@ test("daily news observation matches Python's stored projection using the caller
     assert.deepEqual(actual.selected.items.map((item) => item.stock_code), ["000002", "005930"]);
     assert.equal(actual.selected.items[1].direct_count, 3);
     assert.equal(actual.selected.items[1].collection_run_count, 3);
-    assert.equal(actual.selected.items[1].latest_collection_status, "no_match");
-    assert.equal(actual.selected.items[1].daily_evidence_retained, true);
+    assert.equal(actual.selected.items[1].latest_collection_status, "unverified");
+    assert.equal(actual.selected.items[1].daily_evidence_retained, false);
     assert.equal(actual.selected.items[1].top_title, "삼성전자, 공급 일정 지연 우려");
     assert.equal(actual.selected.evidence_direction, "직접 근거 상충");
     assert.equal(actual.default_scope.items[0].stock_code, "000003");

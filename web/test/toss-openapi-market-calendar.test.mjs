@@ -3,7 +3,9 @@ import test from "node:test";
 
 import { TOSS_OPENAPI_BASE_URL, TossOpenApiClient } from "../src/server/toss-openapi.ts";
 
-function makeClient(calendar) {
+import {approvedFixture,testGrantJournal} from "./approved-toss-fixture.mjs";
+
+async function makeClient(t,calendar) {
   const requests = [];
   const client = new TossOpenApiClient({
     clientId: "test-client", clientSecret: "test-secret", liveEnabled: true,
@@ -15,13 +17,14 @@ function makeClient(calendar) {
       return Response.json({ access_token: "test-access", token_type: "Bearer", expires_in: 3600 });
     }
     return Response.json({ result: calendar });
-  });
+  },Date.now,testGrantJournal(t));
+  assert.equal(await client.ensureSectorOperatorSession(approvedFixture),true);
   return { client, requests };
 }
 
-test("KRX calendar reads only the selected date's regular session", async () => {
+test("KRX calendar reads only the selected date's regular session", async (t) => {
   const date = "2026-10-16";
-  const { client, requests } = makeClient({
+  const { client, requests } = await makeClient(t,{
     today: { date, integrated: { preMarket: null, regularMarket: { startTime: "2026-10-16T00:00:00.000Z", singlePriceAuctionStartTime: "2026-10-16T06:20:00.000Z", endTime: "2026-10-16T06:30:00.000Z" }, afterMarket: null } },
     previousBusinessDay: { date: "2026-10-15", integrated: { preMarket: null, regularMarket: { startTime: "2026-10-15T00:00:00.000Z", singlePriceAuctionStartTime: "2026-10-15T06:20:00.000Z", endTime: "2026-10-15T06:30:00.000Z" }, afterMarket: null } },
     nextBusinessDay: { date: "2026-10-19", integrated: { preMarket: null, regularMarket: { startTime: "2026-10-19T00:00:00.000Z", singlePriceAuctionStartTime: "2026-10-19T06:20:00.000Z", endTime: "2026-10-19T06:30:00.000Z" }, afterMarket: null } },
@@ -39,8 +42,8 @@ test("KRX calendar reads only the selected date's regular session", async () => 
   assert.equal(requests[1].url.searchParams.get("date"), date);
 });
 
-test("KRX calendar preserves a confirmed closed weekday without inventing a session", async () => {
-  const { client } = makeClient({
+test("KRX calendar preserves a confirmed closed weekday without inventing a session", async (t) => {
+  const { client } = await makeClient(t,{
     today: { date: "2026-10-09", integrated: null },
     previousBusinessDay: { date: "2026-10-08", integrated: { preMarket: null, regularMarket: { startTime: "2026-10-08T00:00:00.000Z", endTime: "2026-10-08T06:30:00.000Z" }, afterMarket: null } },
     nextBusinessDay: { date: "2026-10-12", integrated: { preMarket: null, regularMarket: { startTime: "2026-10-12T00:00:00.000Z", endTime: "2026-10-12T06:30:00.000Z" }, afterMarket: null } },
@@ -49,8 +52,8 @@ test("KRX calendar preserves a confirmed closed weekday without inventing a sess
   assert.equal(result.result.find((day) => day.date === "2026-10-09").regularMarket, null);
 });
 
-test("KRX calendar rejects malformed regular session intervals", async () => {
-  const { client } = makeClient({
+test("KRX calendar rejects malformed regular session intervals", async (t) => {
+  const { client } = await makeClient(t,{
     today: { date: "2026-10-16", integrated: { preMarket: null, regularMarket: { startTime: "bad", endTime: "bad" }, afterMarket: null } },
     previousBusinessDay: { date: "2026-10-15", integrated: null },
     nextBusinessDay: { date: "2026-10-19", integrated: null },

@@ -1,7 +1,8 @@
-"""Read the DESK A/B paper evidence and produce one sanitized watchdog result."""
+"""Read isolated MING or legacy DESK A/B evidence without changing either ledger."""
 import argparse
 from datetime import date, datetime, timedelta, timezone
 import getpass
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -23,10 +24,12 @@ ARMS = ("A", "B")
 ARM_STATES = {
     "morning": {"MISSING", "INPUT_MISSING", "FROZEN", "NOT_SCHEDULED"},
     "after-close": {"MISSING", "INPUT_MISSING", "PENDING", "RECONCILED"},
+    "final-settle": {"MISSING", "PENDING", "RECONCILED"},
 }
 PHASE_OK = {
     "morning": {"FROZEN", "ALREADY_FROZEN"},
     "after-close": {"PENDING_OFFICIAL_PRICES", "SETTLED", "ALREADY_SETTLED"},
+    "final-settle": {"FINAL_SETTLEMENT_CHECKED", "ALREADY_SETTLED"},
 }
 RECEIPT_STATES = {
     "FROZEN_PARTIAL", "NO_FROZEN_DAY", "INPUT_MISSING", "OUTSIDE_PREOPEN_WINDOW",
@@ -38,6 +41,7 @@ RECEIPT_STATES = {
     "BLOCKED_APR_ATTEMPT_HISTORY", "BLOCKED_KOSPI_REQUEST_OWNERSHIP", "APR_KOSPI_ALREADY_ATTEMPTED",
     "BLOCKED_MARKET_APPROVAL", "INCOMPLETE_MARKET_ROWS", "INVALID_RESPONSE_SHAPE", "TRANSPORT_ERROR",
     "RESPONSE_TOO_LARGE", "INCOMPLETE_ATTEMPT", "ALREADY_ATTEMPTED", "REUSED",
+    "HTTP_401", "HTTP_403", "HTTP_429", "ALTERNATE_ARCHIVED", "ACQUISITION_BLOCKED",
 }
 
 STATUS = re.compile(r"[A-Z][A-Z0-9_]{1,63}\Z")
@@ -58,23 +62,77 @@ def _dated_at(value, day):
     return stamp.astimezone(KST)
 
 
-def _phase_receipt(root, phase, day, now, opens, after, issues):
+def _ming_basis_verified(root, config, basis):
+    formal = root / "formal"
+    for market in ("kospi", "kosdaq"):
+        name = f"stock-{market}-daily_{basis}.json.gz"
+        archive = formal / "archive" / name
+        if archive.is_file():
+            try:
+                digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+                expected = config.get("history_sha256", {}).get(name)
+                if isinstance(expected, str):
+                    if re.fullmatch(r"[0-9a-f]{64}", expected) and digest == expected:
+                        continue
+                    return False
+                seal = load(formal / "verified" / (name + ".json"))
+                if (not isinstance(seal, dict) or seal.get("market") != market.upper()
+                        or seal.get("date") != basis or seal.get("archive_sha256") != digest
+                        or seal.get("origin") not in {"CAPTURED", "ALTERNATE_ARCHIVED"}
+                        or seal.get("origin") == "ALTERNATE_ARCHIVED"
+                        and not isinstance(seal.get("manifest_sha256"), str)):
+                    return False
+                continue
+            except (OSError, ValueError, TypeError):
+                return False
+        history = Path(config["history_archive"])
+        path = history / name
+        expected = config["history_sha256"].get(name)
+        try:
+            if (not isinstance(expected, str) or not re.fullmatch(r"[0-9a-f]{64}", expected)
+                    or hashlib.sha256(path.read_bytes()).hexdigest() != expected):
+                return False
+        except OSError:
+            return False
+    return True
+
+
+def _ming_ordinary_roster_verified(root, config, basis):
+    pin = config.get("ordinary_rosters", {}).get(basis)
+    path = root / "formal" / "inputs" / basis / "ordinary.json"
+    try:
+        if not isinstance(pin, str) or not re.fullmatch(r"[0-9a-f]{64}", pin):
+            return False
+        raw = path.read_bytes()
+        if hashlib.sha256(raw).hexdigest() != pin:
+            return False
+        roster = json.loads(raw)
+        return (isinstance(roster, dict) and roster.get("basis_day") == basis
+                and roster.get("source") == "KRX" and roster.get("coverage") == "market_wide"
+                and isinstance(roster.get("markets"), dict)
+                and set(roster["markets"]) == {"KOSPI", "KOSDAQ"})
+    except (OSError, ValueError, TypeError):
+        return False
+
+
+def _phase_receipt(root, phase, day, basis, now, opens, after, issues, expected_environment="DESK_LOCAL_FORWARD"):
     prefix = "MORNING" if phase == "morning" else "CLOSE"
     try:
         receipt = load(root / "runs" / f"{day}__{phase}.json")
         if receipt is None:
             issues.append(prefix + "_JOB_MISSING")
             return None
-        if (receipt["schema_version"], receipt["date"], receipt["phase"]) != (1, day, phase):
+        expected_schema = 2 if expected_environment == "MING_LOCAL_FORWARD" else 1
+        if (receipt["schema_version"], receipt["date"], receipt["phase"]) != (expected_schema, day, phase):
             raise ValueError("unexpected phase receipt")
         started = _dated_at(receipt["started_at"], day)
         finished = _dated_at(receipt["finished_at"], day)
         status, arms = receipt["status"], receipt["arms"]
-        if not started <= finished <= now or set(arms) != set(ARMS) or any(
-            item not in ARM_STATES[phase] for item in arms.values()
-        ):
+        allowed_arm_states = ARM_STATES[phase] | ({"NO_SIGNAL"} if expected_environment == "MING_LOCAL_FORWARD" else set())
+        if (not started <= finished <= now or expected_environment == "MING_LOCAL_FORWARD" and receipt.get("basis_day") != basis
+                or set(arms) != set(ARMS) or any(item not in allowed_arm_states for item in arms.values())):
             raise ValueError("invalid phase state")
-        if phase == "morning":
+        if phase in {"morning", "final-settle"}:
             if started < opens.replace(hour=8, minute=45, second=0, microsecond=0) or finished >= opens:
                 issues.append("MORNING_JOB_OUTSIDE_WINDOW")
         elif started < after:
@@ -83,6 +141,68 @@ def _phase_receipt(root, phase, day, now, opens, after, issues):
             issues.append("CLOSE_JOB_LATE")
         if status not in PHASE_OK[phase]:
             issues.append(prefix + "_JOB_" + (status if status in RECEIPT_STATES else "UNVERIFIED"))
+        if expected_environment == "MING_LOCAL_FORWARD":
+            digest = receipt.get("ledger_sha256")
+            if (receipt.get("schema_version") != 2 or receipt.get("host") != "UNCONFIGURED_OPERATOR"
+                    or receipt.get("environment") != expected_environment or receipt.get("paper_only") is not True
+                    or receipt.get("real_orders") is not False or type(receipt.get("paper_execution_invoked")) is not bool
+                    or digest is not None and (not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest))
+                    or receipt.get("paper_execution_invoked") is True and digest is None):
+                issues.append(prefix + "_LEDGER_EVIDENCE_INVALID")
+            elif digest is not None:
+                proof = root / "formal" / "proofs" / f"{digest}.json"
+                try:
+                    proof_bytes = proof.read_bytes()
+                    if hashlib.sha256(proof_bytes).hexdigest() != digest:
+                        issues.append(prefix + "_LEDGER_PROOF_INVALID")
+                    else:
+                        snapshot = json.loads(proof_bytes)
+                        if (not isinstance(snapshot, dict) or snapshot.get("mode") != "FORWARD_PAPER"
+                                or snapshot.get("_paper_forward_ab", {}).get("environment") != expected_environment):
+                            issues.append(prefix + "_LEDGER_PROOF_INVALID")
+                        else:
+                            live_book = load(root / "formal" / "forward.json")
+                            ledger_day = basis if phase == "final-settle" else day
+                            proof_rows = {row.get("strategy"): row for row in snapshot.get("days", [])
+                                          if isinstance(row, dict) and row.get("date") == ledger_day}
+                            live_rows = {row.get("strategy"): row for row in live_book.get("days", [])
+                                         if isinstance(row, dict) and row.get("date") == ledger_day}
+                            fields = ("basis", "frozen_at", "frozen_orders", "opening_balance")
+                            if set(proof_rows) != set(ARMS) or set(live_rows) != set(ARMS) or any(
+                                proof_rows[arm].get(field) != live_rows[arm].get(field)
+                                for arm in ARMS for field in fields
+                            ):
+                                issues.append(prefix + "_LEDGER_FREEZE_MISMATCH")
+                            else:
+                                for arm, row in proof_rows.items():
+                                    reported = receipt["orders"][arm]
+                                    actual = len(row["frozen_orders"]) if row.get("entry_review") != "INPUT_MISSING" else None
+                                    if reported != actual:
+                                        issues.append(prefix + "_ORDER_COUNT_MISMATCH")
+                                    fills = None
+                                    if phase != "morning" and row["reconciliation"]["status"] == "RECONCILED":
+                                        if not isinstance(row.get("trades"), list) or len(row["trades"]) != actual:
+                                            issues.append(prefix + "_TRADE_COUNT_MISMATCH")
+                                        else:
+                                            fills = sum(t["status"] == "FILLED" for t in row["trades"])
+                                    if receipt["fills"][arm] != fills:
+                                        issues.append(prefix + "_FILL_COUNT_MISMATCH")
+                except FileNotFoundError:
+                    issues.append(prefix + "_LEDGER_PROOF_MISSING")
+                except (OSError, ValueError, TypeError, AttributeError):
+                    issues.append(prefix + "_LEDGER_PROOF_INVALID")
+            for name in ("orders", "fills"):
+                values = receipt.get(name)
+                if (not isinstance(values, dict) or set(values) != set(ARMS) or any(
+                    value is not None and (type(value) is not int or value < 0) for value in values.values()
+                )):
+                    issues.append(prefix + "_EXECUTION_COUNTS_INVALID")
+                    break
+            pending_t1 = phase in {"after-close", "final-settle"} and receipt.get("status") in {
+                "PENDING_OFFICIAL_PRICES", "ALREADY_SETTLED",
+            }
+            if receipt.get("paper_execution_invoked") is not True and not pending_t1:
+                issues.append(prefix + "_EXECUTION_NOT_INVOKED")
         for code in receipt.get("capture_issues", []):
             if not isinstance(code, str) or not code.startswith("KRX_"):
                 raise ValueError("invalid capture issue")
@@ -96,14 +216,14 @@ def _phase_receipt(root, phase, day, now, opens, after, issues):
         return None
 
 
-def inspect(settings_path, phase, now):
+def inspect(settings_path, phase, now, expected_environment="DESK_LOCAL_FORWARD", profile_root=None):
     now = now.astimezone(KST)
     day = now.date().isoformat()
     issues = []
     data = {"date": day, "checked_at": now.isoformat(), "phase": phase, "issues": issues}
     def result(status):
         return dict(data, status=status, issues=list(dict.fromkeys(issues)))
-    if not START <= day <= END:
+    if not START <= day <= END and phase != "final-settle":
         return result("SKIP")
     config = load(settings_path)
     if config is None:
@@ -121,12 +241,15 @@ def inspect(settings_path, phase, now):
         issues.append("CALENDAR_UNVERIFIED")
         return result("ALERT")
     basis = dates[index - 1]
+    if phase == "final-settle" and (day <= END or basis != END):
+        issues.append("FINAL_SETTLEMENT_SESSION_INVALID")
+        return result("ALERT")
     data["basis_day"] = basis
     session = sessions[index]
     opened = datetime.fromisoformat(session["open_at"])
     closed = datetime.fromisoformat(session["close_at"])
     after = max(closed, now.replace(hour=15, minute=45, second=0, microsecond=0))
-    if now < (opened if phase == "morning" else after):
+    if now < (after if phase == "after-close" else opened):
         return result("TOO_EARLY")
     root = Path(config["state_dir"]).resolve()
     if root != settings_path.resolve().parent:
@@ -135,23 +258,58 @@ def inspect(settings_path, phase, now):
         book = load(root / "forward.json")
         if book is not None and (
             book.get("mode") != "FORWARD_PAPER"
-            or book.get("_paper_forward_ab", {}).get("environment") != "DESK_LOCAL_FORWARD"
+            or book.get("_paper_forward_ab", {}).get("environment") != expected_environment
             or not isinstance(book.get("days"), list)
         ):
             raise ValueError("unexpected ledger")
     except (OSError, ValueError, AttributeError):
         issues.append("LEDGER_INVALID")
         return result("ALERT")
-    receipt = _phase_receipt(root, phase, day, now, opened, after, issues)
+    evidence_root = Path(profile_root).resolve() if profile_root is not None else root
+    receipt = _phase_receipt(evidence_root, phase, day, basis, now, opened, after, issues, expected_environment)
+    if expected_environment == "MING_LOCAL_FORWARD" and receipt is not None:
+        prior_unsettled = {row.get("date") for row in (book or {}).get("days", [])
+                           if row.get("date") < day and row.get("reconciliation", {}).get("status") != "RECONCILED"}
+        settlements = receipt.get("settlements")
+        records = {item.get("date"): item.get("status") for item in settlements if isinstance(item, dict)} \
+            if isinstance(settlements, list) else {}
+        if phase in {"morning", "final-settle"}:
+            reconciled_today = {
+                row["date"] for row in (book or {}).get("days", [])
+                if row["date"] < day and row["reconciliation"]["status"] == "RECONCILED"
+                and str(row["reconciliation"].get("at") or "")[:10] == day
+            }
+            if phase == "final-settle":
+                reconciled_today.add(basis)
+            if any(records.get(item) not in {"SETTLED", "ALREADY_SETTLED"} for item in reconciled_today):
+                issues.append("T1_SETTLEMENT_EVIDENCE_MISSING_OR_INVALID")
+        for prior_day in prior_unsettled:
+            allowed = {"SETTLED", "ALREADY_SETTLED"}
+            if phase == "after-close" and receipt.get("status") == "PENDING_OFFICIAL_PRICES":
+                allowed.add("PENDING_OFFICIAL_PRICES")
+            if records.get(prior_day) not in allowed:
+                issues.append("T1_SETTLEMENT_EVIDENCE_MISSING_OR_INVALID")
+                break
+    if expected_environment == "MING_LOCAL_FORWARD" and receipt is not None:
+        data["orders"] = receipt.get("orders")
+        data["fills"] = receipt.get("fills")
+        data["paper_execution_invoked"] = receipt.get("paper_execution_invoked")
     days = (book or {}).get("days", [])
-    rows = [row for row in days if row.get("date") == day]
+    if expected_environment == "MING_LOCAL_FORWARD" and phase == "final-settle" and any(
+        row.get("date", "") > END for row in days
+    ):
+        issues.append("LEDGER_CONTAINS_POST_DECEMBER_ROWS")
+    ledger_day = basis if phase == "final-settle" else day
+    ledger_index = dates.index(ledger_day)
+    ledger_basis = dates[ledger_index - 1] if ledger_index > 0 else None
+    rows = [row for row in days if row.get("date") == ledger_day]
     arms = {row.get("strategy"): row for row in rows}
     if not rows:
         issues.append("FREEZE_MISSING")
     elif set(arms) != set(ARMS) or len(rows) != len(ARMS):
         issues.append("ARM_MISSING")
     arm_states = {}
-    starts_week = date.fromisoformat(basis).isocalendar()[:2] != now.date().isocalendar()[:2]
+    starts_week = ledger_basis is not None and date.fromisoformat(ledger_basis).isocalendar()[:2] != date.fromisoformat(ledger_day).isocalendar()[:2]
     for arm in ARMS:
         row = arms.get(arm)
         if row is None:
@@ -165,24 +323,36 @@ def inspect(settings_path, phase, now):
         elif (entry, holdings) != (expected, "REVIEWED"):
             issues.append("ARM_REVIEW_INVALID")
         try:
-            stamp = _dated_at(row["frozen_at"], day)
-            if not opened.replace(hour=8, minute=45, second=0, microsecond=0) <= stamp < opened:
+            stamp = _dated_at(row["frozen_at"], ledger_day)
+            freeze_open = datetime.fromisoformat(sessions[ledger_index]["open_at"])
+            if not freeze_open.replace(hour=8, minute=45, second=0, microsecond=0) <= stamp < freeze_open:
                 issues.append("FREEZE_OUTSIDE_WINDOW")
         except (KeyError, TypeError, ValueError):
             issues.append("FREEZE_TIMESTAMP_MISSING" if not row.get("frozen_at") else "FREEZE_OUTSIDE_WINDOW")
-        if (row.get("basis") or {}).get("date") != basis:
+        if (row.get("basis") or {}).get("date") != ledger_basis:
             issues.append("ARM_BASIS_INVALID")
         if arm not in arm_states and (entry, holdings) == (expected, "REVIEWED"):
-            if phase == "after-close":
+            if phase in {"after-close", "final-settle"}:
                 rec = row.get("reconciliation", {}).get("status")
                 arm_states[arm] = "RECONCILED" if rec == "RECONCILED" else "PENDING"
             else:
                 arm_states[arm] = "NOT_SCHEDULED" if entry == "NOT_SCHEDULED" else "FROZEN"
-    if receipt and receipt["arms"] != arm_states:
-        issues.append("JOB_ARM_STATE_MISMATCH")
+    if receipt:
+        receipt_arms = dict(receipt["arms"])
+        if expected_environment == "MING_LOCAL_FORWARD" and phase == "morning":
+            for arm, state in receipt_arms.items():
+                if state == "NO_SIGNAL" and receipt.get("orders", {}).get(arm) == 0 and arm_states.get(arm) == "FROZEN":
+                    arm_states[arm] = "NO_SIGNAL"
+        if receipt_arms != arm_states:
+            issues.append("JOB_ARM_STATE_MISMATCH")
     data["arms"] = arm_states
     issues[:] = list(dict.fromkeys(issues))
-    if phase == "morning":
+    if phase == "morning" and expected_environment == "MING_LOCAL_FORWARD":
+        for state in arm_states.values():
+            if state not in {"FROZEN", "NO_SIGNAL", "NOT_SCHEDULED"}:
+                issues.append("ARM_EXECUTION_NOT_CONFIRMED")
+        return result("ALERT" if issues else "OK")
+    elif phase == "morning":
         try:
             proof = load(root / "evidence" / (day + ".json"))
             if proof is None:
@@ -231,6 +401,16 @@ def inspect(settings_path, phase, now):
                     issues.append(prefix + "RECEIPT_INVALID")
         if any(r.get("date") == basis and r.get("reconciliation", {}).get("status") != "RECONCILED" for r in days):
             issues.append("PRIOR_RECONCILIATION_PENDING")
+        return result("ALERT" if issues else "OK")
+    if expected_environment == "MING_LOCAL_FORWARD" and phase in {"after-close", "final-settle"}:
+        if receipt is None:
+            issues.append("CLOSE_RECORD_MISSING")
+        elif receipt["status"] == "PENDING_OFFICIAL_PRICES":
+            return result("ALERT" if issues else "WAIT_OFFICIAL")
+        elif receipt["status"] not in {"SETTLED", "ALREADY_SETTLED", "FINAL_SETTLEMENT_CHECKED"}:
+            issues.append("CLOSE_" + receipt["status"] if receipt["status"] in RECEIPT_STATES else "CLOSE_RECORD_INVALID")
+        elif set(arm_states.values()) != {"RECONCILED"}:
+            issues.append("CLOSE_ARM_NOT_RECONCILED")
         return result("ALERT" if issues else "OK")
     if not rows:
         return result("ALERT")
@@ -300,10 +480,7 @@ def _telegram_credentials(env_path):
 
 
 def _authorized_sender():
-    try:
-        return socket.gethostname().upper() == "DESK" and getpass.getuser().upper() == "MING"
-    except (OSError, AttributeError):
-        return False
+    return False
 
 
 def _write_delivery_record(path, result, status, error_type=None):
@@ -376,19 +553,60 @@ def _dispatch_alert(result, settings_path, token, chat_id, sender=None):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("phase", choices=("morning", "after-close"))
+    parser.add_argument("phase", choices=("morning", "after-close", "final-settle"))
     parser.add_argument("--settings", type=Path, default=Path(__file__).with_name("settings.json"))
     parser.add_argument("--telegram-env", type=Path)
+    parser.add_argument("--ming-root", type=Path, help="Read-only MING A/B operating evidence root.")
     parser.add_argument("--send", action="store_true")
     args = parser.parse_args(argv)
     now = datetime.now(KST)
     try:
+        if args.ming_root is not None:
+            root = args.ming_root.resolve(strict=True)
+            day = now.date().isoformat()
+            settings_path = root / "formal" / "settings.json"
+            config = load(settings_path)
+            if (config is None or config.get("schema_version") != 1
+                    or config.get("environment") != "MING_LOCAL_FORWARD" or config.get("owner") != "UNCONFIGURED_OPERATOR"
+                    or config.get("paper_only") is not True or config.get("real_orders") is not False
+                    or config.get("apr_status") != "PAUSED" or config.get("desk_execution_disabled") is not True
+                    or Path(config["state_dir"]).resolve() != (root / "formal").resolve()
+                    or day not in config.get("approved_dates", [])
+                    or not isinstance(config.get("ordinary_rosters"), dict)
+                    or not isinstance(config.get("market_approvals"), dict)
+                    or not isinstance(config.get("calendar"), dict)
+                    or not isinstance(config.get("history_sha256"), dict)):
+                raise ValueError("invalid MING formal state directory")
+            result = inspect(settings_path, args.phase, now, "MING_LOCAL_FORWARD", profile_root=root)
+            basis = result.get("basis_day")
+            if result.get("phase") == "morning" and result.get("status") != "TOO_EARLY":
+                if not _ming_basis_verified(root, config, basis):
+                    result.setdefault("issues", []).append("BASIS_HISTORY_UNVERIFIED")
+                if not _ming_ordinary_roster_verified(root, config, basis):
+                    result.setdefault("issues", []).append("ORDINARY_ROSTER_UNVERIFIED")
+                if result.get("issues"):
+                    result["status"] = "ALERT"
+            result.update({"host": "UNCONFIGURED_OPERATOR", "environment": "MING_LOCAL_FORWARD", "paper_only": True, "real_orders": False})
+            if args.send:
+                result["delivery"] = "SEND_SCOPE_BLOCKED"
+                exit_code = 1
+            else:
+                exit_code = 1 if result.get("status") == "ALERT" else 0
+            output = {key: result[key] for key in (
+                "host", "environment", "date", "checked_at", "phase", "status", "issues", "basis_day",
+                "arms", "orders", "fills", "paper_only", "real_orders", "delivery",
+            ) if key in result}
+            print(json.dumps(output, ensure_ascii=True, separators=(",", ":")))
+            return exit_code
         result = inspect(args.settings, args.phase, now)
     except (OSError, ValueError, TypeError, KeyError, AttributeError):
         result = {"date": now.date().isoformat(), "checked_at": now.isoformat(),
                   "phase": args.phase, "status": "ALERT", "issues": ["WATCHDOG_INPUT_INVALID"]}
-    exit_code = 0
-    if args.send and result.get("status") == "ALERT":
+    exit_code = 1 if args.ming_root is not None and result.get("status") == "ALERT" else 0
+    if args.send and args.ming_root is not None:
+        result["delivery"] = "SEND_SCOPE_BLOCKED"
+        exit_code = 1
+    elif args.send and result.get("status") == "ALERT":
         if not _authorized_sender():
             result["delivery"] = "SEND_SCOPE_BLOCKED"
             exit_code = 1

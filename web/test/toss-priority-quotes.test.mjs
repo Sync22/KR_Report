@@ -11,9 +11,11 @@ import { TOSS_OPENAPI_BASE_URL, TOSS_OPENAPI_MAX_RESPONSE_BYTES, readTossOpenApi
 import { TossPriorityQuotesService } from "../src/server/toss-priority-quotes.ts";
 import * as route from "../src/app/api/toss-priority-quotes/route.ts";
 
+import {approvedTestClient} from "./approved-toss-fixture.mjs";
+
 const businessDate = "2026-10-08";
 const clientId = "private-client-id-sentinel";
-const clientSecret = "private-client-secret-sentinel";
+const clientSecret = "synthetic-fixture-client-secret";
 
 function configured() {
   return readTossOpenApiConfig({
@@ -40,7 +42,7 @@ function storedContext(overrides = {}) {
   };
 }
 
-test("Toss priority quote reads use only the fixed server-derived Top2 endpoints and keep credentials private", async () => {
+test("Toss priority quote reads use only the fixed server-derived Top2 endpoints and keep credentials private", async (t) => {
   const requests = [];
   const fetchImpl = async (input, init) => {
     const url = new URL(String(input));
@@ -74,7 +76,7 @@ test("Toss priority quote reads use only the fixed server-derived Top2 endpoints
       institution: { netBuyVolume: "-50" },
     }] } }));
   };
-  const service = new TossPriorityQuotesService({ config: configured(), fetchImpl, loadContext: () => storedContext() });
+  const service = new TossPriorityQuotesService({ config: configured(), fetchImpl,client:await approvedTestClient(t,configured(),fetchImpl), loadContext: () => storedContext() });
 
   const response = await service.getQuotes(businessDate);
 
@@ -187,7 +189,7 @@ test("default service derives the selected Top2 from a read-only SQLite snapshot
   }
 });
 
-test("quote cache uses 30-second hits and serves stale success for at most 300 seconds", async () => {
+test("quote cache uses 30-second hits and serves stale success for at most 300 seconds", async (t) => {
   let now = 0;
   let failQuotes = false;
   let requests = 0;
@@ -200,7 +202,7 @@ test("quote cache uses 30-second hits and serves stale success for at most 300 s
     return new Response(JSON.stringify({ result: { records: [] } }));
   };
   const service = new TossPriorityQuotesService({
-    config: configured(), fetchImpl, clock: () => now,
+    config: configured(), fetchImpl,client:await approvedTestClient(t,configured(),fetchImpl), clock: () => now,
     loadContext: () => storedContext({ symbols: ["005930"] }),
   });
 
@@ -221,35 +223,41 @@ test("quote cache uses 30-second hits and serves stale success for at most 300 s
   assert.equal(expired.payload.reason, "upstream_unavailable");
 });
 
-test("investor-trading failure does not discard quotes and a 401 retries once", async () => {
-  let tokenRequests = 0;
-  let priceRequests = 0;
-  const fetchImpl = async (input, init) => {
+test("investor-trading failure does not discard quotes and a price 401 never reissues", async (t) => {
+  let tokenRequests = 0, priceRequests = 0, investorRequests=0;
+  const fetchImpl = async (input) => {
     const url = new URL(String(input));
     if (url.pathname === "/oauth2/token") return token("token-" + (++tokenRequests));
     if (url.pathname === "/api/v1/prices") {
       priceRequests += 1;
-      if (priceRequests === 1) return new Response("private 401 detail", { status: 401 });
       return new Response(JSON.stringify({ result: [{ symbol: "005930", lastPrice: "70000" }] }));
     }
+    investorRequests++;
     return new Response("private investor error", { status: 503 });
   };
   const service = new TossPriorityQuotesService({
-    config: configured(), fetchImpl,
+    config: configured(), fetchImpl,client:await approvedTestClient(t,configured(),fetchImpl),
     loadContext: () => storedContext({ symbols: ["005930"] }),
   });
-
   const response = await service.getQuotes(businessDate);
-
   assert.equal(response.status, 200);
-  assert.equal(priceRequests, 2);
-  assert.equal(tokenRequests, 2);
+  assert.equal(priceRequests, 1);assert.equal(tokenRequests, 1);assert.equal(investorRequests,1);
   assert.equal(response.payload.quotes[0].symbol, "005930");
   assert.deepEqual(response.payload.investor_trading, { reference_date: businessDate, available: false, items: [] });
-  assert.doesNotMatch(JSON.stringify(response.payload), /token-[12]|private .*error|private 401 detail/);
+  assert.doesNotMatch(JSON.stringify(response.payload), /token-[12]|private .*error/);
+  let grants=0,prices=0;
+  const authFetch=async input=>{
+    const url=new URL(String(input));if(url.pathname==="/oauth2/token"){grants++;return token("token-401");}
+    if(url.pathname==="/api/v1/prices"){prices++;return new Response("private 401 detail",{status:401});}
+    throw Error("unexpected investor request after price rejection");
+  };
+  const rejected=new TossPriorityQuotesService({config:configured(),client:await approvedTestClient(t,configured(),authFetch),loadContext:()=>storedContext({symbols:["005930"]})});
+  assert.equal((await rejected.getQuotes(businessDate)).status,502);
+  assert.equal((await rejected.getQuotes(businessDate)).status,502);
+  assert.deepEqual([grants,prices],[1,1]);
 });
 
-test("untrusted Toss origins, redirects, and oversized responses fail closed", async () => {
+test("untrusted Toss origins, redirects, and oversized responses fail closed", async (t) => {
   const untrusted = readTossOpenApiConfig({
     STOCK_MONITOR_TOSS_OPENAPI_CLIENT_ID: clientId,
     STOCK_MONITOR_TOSS_OPENAPI_CLIENT_SECRET: clientSecret,
@@ -270,7 +278,7 @@ test("untrusted Toss origins, redirects, and oversized responses fail closed", a
       return responseForPrices();
     };
     const service = new TossPriorityQuotesService({
-      config: configured(), fetchImpl, loadContext: () => storedContext({ symbols: ["005930"] }),
+      config: configured(), fetchImpl,client:await approvedTestClient(t,configured(),fetchImpl), loadContext: () => storedContext({ symbols: ["005930"] }),
     });
     const result = await service.getQuotes(businessDate);
     assert.equal(result.status, 502);
@@ -291,7 +299,7 @@ test("Toss quote route is strict date-only GET", async () => {
   assert.equal(options.headers.get("allow"), "GET");
 });
 
-test("Next Toss quote DTO matches the Python provider for success, disabled, and investor failure", async () => {
+test("Next Toss quote DTO matches the Python provider for success, disabled, and investor failure", async (t) => {
   const projectRoot = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
   const pythonProviderScript = [
     "import json, sys",
@@ -366,7 +374,7 @@ test("Next Toss quote DTO matches the Python provider for success, disabled, and
     };
     const service = new TossPriorityQuotesService({
       config: isDisabled ? readTossOpenApiConfig({}) : configured(),
-      fetchImpl,
+      fetchImpl,...(isDisabled?{}:{client:await approvedTestClient(t,configured(),fetchImpl)}),
       loadContext: () => storedContext({ latestBusinessDate: businessDate, symbols: ["005930", "000660"] }),
     });
     const next = await service.getQuotes(businessDate);
@@ -403,7 +411,7 @@ test("Next Toss quote DTO matches the Python provider for success, disabled, and
   }
 });
 
-test("Python and Next enforce one automatic 401 token reissue per provider lifetime", async () => {
+test("legacy Python and current Next authorization behavior are explicitly distinct on 401", async (t) => {
   const projectRoot = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
   const script = [
     "import json",
@@ -459,19 +467,26 @@ test("Python and Next enforce one automatic 401 token reissue per provider lifet
     }] } }));
   };
   const service = new TossPriorityQuotesService({
-    config: configured(), fetchImpl,
+    config: configured(), fetchImpl,client:await approvedTestClient(t,configured(),fetchImpl),
     loadContext: (date) => ({ latestBusinessDate: date, symbols: ["005930"] }),
   });
   const first = await service.getQuotes("2026-10-08");
   const second = await service.getQuotes("2026-10-09");
 
-  assert.equal(first.status, 200);
+  // Do not treat the legacy Python provider's automatic reissue as the
+  // approved current Next owner contract. Keep both assertions explicit.
+  assert.equal(first.status, 502);
   assert.equal(second.status, 502);
   assert.equal(second.payload.reason, "upstream_unavailable");
   assert.equal(python.second_failed, true);
-  assert.deepEqual(counts, python.counts);
-  assert.equal(counts.tokens, 2);
-  assert.equal(counts.prices, 3);
-  assert.equal(counts.investors, 1);
+  assert.deepEqual(python.counts,{tokens:2,prices:3,investors:1});
+  assert.deepEqual(counts,{tokens:1,prices:1,investors:0});
   assert.doesNotMatch(JSON.stringify(second.payload), /private 401 detail|test-token|test-secret/);
+});
+
+test("configured priority quotes without explicitly approved owner never issue a bearer",async()=>{
+ let calls=0;
+ const service=new TossPriorityQuotesService({config:configured(),fetchImpl:async()=>{calls++;throw Error("unexpected");},loadContext:()=>storedContext({symbols:["005930"]})});
+ assert.equal((await service.getQuotes(businessDate)).status,502);
+ assert.equal(calls,0);
 });

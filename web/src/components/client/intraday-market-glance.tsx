@@ -33,7 +33,7 @@ function flowAmount(value: number) {
   return `${formatSigned(value, 0)}원`;
 }
 
-export default function IntradayMarketGlance({ date, session, initialNow, stored, savedIndices, domesticFallback, flowFallback }: Readonly<{
+export default function IntradayMarketGlance({ date, session, initialNow, stored, savedIndices, domesticFallback, flowFallback, visiblePath }: Readonly<{
   date: string;
   session: Top2PriceSession;
   initialNow: number;
@@ -41,6 +41,7 @@ export default function IntradayMarketGlance({ date, session, initialNow, stored
   savedIndices: { date: string | null; kospi: number | null; kosdaq: number | null };
   domesticFallback: ReactNode;
   flowFallback: ReactNode;
+  visiblePath?: string;
 }>) {
   const { activeTab } = useDailyTabs();
   const trigger = useContext(MarketSummaryRefresh);
@@ -70,7 +71,7 @@ export default function IntradayMarketGlance({ date, session, initialNow, stored
     let timer: ReturnType<typeof setTimeout> | undefined;
     let pending = false;
     const visible = () => document.visibilityState === "visible" &&
-      ["/", `/daily/${date}/main`].includes(window.location.pathname);
+      ["/", `/daily/${date}/main`, ...(visiblePath ? [visiblePath] : [])].includes(window.location.pathname);
     const wake = () => {
       clearTimeout(timer);
       if (controller.signal.aborted || !visible()) return;
@@ -124,7 +125,7 @@ export default function IntradayMarketGlance({ date, session, initialNow, stored
       clearTimeout(timer);
       document.removeEventListener("visibilitychange", wake);
     };
-  }, [activeTab, date, end, needsMarket, start, trigger]);
+  }, [activeTab, date, end, needsMarket, start, trigger, visiblePath]);
 
   const indices = ["kospi", "kosdaq"] as const;
   const indexRows = indices.map((key) => ({

@@ -6,7 +6,7 @@ import { isBusinessDate } from "../domain/daily.ts";
 
 import {
   TossOpenApiClient,
-  readTossOpenApiConfig,
+  mainTossClient,
   type TossOpenApiConfig,
 } from "./toss-openapi.ts";
 
@@ -94,13 +94,14 @@ export class TossPriorityQuotesService {
   private readonly clock: () => number;
 
   constructor(options: {
+    client?: TossOpenApiClient;
     config?: TossOpenApiConfig;
     fetchImpl?: typeof fetch;
     loadContext?: (date: string) => StoredPriorityContext;
     clock?: () => number;
   } = {}) {
-    const config = options.config ?? readTossOpenApiConfig();
-    this.client = new TossOpenApiClient(config, options.fetchImpl);
+    const config = options.config;
+    this.client = options.client ?? (config && options.fetchImpl ? new TossOpenApiClient(config, options.fetchImpl) : mainTossClient());
     this.loadContext = options.loadContext ?? readStoredContext;
     this.clock = options.clock ?? (() => performance.now() / 1000);
   }

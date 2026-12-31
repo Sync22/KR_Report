@@ -488,7 +488,7 @@ export default function MainTop2Client({ businessDate, heading, briefingHeadline
   );
 }
 
-function QuoteReference({ data, source, codes }: Readonly<{ data: RecordValue; source: "Toss" | "Naver"; codes: string[] }>) {
+export function QuoteReference({ data, source, codes }: Readonly<{ data: RecordValue; source: "Toss" | "Naver"; codes: string[] }>) {
   const quoteMap = new Map<string, RecordValue>();
   const quotes = source === "Toss" ? data.quotes : data.items;
   if (Array.isArray(quotes)) for (const raw of quotes) {
@@ -524,7 +524,7 @@ function QuoteReference({ data, source, codes }: Readonly<{ data: RecordValue; s
   </section>;
 }
 
-function MarketContext({ data, outsideSession }: Readonly<{ data: RecordValue; outsideSession: boolean }>) {
+export function MarketContext({ data, outsideSession }: Readonly<{ data: RecordValue; outsideSession: boolean }>) {
   const prices = Array.isArray(data.market_prices) ? data.market_prices.map(record) : [];
   const flow = record(data.investor_flow);
   const flowMarkets = ["KOSPI", "KOSDAQ"] as const;
@@ -562,7 +562,7 @@ function MarketContext({ data, outsideSession }: Readonly<{ data: RecordValue; o
   </section>;
 }
 
-function IntradayMarketTop({ data, codes }: Readonly<{ data: RecordValue; codes: string[] }>) {
+export function IntradayMarketTop({ data, codes }: Readonly<{ data: RecordValue; codes: string[] }>) {
   const reference = record(data.intraday_market_top_reference);
   const quotes = record(data.intraday_quote_reference);
   const status = record(data.same_day_report_status);
@@ -600,7 +600,7 @@ function IntradayMarketTop({ data, codes }: Readonly<{ data: RecordValue; codes:
   </details>;
 }
 
-function IndicatorsView({ payload, range, series }: Readonly<{ payload: MainTop2IndicatorsSnapshot; range: number; series: IndicatorSeries }>) {
+export function IndicatorsView({ payload, range, series }: Readonly<{ payload: MainTop2IndicatorsSnapshot; range: number; series: IndicatorSeries }>) {
   return <details id="priority-indicators-result" className="data-section main-reference-result reference-result-details" aria-label="Main Top2 그래프 결과" open>
     <summary>Main Top2 그래프 · {range}거래일 범위</summary>
     <section aria-label="Main Top2 지표 응답">

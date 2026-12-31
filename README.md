@@ -105,7 +105,7 @@ Pop-Location
 .\scripts\start_next_web_view.ps1 -Port 3010
 ```
 
-브라우저에서 `http://127.0.0.1:3010`을 열 수 있습니다. 기존 운영 DB가 없는 신규 개발 환경에는 데이터 준비가 별도로 필요합니다. 실행·복구·마이그레이션은 [운영 가이드](docs/codex/operating-guide.md)를 따릅니다.
+브라우저에서 실행 명령에서 안내한 로컬 주소을 열 수 있습니다. 기존 운영 DB가 없는 신규 개발 환경에는 데이터 준비가 별도로 필요합니다. 실행·복구·마이그레이션은 [운영 가이드](docs/codex/operating-guide.md)를 따릅니다.
 
 ### 설정과 보안
 

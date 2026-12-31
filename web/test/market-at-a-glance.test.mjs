@@ -181,9 +181,14 @@ test("Toss flow at zero and two periods of net selling are not reversals", (t) =
 
 test("previous and next dates use the Korean trading calendar across holidays, weekends and coverage limits", (t) => {
   const { db, flow } = fixture(t);
+  // Calendar comparison before formal-final policy starts; October 9 is closed.
+  flow("2026-10-08", 200);
+  flow("2026-10-12", -300);
+  assert.equal(buildMarketAtGlanceFromDatabase(db, "2026-10-12", new Date("2026-10-13T00:00:00+09:00")).previousFlow.date, "2026-10-08");
+  // From Dec 23, stored values alone cannot be promoted without shared proof.
   flow("2026-12-24", 200);
   flow("2026-12-28", -300);
-  assert.equal(buildMarketAtGlanceFromDatabase(db, "2026-12-28", new Date("2026-12-29T00:00:00+09:00")).previousFlow.date, "2026-12-24");
+  assert.equal(buildMarketAtGlanceFromDatabase(db, "2026-12-28", new Date("2026-12-29T00:00:00+09:00")),null);
   assert.equal(buildNextKoreaOpenWatch(friday, weekendNow, false, "").nextDate, monday);
   assert.equal(buildNextKoreaOpenWatch(saturday, weekendNow, false, "").nextDate, monday);
   assert.equal(buildNextKoreaOpenWatch(friday, weekendNow, true, "").nextDate, monday);
@@ -273,9 +278,9 @@ test("named semiconductor watch is confined to the configured loopback dates", (
   assert.deepEqual(readLocalSemiconductorWatch(raw, host, friday, monday), stocks);
   assert.equal(readLocalSemiconductorWatch(raw, host, thursday, monday), null);
   assert.equal(readLocalSemiconductorWatch(raw, host, friday, "2026-12-08"), null);
-  assert.equal(readLocalSemiconductorWatch(raw, new Headers({ host: "report.kr-stock.site" }), friday, monday), null);
+  assert.equal(readLocalSemiconductorWatch(raw, new Headers({ host: "public.example.invalid" }), friday, monday), null);
   assert.equal(readLocalSemiconductorWatch(raw, new Headers({
-    host: "127.0.0.1:43223", "x-forwarded-host": "report.kr-stock.site",
+    host: "127.0.0.1:43223", "x-forwarded-host": "public.example.invalid",
   }), friday, monday), null);
   assert.equal(readLocalSemiconductorWatch("{", host, friday, monday), null);
   assert.equal(readLocalSemiconductorWatch(JSON.stringify({ ...config, stocks: ["<bad>", stocks[1]] }), host, friday, monday), null);

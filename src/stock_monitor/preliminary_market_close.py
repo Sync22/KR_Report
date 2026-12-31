@@ -5,6 +5,7 @@ import argparse
 import json
 import math
 import os
+import socket
 import sqlite3
 from collections.abc import Callable
 from contextlib import closing
@@ -162,6 +163,9 @@ def main() -> int:
     parser.add_argument("--scheduled", action="store_true", required=True)
     parser.add_argument("--confirm-token-reissue", action="store_true", required=True)
     parser.parse_args()
+    if socket.gethostname().split(".", 1)[0].upper() == "UNCONFIGURED_OPERATOR":
+        print("MING preliminary close belongs to the shared Next owner.")
+        return 4
     config = RuntimeConfig.from_env()
     now = datetime.now(SEOUL)
     day = now.date()

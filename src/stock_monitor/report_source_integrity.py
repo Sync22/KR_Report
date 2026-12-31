@@ -1,14 +1,56 @@
 from __future__ import annotations
 
-from dataclasses import asdict
+import re
+from dataclasses import asdict, dataclass
 from datetime import date, datetime
 from typing import Mapping
+from urllib.parse import urlsplit
+from zoneinfo import ZoneInfo
 
+from stock_monitor.business_day import derive_business_date
 from stock_monitor.models import Report, StockMarketDailySnapshot
 
 
 _FIXTURE_DAYS = {date(2026, 5, 7), date(2026, 5, 8)}
 _MAY_7, _MAY_8 = sorted(_FIXTURE_DAYS)
+
+
+@dataclass(frozen=True)
+class ReportSourceValidation:
+    accepted: bool
+    reasons: tuple[str, ...] = ()
+    warnings: tuple[str, ...] = ()
+
+
+def validate_report_source(
+    report: Report,
+    *,
+    timezone: str = "Asia/Seoul",
+    holiday_overrides: set[date] | frozenset[date] | None = None,
+) -> ReportSourceValidation:
+    reasons: list[str] = []
+    warnings: list[str] = []
+    if not report.stock_name.strip() or not report.title.strip() or not report.broker_name.strip():
+        reasons.append("missing_required_field")
+    if report.stock_code is not None and re.fullmatch(r"[0-9A-Z]{6}", report.stock_code.strip().upper()) is None:
+        reasons.append("invalid_stock_code")
+    if report.business_date != derive_business_date(report.published_at, holiday_overrides):
+        reasons.append("business_date_mismatch")
+    source_zone = ZoneInfo(timezone)
+    published_at = report.published_at.replace(tzinfo=source_zone) if report.published_at.tzinfo is None else report.published_at.astimezone(source_zone)
+    collected_at = report.collected_at.replace(tzinfo=source_zone) if report.collected_at.tzinfo is None else report.collected_at.astimezone(source_zone)
+    if published_at > collected_at:
+        reasons.append("published_after_collection")
+    if report.source_url:
+        try:
+            parsed_url = urlsplit(report.source_url)
+            if parsed_url.scheme != "https" or parsed_url.hostname not in {"stock.naver.com", "m.stock.naver.com"} or parsed_url.username or parsed_url.password:
+                reasons.append("unapproved_source_url")
+        except ValueError:
+            reasons.append("unapproved_source_url")
+    elif not report.source_id:
+        warnings.append("source_identity_missing")
+    return ReportSourceValidation(accepted=not reasons, reasons=tuple(reasons), warnings=tuple(warnings))
 
 
 def _fixture_report(

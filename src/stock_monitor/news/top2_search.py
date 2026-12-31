@@ -1,6 +1,7 @@
 """One bounded search per selected stock; search snippets remain unverified evidence."""
 
 import json
+from hashlib import sha256
 import re
 from dataclasses import replace
 from datetime import datetime, timedelta
@@ -109,16 +110,25 @@ def augment_preview(preview: NewsCollectionPreview, query: StockNewsQuery,
     spec = NaverNewsRequestSpec(source=NewsSource.TOP2_SEARCH, page_url=url,
                                target_date=query.target_date, source_fetch_mode="bounded_search_snippets")
     error = None
+    error_stage = None
+    response_sha256 = None
+    response_text = None
+    parse_state = "not_attempted"
     articles = []
     try:
         content = transport(spec)
+        response_text = content
+        response_sha256 = sha256(content.encode("utf-8")).hexdigest()
         captured_at = clock() if clock else datetime.now(KST)
         trace["captured_at"] = captured_at.isoformat()
         articles, cards = parse_search(content, query, captured_at)
+        parse_state = "parsed" if cards else "confirmed_empty"
         trace.update(status="success", cards=cards)
     except Exception as exc:
         # A failed optional lane must not discard the five existing source lanes.
         error = type(exc).__name__
+        error_stage = "parse" if response_sha256 is not None else "transport"
+        parse_state = "failed" if error_stage == "parse" else "not_attempted"
         trace.update(status="failed", error=error)
     seen_urls = {canonicalize_news_url(match.article.url) for match in preview.articles}
     unique = []
@@ -133,8 +143,10 @@ def augment_preview(preview: NewsCollectionPreview, query: StockNewsQuery,
     trace.update(added_count=len(new_articles), page_url=url)
     source = NewsSourcePreview(source=spec.source, page_url=url, target_date=query.target_date,
         collection_mode=spec.collection_mode, source_fetch_mode=spec.source_fetch_mode,
-        section_name=None, response_format="markdown", fetched=error is None, fetch_error=error,
-        parsed_count=len(trace["cards"]), matched_count=len(articles))
+        section_name=None, response_format="markdown", fetched=response_sha256 is not None, fetch_error=error,
+        parsed_count=len(trace["cards"]), matched_count=len(articles),
+        response_sha256=response_sha256, error_stage=error_stage,
+        parse_state=parse_state, response_text=response_text)
     return replace(preview, sources=[*preview.sources, source], articles=matches,
         parsed_count=preview.parsed_count + len(trace["cards"]),
         deduped_count=preview.deduped_count + len(new_articles), matched_count=len(matches),

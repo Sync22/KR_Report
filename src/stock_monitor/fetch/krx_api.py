@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Callable
 from http.cookiejar import CookieJar
 from dataclasses import dataclass
 from datetime import date, datetime
@@ -55,6 +56,13 @@ class KrxDataMarketDryRunResult:
 
 class KrxDataMarketAuthError(RuntimeError):
     """Raised when KRX Data Marketplace authentication is missing or rejected."""
+
+
+KRX_OPENAPI_RETIRED = "KRX_OPENAPI_RETIRED"
+
+
+class KrxOpenApiRetiredError(RuntimeError):
+    """Raised instead of contacting the retired AUTH_KEY API."""
 
 
 KRX_ENDPOINTS: dict[str, KrxEndpoint] = {
@@ -113,11 +121,16 @@ def resolve_krx_data_market_endpoint(selector: str) -> KrxDataMarketEndpoint:
 def fetch_krx_endpoint(
     *,
     base_url: str,
-    auth_key: str,
+    auth_key: str | None = None,
     endpoint: KrxEndpoint,
     business_date: date,
     timeout_seconds: float,
+    open_request: Callable[..., object] | None = None,
 ) -> KrxDryRunResult:
+    if open_request is None:
+        raise KrxOpenApiRetiredError(KRX_OPENAPI_RETIRED)
+    if not isinstance(auth_key, str) or not auth_key:
+        raise ValueError("an authentication value is required for an explicit fixture transport")
     url = f"{base_url.rstrip('/')}{endpoint.path}"
     body = json.dumps({"basDd": business_date.strftime("%Y%m%d")}).encode("utf-8")
     http_request = request.Request(
@@ -131,7 +144,7 @@ def fetch_krx_endpoint(
         },
     )
     try:
-        with request.urlopen(http_request, timeout=timeout_seconds) as response:
+        with open_request(http_request, timeout=timeout_seconds) as response:
             payload = json.loads(response.read().decode("utf-8"))
     except (error.URLError, TimeoutError, OSError) as exc:
         raise RuntimeError(f"Failed to fetch KRX endpoint {endpoint.key}: {exc}") from exc

@@ -6,7 +6,7 @@ import { withReadOnlyDatabase } from "./sqlite.ts";
 import {
   TossOpenApiClient,
   TossOpenApiError,
-  readTossOpenApiConfig,
+  mainTossClient,
   type TossOpenApiConfig,
 } from "./toss-openapi.ts";
 
@@ -108,13 +108,14 @@ export class TossPriorityDailyCandlesService {
   private readonly timezone: string;
 
   constructor(options: {
+    client?: TossOpenApiClient;
     config?: TossOpenApiConfig;
     fetchImpl?: typeof fetch;
     loadSymbols?: (date: string) => string[];
     now?: () => Date;
     timezone?: string;
   } = {}) {
-    this.client = new TossOpenApiClient(options.config ?? readTossOpenApiConfig(), options.fetchImpl);
+    this.client = options.client ?? (options.config && options.fetchImpl ? new TossOpenApiClient(options.config, options.fetchImpl) : mainTossClient());
     this.loadSymbols = options.loadSymbols ?? selectedTopTwoSymbols;
     this.now = options.now ?? (() => new Date());
     this.timezone = (options.timezone ?? process.env.STOCK_MONITOR_TIMEZONE?.trim()) || "Asia/Seoul";

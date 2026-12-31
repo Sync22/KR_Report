@@ -50,7 +50,7 @@ def test_concurrent_process_telegram_commands_only_processes_update_once(tmp_pat
         first = executor.submit(cli_module._run_process_telegram_commands, config, repository)
         assert first_poll_entered.wait(timeout=3)
         second = executor.submit(cli_module._run_process_telegram_commands, config, repository)
-        assert second.result(timeout=3) == 0
+        assert second.result(timeout=3) == 3  # explicit LOCK_BUSY, not falsely reported successful poll
         release_first_poll.set()
         assert first.result(timeout=3) == 0
 

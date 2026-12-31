@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Task version="1.4" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+ <RegistrationInfo><Description>DEFAULT DISABLED: offline verified research publications only. Replace path and calendar pin through approved local deployment. No provider, token, formal fill, DB mutation, or scheduled collector.</Description></RegistrationInfo>
+ <Triggers><CalendarTrigger><StartBoundary>2001-01-01T23:20:00</StartBoundary><Enabled>false</Enabled><ScheduleByDay><DaysInterval>1</DaysInterval></ScheduleByDay></CalendarTrigger></Triggers>
+ <Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><StartWhenAvailable>false</StartWhenAvailable><Enabled>false</Enabled><ExecutionTimeLimit>PT5M</ExecutionTimeLimit><Priority>7</Priority></Settings>
+ <Actions><Exec><Command>powershell.exe</Command><Arguments>-NoProfile -File "REPLACE-APPROVED-LOCAL-PATH\Invoke-LatestCompletedResearch.ps1" -CalendarSHA256 REPLACE-VERIFIED-CALENDAR-SHA -GsPython "REPLACE-ISOLATED-GS-PYTHON"</Arguments></Exec></Actions>
+</Task>

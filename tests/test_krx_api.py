@@ -81,6 +81,7 @@ def test_fetch_krx_endpoint_posts_auth_header_and_json_body(monkeypatch) -> None
         endpoint=endpoint,
         business_date=date(2026, 5, 7),
         timeout_seconds=12,
+        open_request=fake_urlopen,
     )
 
     assert seen["url"] == "https://data-dbg.krx.co.kr/svc/apis/sto/stk_bydd_trd"
@@ -108,6 +109,20 @@ def test_fetch_krx_endpoint_wraps_network_errors(monkeypatch) -> None:
             endpoint=endpoint,
             business_date=date(2026, 5, 7),
             timeout_seconds=12,
+            open_request=fake_urlopen,
+        )
+
+
+def test_retired_krx_openapi_cannot_use_default_network_transport(monkeypatch) -> None:
+    from stock_monitor.fetch.krx_api import KrxOpenApiRetiredError
+    def forbidden(*_args, **_kwargs):
+        pytest.fail("retired OpenAPI attempted an actual transport")
+    monkeypatch.setattr("stock_monitor.fetch.krx_api.request.urlopen", forbidden)
+    with pytest.raises(KrxOpenApiRetiredError, match="KRX_OPENAPI_RETIRED"):
+        fetch_krx_endpoint(
+            base_url="https://fixture.invalid", auth_key="synthetic-fixture",
+            endpoint=resolve_krx_endpoints("etf-daily")[0],
+            business_date=date(2026, 5, 7), timeout_seconds=12,
         )
 
 

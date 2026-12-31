@@ -324,13 +324,20 @@ def test_poll_skips_malformed_write_dates_and_records_parse_error_count(tmp_path
         inspect_only=False,
         headless=True,
         send_intraday_alert=False,
-    ) == 0
+    ) == 1
 
     reports = repository.list_reports_for_business_date(datetime(2026, 7, 13).date())
     events = repository.list_recent_operation_events(limit=1)
-    assert len(reports) == 1
-    assert reports[0].source_id == "94123"
+    assert reports == []  # partial source cannot replace canonical report table
     assert "api_item_parse_errors=6" in events[0].detail
+    import json, hashlib
+    from pathlib import Path
+    archives = list((Path(config.data_dir)/"private"/"report-observations").rglob("*.json"))
+    assert len(archives) == 1
+    body = archives[0].read_bytes(); proof = json.loads(body)
+    assert hashlib.sha256(body).hexdigest()+".json" == archives[0].name
+    assert proof["api_item_parse_error_count"] == 6 and proof["raw_item_count"] == 7
+    assert [row["source_id"] for row in proof["reports"]] == ["94123"]
 
 
 def test_inspection_fixture_preserves_a_confirmed_empty_api_collection() -> None:

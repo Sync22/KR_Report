@@ -4,6 +4,7 @@ import type { DatabaseSync } from "node:sqlite";
 
 import { isBusinessDate } from "../domain/daily.ts";
 import { captureMissingSummary } from "../domain/market.ts";
+import { requiresSharedFinalProof, sharedFinalState } from "./shared-final-close.ts";
 
 const SOURCE = "toss_openapi";
 const ALLOWED_MISSING_DOMAINS = new Set([
@@ -13,12 +14,14 @@ const ALLOWED_MISSING_DOMAINS = new Set([
   "market_flow",
   "candidate_close_reassessment",
   "stock_universe",
+  "source_validation",
 ]);
 
 type CaptureState = {
   status: string;
   business_date: string | null;
   missing_domains: string[];
+  verified?: boolean;
 } | null;
 
 type StockRow = {
@@ -71,6 +74,13 @@ type MarketFlowRow = {
 };
 
 function captureState(database: DatabaseSync, businessDate: string): CaptureState {
+  if (requiresSharedFinalProof(businessDate)) {
+    const state = sharedFinalState(database, businessDate);
+    return state ? {
+      status: state.status, business_date: state.business_date,
+      missing_domains: state.missing_domains, verified: state.verified,
+    } : { status: "partial", business_date: businessDate, missing_domains: ["source_validation"], verified: false };
+  }
   const row = database.prepare(`
     SELECT status, business_date, detail
     FROM operation_events
@@ -124,7 +134,8 @@ export function getRecentDailyTossSnapshotDates(database: DatabaseSync, business
     ORDER BY business_date DESC
     LIMIT 3
   `).all(businessDate, SOURCE, businessDate, SOURCE, businessDate, SOURCE, businessDate, SOURCE) as unknown as Array<{ business_date: string }>;
-  return rows.map((row) => row.business_date);
+  return rows.map((row) => row.business_date).filter((date) =>
+    !requiresSharedFinalProof(date) || sharedFinalState(database, date)?.verified === true);
 }
 
 function stockRows(database: DatabaseSync, businessDate: string, market: string, limit: number): StockRow[] {
@@ -225,6 +236,14 @@ function indexItem(row: IndexRow) {
 }
 
 function tossContext(database: DatabaseSync, businessDate: string, capture: CaptureState) {
+  if (requiresSharedFinalProof(businessDate) && capture?.verified !== true) {
+    return {
+      available: false, source: null, snapshot_date: null,
+      capture_status: capture?.status ?? "partial", missing_domains: ["source_validation"],
+      notice: "선택 날짜의 공용 종가 저장 원장과 실제 행을 확인하지 못했습니다. 후보 판단에 사용하지 않습니다.",
+      top_kospi_by_turnover: [], top_kosdaq_by_turnover: [], top_etfs_by_turnover: [], indices: [],
+    };
+  }
   const kospi = stockRows(database, businessDate, "KOSPI", 5);
   const kosdaq = stockRows(database, businessDate, "KOSDAQ", 5);
   const etfs = etfRows(database, businessDate, 5);
@@ -318,8 +337,8 @@ function investorFlowRows(database: DatabaseSync, businessDate: string): MarketF
   return rows;
 }
 
-function tossInvestorFlow(database: DatabaseSync, businessDate: string) {
-  const rows = investorFlowRows(database, businessDate);
+function tossInvestorFlow(database: DatabaseSync, businessDate: string, verified: boolean) {
+  const rows = requiresSharedFinalProof(businessDate) && !verified ? [] : investorFlowRows(database, businessDate);
   rows.sort((left, right) => {
     const leftMarket = marketLabel(left.market);
     const rightMarket = marketLabel(right.market);
@@ -363,11 +382,13 @@ function tossInvestorFlow(database: DatabaseSync, businessDate: string) {
 export function buildDailyTossContextFromDatabase(database: DatabaseSync, businessDate: string, snapshotDates?: string[]) {
   if (!isBusinessDate(businessDate)) throw new RangeError("Invalid daily Toss context date");
   const capture = captureState(database, businessDate);
-  const dates = snapshotDates ?? getRecentDailyTossSnapshotDates(database, businessDate);
+  const dates = (snapshotDates ?? getRecentDailyTossSnapshotDates(database, businessDate)).filter((date) =>
+    !requiresSharedFinalProof(date) || sharedFinalState(database, date)?.verified === true);
+  const verified = !requiresSharedFinalProof(businessDate) || capture?.verified === true;
   return {
     capture_state: capture,
     toss_context: tossContext(database, businessDate, capture),
     toss_recent_flow: tossRecentFlow(database, businessDate, dates),
-    toss_investor_flow: tossInvestorFlow(database, businessDate),
+    toss_investor_flow: tossInvestorFlow(database, businessDate, verified),
   };
 }

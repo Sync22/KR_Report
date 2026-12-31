@@ -14,6 +14,7 @@ import { buildDailySourceFreshnessFromDatabase } from "./daily-freshness.ts";
 import { buildNewsObservationSummaryFromDatabase } from "./daily-news-observation.ts";
 import { buildDailyTossContextFromDatabase, getRecentDailyTossSnapshotDates } from "./daily-toss-context.ts";
 import { withReadOnlyDatabase } from "./sqlite.ts";
+import { readObservedReportSummary } from "./observed-report-summary.ts";
 
 type DailySnapshotOptions = {
   now?: Date;
@@ -75,6 +76,7 @@ export function buildDailySnapshotFromDatabase(
     candidateStockCodes: priorityStockCodes,
     tossOpenApiReady,
     tossMarketReferenceDate,
+    now,
   });
   const toss = buildDailyTossContextFromDatabase(database, businessDate, tossSnapshotDates);
 
@@ -121,8 +123,9 @@ export function getDailySnapshot(businessDate: string): Record<string, unknown> 
     database.exec("BEGIN");
     try {
       const snapshot = buildDailySnapshotFromDatabase(database, businessDate);
+      const observed = readObservedReportSummary(database, businessDate);
       database.exec("COMMIT");
-      return snapshot;
+      return observed ? { ...snapshot, observed_report_summary: observed } : snapshot;
     } catch (error) {
       database.exec("ROLLBACK");
       throw error;

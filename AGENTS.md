@@ -236,3 +236,7 @@ Use Superpowers to improve task planning and execution discipline, not to reintr
 ### Domain docs
 
 도메인 용어와 설계 결정을 다룰 때 단일 컨텍스트 문서 구조를 따른다. [도메인 문서](docs/agents/domain.md)
+
+
+## Public source releases
+Use an isolated branch from a verified public base. Stage only reviewed source, synthetic tests and documentation. Never inherit private release history, credentials, local paths, owner/task records, approval pins or data. Runtime authority and production deployment remain explicit local decisions. See docs/codex/public-release-safety.md.

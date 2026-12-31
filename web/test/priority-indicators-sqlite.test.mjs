@@ -11,10 +11,12 @@ import { isMainTop2IndicatorsSnapshot } from "../src/domain/main-top2.ts";
 import { PriorityIndicatorsService } from "../src/server/priority-indicators.ts";
 import * as route from "../src/app/api/priority-indicators/route.ts";
 
+import {approvedTestClient} from "./approved-toss-fixture.mjs";
+
 const businessDate = "2026-07-10";
 const clientId = "private-client-id-sentinel";
-const clientSecret = "private-client-secret-sentinel";
-const accessToken = "private-access-token-sentinel";
+const clientSecret = "synthetic-fixture-client-secret";
+const accessToken = "synthetic-fixture-access-token";
 const fetchedAt = `${businessDate}T16:00:00+09:00`;
 
 function configured() {
@@ -100,7 +102,7 @@ function token() {
   return new Response(JSON.stringify({ access_token: accessToken, token_type: "Bearer", expires_in: 3600 }));
 }
 
-test("Next priority indicator DTO matches Python using only stored Top2 and read-only SQLite", async () => {
+test("Next priority indicator DTO matches Python using only stored Top2 and read-only SQLite", async (t) => {
   const projectRoot = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
   const tempRoot = mkdtempSync(join(tmpdir(), "stock-monitor-priority-indicators-"));
   const databasePath = join(tempRoot, "fixture.db");
@@ -138,7 +140,7 @@ test("Next priority indicator DTO matches Python using only stored Top2 and read
       } }));
     };
     const service = new PriorityIndicatorsService({
-      config: configured(), fetchImpl, now: () => new Date(fetchedAt),
+      config: configured(), fetchImpl, client: await approvedTestClient(t,configured(),fetchImpl,()=>Date.parse(fetchedAt)), now: () => new Date(fetchedAt),
     });
     const next = await service.getIndicators(businessDate);
     const afterRead = statSync(databasePath);
@@ -184,16 +186,15 @@ test("priority indicators route is GET-only and rejects malformed or arbitrary q
   assert.equal(route.OPTIONS().status, 405);
 });
 
-test("priority indicator transport timeout keeps the Python per-item timeout state", async () => {
+test("priority indicator transport timeout keeps the Python per-item timeout state", async (t) => {
+  const fetchImpl=async (input) => new URL(String(input)).pathname === "/oauth2/token" ? token() : Promise.reject(new DOMException("private timeout detail", "TimeoutError"));
   const service = new PriorityIndicatorsService({
     config: configured(),
     loadCandidates: () => [{
       code: "005930", name: "삼성전자", market: "KOSPI",
       marketSource: "selected_date_toss_market_reference", marketSourceDate: businessDate,
     }],
-    fetchImpl: async (input) => new URL(String(input)).pathname === "/oauth2/token"
-      ? token()
-      : Promise.reject(new DOMException("private timeout detail", "TimeoutError")),
+    fetchImpl,client:await approvedTestClient(t,configured(),fetchImpl,()=>Date.parse(fetchedAt)),
     now: () => new Date(fetchedAt),
   });
   const result = await service.getIndicators(businessDate);
@@ -201,10 +202,10 @@ test("priority indicator transport timeout keeps the Python per-item timeout sta
   assert.equal(result.payload.live_fetch, true);
   assert.equal(result.payload.items[0].available, false);
   assert.equal(result.payload.items[0].reason, "provider_timeout");
-  assert.doesNotMatch(JSON.stringify(result.payload), /private timeout detail|private-access-token-sentinel/);
+  assert.doesNotMatch(JSON.stringify(result.payload), /private timeout detail|synthetic-fixture-access-token/);
 });
 
-test("priority indicator history preserves fractional timezone cursors", async () => {
+test("priority indicator history preserves fractional timezone cursors", async (t) => {
   const code = "005930";
   const values = historyCandles(code);
   const cursors = [
@@ -212,13 +213,7 @@ test("priority indicator history preserves fractional timezone cursors", async (
     "2026-07-09T00:00:00.000122+09:00",
   ];
   const requestedCursors = [];
-  const service = new PriorityIndicatorsService({
-    config: configured(),
-    loadCandidates: () => [{
-      code, name: "삼성전자", market: "KOSPI",
-      marketSource: "selected_date_toss_market_reference", marketSourceDate: businessDate,
-    }],
-    fetchImpl: async (input) => {
+  const fetchImpl = async (input) => {
       const url = new URL(String(input));
       if (url.pathname === "/oauth2/token") return token();
       requestedCursors.push(url.searchParams.get("before"));
@@ -227,7 +222,14 @@ test("priority indicator history preserves fractional timezone cursors", async (
         candles: pageIndex === 0 ? values.slice(0, 200) : pageIndex === 1 ? values.slice(200) : [],
         nextBefore: cursors[pageIndex] ?? null,
       } }));
-    },
+    };
+  const service = new PriorityIndicatorsService({
+    config: configured(),
+    loadCandidates: () => [{
+      code, name: "삼성전자", market: "KOSPI",
+      marketSource: "selected_date_toss_market_reference", marketSourceDate: businessDate,
+    }],
+    fetchImpl,client:await approvedTestClient(t,configured(),fetchImpl,()=>Date.parse(fetchedAt)),
     now: () => new Date(fetchedAt),
   });
 

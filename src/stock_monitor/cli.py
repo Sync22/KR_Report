@@ -18,6 +18,7 @@ import os
 import re
 import secrets
 import shutil
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -63,21 +64,17 @@ from stock_monitor.fetch.naver_research import (
     parse_reports_from_inspection_fixture_payload,
 )
 from stock_monitor.fetch.krx_api import (
+    KRX_OPENAPI_RETIRED,
     build_krx_data_market_result_from_payload,
     fetch_krx_data_market_endpoint,
-    fetch_krx_endpoint,
     KrxDataMarketAuthError,
-    parse_etf_daily,
     parse_investor_net_buy_top_daily,
-    parse_krx_stock_metadata,
     parse_market_investor_flow_daily,
-    parse_market_index_daily,
     parse_stock_investor_flow_daily,
-    parse_stock_market_daily,
     resolve_krx_data_market_endpoint,
     resolve_krx_endpoints,
 )
-from stock_monitor.fetch.krx_kind import KrxKindMarketAction, fetch_krx_kind_market_actions
+from stock_monitor.fetch.krx_kind import KrxKindMarketAction, fetch_krx_kind_market_actions_with_receipt
 from stock_monitor.fetch.naver_stock_quote import (
     NaverMarketTopStock,
     StockQuoteSnapshot,
@@ -167,6 +164,7 @@ from stock_monitor.notify.formatter import (
     format_stock_research_lookup_message,
 )
 from stock_monitor.notify.telegram import (
+    TelegramRequestError,
     download_telegram_file,
     get_telegram_file_path,
     get_telegram_updates,
@@ -200,6 +198,7 @@ SCHEDULED_TOSS_PRIORITY_BASELINE_EARLIEST_TIME = datetime_time(hour=20, minute=5
 SCHEDULED_TOSS_PRIORITY_BASELINE_LATEST_TIME = datetime_time(hour=20, minute=20)
 SCHEDULED_TOSS_MARKET_CONTEXT_EARLIEST_TIME = datetime_time(hour=20, minute=5)
 SCHEDULED_TOSS_MARKET_CONTEXT_LATEST_TIME = datetime_time(hour=20, minute=20)
+SHARED_FINAL_PROOF_START = date(2026, 12, 23)
 SCHEDULED_KRX_KIND_MARKET_ACTION_EARLIEST_TIME = datetime_time(hour=9, minute=0)
 SCHEDULED_KRX_KIND_MARKET_ACTION_LATEST_TIME = datetime_time(hour=15, minute=30)
 SCHEDULED_MARKET_BRIEFING_SLOT_TIMES = {
@@ -422,7 +421,6 @@ KRX_DAILY_BACKFILL_MIN_ROWS = {
 KRX_BACKFILL_DEFAULT_MAX_DATES = 5
 KRX_BACKFILL_SAFE_MAX_DATES = 5
 KRX_BACKFILL_DEFAULT_SLEEP_SECONDS = 3.0
-KRX_OPENAPI_DAILY_PUBLICATION_TIME = datetime_time(hour=8, minute=0)
 KRX_FLOW_VALUE_TYPES = {"volume": "1", "amount": "2"}
 KRX_FLOW_SIDES = {"sell": "1", "buy": "2", "net-buy": "3"}
 SCHEDULED_KRX_MENTIONED_FLOW_EARLIEST_TIME = datetime_time(hour=15, minute=30)
@@ -2220,6 +2218,10 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+
+    if args.command == "scheduled-market-briefing-slot" and not args.dry_run and socket.gethostname().upper() != "UNCONFIGURED_OPERATOR":
+        print("Live scheduled market briefings require MING.", file=sys.stderr)
+        return 4
 
     if args.command == "news-intelligence-preview":
         return _run_news_intelligence_preview(args)
@@ -4458,6 +4460,12 @@ def _run_news_intelligence_briefing_collect(
             "matched_count": preview.matched_count,
             "effective_source_count": source_coverage["effective_source_count"],
             "empty_source_lanes": source_coverage["empty_source_lanes"],
+            "source_checks": [
+                {"source": source.source.value, "target_date": source.target_date.isoformat(),
+                 "fetched": source.fetched, "error": source.fetch_error is not None,
+                 "parsed_count": source.parsed_count}
+                for source in preview.sources
+            ],
             "operator_decision_notes": operator_decision_notes,
             "saved": saved,
             "saved_run_id": save_result.get("saved_run_id"),
@@ -5505,10 +5513,11 @@ def _run_news_intelligence_preview(args: argparse.Namespace) -> int:
             "source_coverage": source_coverage,
         }
     )
-    if preview.parsed_count == 0:
+    if preview.parsed_count == 0 and not args.save_observation:
         payload["error"] = "no Naver news articles parsed"
         print(json.dumps(payload, ensure_ascii=False, indent=2))
         return 1
+    source_receipt_status = "not_saved"
     if args.save_observation:
         analyzed_matches = [
             (match, _apply_match_quality_guard(analyze_news_article(_news_article_with_match_quality(match))))
@@ -5524,8 +5533,15 @@ def _run_news_intelligence_preview(args: argparse.Namespace) -> int:
             run_warnings=warnings,
         )
         payload.update(save_result)
+        source_receipt_status = str(save_result.get("source_receipt_status") or "failed")
+        if preview.parsed_count == 0:
+            payload["empty_collection_state"] = (
+                "confirmed_empty" if source_receipt_status == "complete" else "unverified_empty"
+            )
+        if source_receipt_status != "complete":
+            payload["error"] = "news source collection or private response archive is incomplete"
     print(json.dumps(payload, ensure_ascii=False, indent=2))
-    return 0
+    return 0 if not args.save_observation or source_receipt_status == "complete" else 1
 
 
 def _save_news_intelligence_observation(
@@ -5560,7 +5576,22 @@ def _save_news_intelligence_observation(
         target_date=target_date,
         krx_reference_date=context["krx_reference_date"],
     )
-    warnings_for_run = [*run_warnings]
+    from stock_monitor.news.source_archive import store_news_source_archive
+    db_parent = Path(db_path).resolve().parent
+    private_data_root = db_parent if db_parent.name.lower() == "data" else db_parent / "data"
+    archive_root = private_data_root / "private" / "news-source-receipts"
+    archive = store_news_source_archive(
+        archive_root,
+        run_id=hashlib.sha256(run_id.encode("utf-8")).hexdigest(),
+        target_date=target_date,
+        sources=tuple(getattr(preview, "sources", ())),
+        allowed_root=db_parent,
+    )
+    source_receipt_warning = _news_source_receipt_warning(preview, target_date, archive=archive)
+    source_receipt_status = json.loads(source_receipt_warning.removeprefix("source_receipt_v1:"))["status"]
+    warnings_for_run = [*run_warnings, source_receipt_warning]
+    if archive.status not in {"stored", "reused", "no_content"}:
+        warnings_for_run.append(f"source_archive_v1:status={archive.status};failure_code={archive.failure_code or 'unknown'}")
     krx_warning = _news_intelligence_krx_reference_warning(krx_reference_freshness)
     if krx_warning:
         warnings_for_run.append(krx_warning)
@@ -5602,8 +5633,65 @@ def _save_news_intelligence_observation(
         "saved_db_path": str(db_path),
         "saved_evidence_count": len(evidence_rows),
         "krx_reference_freshness": krx_reference_freshness,
+        "source_archive_status": archive.status,
+        "source_archive_sha256": archive.sha256,
+        "source_archive_file": archive.relative_file,
+        "source_archive_count": len(archive.archived_lanes),
+        "source_receipt_status": source_receipt_status,
         "warnings": warnings_for_run,
     }
+
+
+def _news_source_receipt_warning(preview: object, target_date: date, *, archive: object | None = None) -> str:
+    sources: list[dict[str, object]] = []
+    archived_lanes = set(getattr(archive, "archived_lanes", ()) or ())
+    for source in getattr(preview, "sources", ()):
+        source_value = getattr(getattr(source, "source", None), "value", None)
+        lane = str(source_value or "unknown")
+        if re.fullmatch(r"[a-z0-9_]{1,40}", lane) is None:
+            lane = "unknown"
+        digest = getattr(source, "response_sha256", None)
+        digest = str(digest).lower() if isinstance(digest, str) else None
+        if digest is not None and re.fullmatch(r"[a-f0-9]{64}", digest) is None:
+            digest = None
+        error_stage = getattr(source, "error_stage", None)
+        if error_stage is None and getattr(source, "fetch_error", None):
+            error_stage = "unknown_error"
+        parse_state = str(getattr(source, "parse_state", "unverified_empty") or "unverified_empty")
+        sources.append({
+            "lane": lane,
+            "fetched": bool(getattr(source, "fetched", False)),
+            "error_stage": str(error_stage) if error_stage else None,
+            "parse_state": parse_state,
+            "response_sha256": digest,
+            "parsed_count": max(0, int(getattr(source, "parsed_count", 0) or 0)),
+            "matched_count": max(0, int(getattr(source, "matched_count", 0) or 0)),
+            "body_archived": lane in archived_lanes,
+        })
+    fetched_count = sum(1 for source in sources if source["fetched"] is True)
+    archived_count = sum(1 for source in sources if source["body_archived"] is True)
+    archive_status = str(getattr(archive, "status", "missing"))
+    archive_complete = archive_status in {"stored", "reused"} and archived_count == fetched_count
+    complete = bool(sources) and archive_complete and all(
+        source["fetched"] is True and source["error_stage"] is None
+        and source["parse_state"] in {"parsed", "confirmed_empty"}
+        and isinstance(source["response_sha256"], str) and source["body_archived"] is True
+        for source in sources
+    )
+    status = "complete" if complete else ("partial" if fetched_count or archive_status == "partial" else "failed")
+    receipt = {
+        "schema": 1,
+        "target_date": target_date.isoformat(),
+        "expected_source_count": len(sources),
+        "fetched_source_count": fetched_count,
+        "archived_source_count": archived_count,
+        "raw_archive_status": archive_status,
+        "raw_archive_sha256": getattr(archive, "sha256", None),
+        "raw_archive_file": getattr(archive, "relative_file", None),
+        "status": status,
+        "sources": sources,
+    }
+    return "source_receipt_v1:" + json.dumps(receipt, ensure_ascii=True, separators=(",", ":"))
 
 
 def _run_news_intelligence_observations(args: argparse.Namespace) -> int:
@@ -7270,15 +7358,13 @@ def _mini_pc_preflight_web_view_asset_status(config: RuntimeConfig) -> dict[str,
 def _mini_pc_preflight_environment_status(config: RuntimeConfig) -> dict[str, object]:
     dotenv_path = config.root_dir / ".env"
     telegram_configured = bool(config.telegram_bot_token and config.telegram_chat_id)
-    krx_open_api_configured = bool(config.krx_auth_key)
+    krx_open_api_configured = False
     krx_data_market_login_configured = bool(
         config.krx_data_market_login_id and config.krx_data_market_login_password
     )
     missing: list[str] = []
     if not telegram_configured:
         missing.append("telegram")
-    if not krx_open_api_configured:
-        missing.append("krx_open_api")
     if not krx_data_market_login_configured:
         missing.append("krx_data_market_login")
     ready = not missing
@@ -7289,6 +7375,7 @@ def _mini_pc_preflight_environment_status(config: RuntimeConfig) -> dict[str, ob
         "dotenv_path": str(dotenv_path),
         "telegram_configured": telegram_configured,
         "krx_open_api_configured": krx_open_api_configured,
+        "krx_open_api_status": KRX_OPENAPI_RETIRED,
         "krx_data_market_login_configured": krx_data_market_login_configured,
         "missing": missing,
         "detail": detail,
@@ -8131,6 +8218,8 @@ def _run_toss_priority_baseline_collect(
     if not live:
         _print_toss_priority_baseline_collect_payload(plan, as_json=as_json)
         return 0
+    if socket.gethostname().split(".", 1)[0].upper() == "UNCONFIGURED_OPERATOR":
+        raise RuntimeError("MING close baselines belong to the shared Next owner.")
     if scheduled:
         current = datetime.now(ZoneInfo(config.timezone))
         skip_reason = _scheduled_skip_reason(config, business_date, repository)
@@ -8407,26 +8496,8 @@ def _run_toss_market_context_capture(
     if not live:
         _print_toss_market_context_capture_payload(plan, as_json=as_json)
         return 0
-
-    def response_receipt(value: object, fallback: datetime) -> datetime:
-        validated = _toss_source_timestamp(value)
-        if validated is None:
-            return fallback
-        try:
-            parsed = datetime.fromisoformat(validated.replace("Z", "+00:00"))
-        except ValueError:
-            return fallback
-        return parsed if parsed.tzinfo is not None and parsed.utcoffset() is not None else fallback
-
-    def field_receipt(value: int | None, received_at: datetime, observed_at: str | None) -> dict[str, object] | None:
-        if value is None:
-            return None
-        return {
-            "value": value,
-            "source": "toss_openapi",
-            "received_at": received_at.isoformat(),
-            "source_observed_at": observed_at,
-        }
+    if socket.gethostname().split(".", 1)[0].upper() == "UNCONFIGURED_OPERATOR":
+        raise RuntimeError("MING final close capture belongs to the shared Next owner.")
 
     if scheduled:
         current = datetime.now(ZoneInfo(config.timezone))
@@ -8491,6 +8562,50 @@ def _run_toss_market_context_capture(
             )
         provider = TossPriorityQuoteProvider(config=toss_config)
 
+    payload = _persist_toss_market_context(
+        config, repository, business_date, provider, plan, scheduled=scheduled,
+        candidate_capture_token=candidate_capture_token,
+    )
+    if scheduled:
+        payload["after_close_news"] = _collect_after_close_top2_news(
+            config, repository, business_date=business_date,
+            incomplete_codes=set(payload["candidate_missing_codes"]),
+        )
+    _print_toss_market_context_capture_payload(payload, as_json=as_json)
+    return 0
+
+
+def _persist_toss_market_context(
+    config: RuntimeConfig,
+    repository: StockMonitorRepository,
+    business_date: date,
+    provider,
+    plan: dict,
+    *,
+    scheduled: bool,
+    candidate_capture_token: str | None = None,
+    shared_final: bool = False,
+) -> dict:
+    def response_receipt(value: object, fallback: datetime) -> datetime:
+        validated = _toss_source_timestamp(value)
+        if validated is None:
+            return fallback
+        try:
+            parsed = datetime.fromisoformat(validated.replace("Z", "+00:00"))
+        except ValueError:
+            return fallback
+        return parsed if parsed.tzinfo is not None and parsed.utcoffset() is not None else fallback
+
+    def field_receipt(value: int | None, received_at: datetime, observed_at: str | None) -> dict[str, object] | None:
+        if value is None:
+            return None
+        return {
+            "value": value,
+            "source": "toss_openapi",
+            "received_at": received_at.isoformat(),
+            "source_observed_at": observed_at,
+        }
+
     candidate_summaries = repository.list_daily_summaries(business_date)
     candidate_symbols = tuple(
         stock_code
@@ -8517,6 +8632,7 @@ def _run_toss_market_context_capture(
         market_context_receipts.get("ranking_received_at"), market_received_at,
     )
     ranked_source_observed_at = _toss_source_timestamp(market_context.get("ranked_at"))
+    received_times = provider.received_times if shared_final else {}
     stock_universe_error: str | None = None
     try:
         stock_universe_payload = provider.get_stock_universe()
@@ -8572,7 +8688,7 @@ def _run_toss_market_context_capture(
                 security_type=security_type,
                 is_common_share=is_common_share,
                 isin_code=isin_code,
-                fetched_at=universe_checked_at,
+                fetched_at=response_receipt(received_times.get(f"universe:{market}"), universe_checked_at),
                 source="toss_openapi",
             )
         )
@@ -8583,6 +8699,10 @@ def _run_toss_market_context_capture(
         and universe_items_valid
     )
     stock_universe_saved_count = 0
+    if shared_final and stock_universe_complete:
+        from stock_monitor.toss_final_close import check_listing_coverage
+
+        stock_universe_complete = check_listing_coverage(repository, universe_cache_rows, provider.issues)
     if stock_universe_complete:
         stock_universe_saved_count = repository.upsert_toss_stock_universe_cache(universe_cache_rows)
         if stock_universe_saved_count != len(universe_cache_rows):
@@ -8600,7 +8720,7 @@ def _run_toss_market_context_capture(
         if not isinstance(item, dict):
             continue
         stock_code = str(item.get("symbol") or "").strip()
-        if not re.fullmatch(r"\d{6}", stock_code):
+        if not re.fullmatch(r"[0-9A-Z]{6}" if shared_final else r"\d{6}", stock_code):
             continue
         rank = _safe_optional_int(item.get("rank")) or position
         if rank < 1 or rank > 20:
@@ -8728,7 +8848,8 @@ def _run_toss_market_context_capture(
             change_percent = None
         index_rows.append(
             MarketIndexDailySnapshot(
-                business_date, symbol, "toss", "코스피" if symbol == "KOSPI" else "코스닥", checked_at,
+                business_date, symbol, "toss", "코스피" if symbol == "KOSPI" else "코스닥",
+                response_receipt(received_times.get("indices"), checked_at),
                 source="toss_openapi", close_index=close_index, change_percent=change_percent,
             )
         )
@@ -8749,7 +8870,7 @@ def _run_toss_market_context_capture(
             sell_amount = _safe_optional_int(item.get("sellAmount"))
             market_flow_rows.append(
                 MarketInvestorFlowDaily(
-                    business_date, str(market), label, market_received_at,
+                    business_date, str(market), label, response_receipt(received_times.get(f"flow:{market}"), market_received_at),
                     buy_amount=buy_amount, sell_amount=sell_amount,
                     net_buy_amount=(buy_amount - sell_amount) if buy_amount is not None and sell_amount is not None else None,
                     amount_unit="원", source="toss_openapi",
@@ -8790,7 +8911,8 @@ def _run_toss_market_context_capture(
             stock_code = str(item.get("symbol") or "").strip()
             if stock_code not in requested_symbols or stock_code not in candidate_symbols:
                 continue
-            quote_rows_with_receipts.append((item, quote_received_at, _toss_source_timestamp(item.get("timestamp"))))
+            price_receipt = response_receipt(received_times.get(f"price:{stock_code}"), quote_received_at)
+            quote_rows_with_receipts.append((item, price_receipt, _toss_source_timestamp(item.get("timestamp"))))
         investor_trading = quote_payload.get("investor_trading")
         flow_items = investor_trading.get("items", []) if isinstance(investor_trading, dict) else []
         for item in flow_items:
@@ -8931,6 +9053,9 @@ def _run_toss_market_context_capture(
         if {"외국인", "기관"} <= labels
     }
     candidate_missing_codes = sorted(set(candidate_symbols) - (baseline_codes & flow_codes))
+    candidate_complete = not candidate_missing_codes and (
+        not shared_final or bool(candidate_symbols) and len(candidate_symbols) == len(candidate_summaries)
+    )
     top20_ranks = {row.rank for row in snapshots}
     top20_unique_symbols = {row.stock_code for row in snapshots}
     top20_complete = (
@@ -8962,10 +9087,12 @@ def _run_toss_market_context_capture(
         missing_domains.append("market_indices")
     if missing_market_flow_groups:
         missing_domains.append("market_flow")
-    if candidate_missing_codes:
+    if not candidate_complete:
         missing_domains.append("candidate_close_reassessment")
     if not stock_universe_complete:
         missing_domains.append("stock_universe")
+    if shared_final and provider.issues:
+        missing_domains.append("source_validation")
     coverage = {
         "top20": {
             "expected": 20,
@@ -8997,7 +9124,7 @@ def _run_toss_market_context_capture(
             "expected": len(candidate_symbols),
             "saved": len(candidate_symbols) - len(candidate_missing_codes),
             "missing_symbols": candidate_missing_codes,
-            "complete": not candidate_missing_codes,
+            "complete": candidate_complete,
         },
         "stock_universe": {
             "expected_markets": list(TOSS_KR_STOCK_UNIVERSE_MARKETS),
@@ -9019,7 +9146,7 @@ def _run_toss_market_context_capture(
         "missing_domains": missing_domains,
     }
     has_any_data = bool(
-        snapshots or stock_rows or etf_rows or index_rows or market_flow_rows or universe_cache_rows
+        snapshots or stock_rows or etf_rows or index_rows or market_flow_rows or stock_universe_saved_count
         or baseline_rows or priority_flow_rows
     )
     capture_status = (
@@ -9049,9 +9176,35 @@ def _run_toss_market_context_capture(
         "stock_universe_status": "completed" if stock_universe_complete else "partial",
         "capture_status": capture_status,
         "coverage": coverage,
-        "observed_at": observed_at.isoformat(),
+        "observed_at": None if shared_final and not snapshots else observed_at.isoformat(),
         "rate_limit": market_context.get("rate_limit"),
     }
+    source_detail = ""
+    if shared_final:
+        # These are the validated inputs to each repository writer, independent of SQL readback.
+        repository.capture_metadata = metadata_rows
+        repository.planned_rows = {
+            "toss_market_context_snapshots": snapshots,
+            "stock_market_daily": [*stock_rows, *candidate_stock_rows],
+            "etf_daily_snapshots": etf_rows,
+            "market_index_daily": index_rows,
+            "market_investor_flow_daily": market_flow_rows,
+            "toss_priority_quote_baselines": baseline_rows,
+            "stock_investor_flow_daily": priority_flow_rows,
+            "toss_stock_universe_cache": universe_cache_rows,
+        }
+        coverage["complete"] = capture_status == "completed"
+        coverage["source_issues"] = provider.issues
+        coverage["candidate_close_reassessment"]["missing_prices"] = sorted(set(candidate_symbols) - baseline_codes)
+        coverage["candidate_close_reassessment"]["missing_flows"] = sorted(set(candidate_symbols) - flow_codes)
+        source_detail = (
+            "; owner=shared_next; scope=toss_kr_top20_and_daily_candidates"
+            f"; formal_proof={int(capture_status == 'completed')}"
+            f"; roster_sha256={plan['roster_sha256']}; packet_sha256={plan['packet_sha256']}"
+            f"; source_times={json.dumps(provider.source_times, separators=(',', ':'))}"
+            f"; candle_receipt_times={json.dumps({k: v for k, v in provider.received_times.items() if k in ('candles:KOSPI', 'candles:KOSDAQ')}, separators=(',', ':'))}"
+            f"; source_issues={json.dumps(provider.issues, separators=(',', ':'))}"
+        )
     repository.record_operation_event(
         _operation_event(
             config,
@@ -9067,17 +9220,12 @@ def _run_toss_market_context_capture(
                 f"missing_domains={','.join(missing_domains) or '-'}; "
                 f"stock_universe_diagnostics={json.dumps(universe_diagnostics, separators=(',', ':'))}; "
                 f"candidate_field_receipts={json.dumps(candidate_field_receipts, separators=(',', ':'))}"
+                + source_detail
                 + (f"; candidate_capture_token={candidate_capture_token}" if candidate_capture_token else "")
             ),
         )
     )
-    if scheduled:
-        payload["after_close_news"] = _collect_after_close_top2_news(
-            config, repository, business_date=business_date,
-            incomplete_codes=set(candidate_missing_codes),
-        )
-    _print_toss_market_context_capture_payload(payload, as_json=as_json)
-    return 0
+    return payload
 
 
 def _collect_after_close_top2_news(
@@ -11035,6 +11183,182 @@ def _is_scheduled_intraday_briefing_time(scheduled_run_at: datetime) -> bool:
     return scheduled_time.minute == 30 and 8 <= scheduled_time.hour <= 15
 
 
+def _report_source_incomplete(inspection: object) -> bool:
+    source_mode = str(getattr(inspection, "source_mode", "unknown") or "unknown")
+    return (
+        bool(getattr(inspection, "api_response_unverified", False))
+        or bool(getattr(inspection, "api_limit_reached", False))
+        or int(getattr(inspection, "api_item_parse_error_count", 0) or 0) > 0
+        or int(getattr(inspection, "candidate_row_parse_error_count", 0) or 0) > 0
+        or source_mode in {
+            "unknown", "naver_api_partial", "naver_api_limited", "api_unverified",
+            "naver_dom_fallback", "naver_dom_unparsed",
+        }
+    )
+
+
+def _report_source_bounded_verified(inspection: object) -> bool:
+    return (
+        str(getattr(inspection, "source_mode", "") or "") == "naver_api_limited"
+        and bool(getattr(inspection, "api_limit_reached", False))
+        and not bool(getattr(inspection, "api_response_unverified", False))
+        and int(getattr(inspection, "api_item_parse_error_count", 0) or 0) == 0
+        and int(getattr(inspection, "candidate_row_parse_error_count", 0) or 0) == 0
+    )
+
+
+def _report_date_window_observation(
+    reports: list[Report], inspection: object, *, target_date: date,
+    requested_limit: int, timezone: str,
+) -> dict[str, object]:
+    """Date-bounded observable evidence; never a source-wide completeness or trade proof."""
+    out: dict[str, object] = {
+        "state": "DATE_WINDOW_INCOMPLETE", "target_date": target_date.isoformat(),
+        "authoritative_complete": False, "formal_top2_eligible": False,
+        "canonical_summary_eligible": False, "alerts_eligible": False,
+        "historical_has_next": bool(getattr(inspection, "api_limit_reached", False)),
+    }
+    def incomplete(reason: str) -> dict[str, object]:
+        out["reason"] = reason
+        return out
+    if not _report_source_bounded_verified(inspection):
+        return incomplete("UNVERIFIED_OR_UNBOUNDED_SOURCE")
+    raw = list(getattr(inspection, "api_items", ()))
+    if requested_limit <= 0 or len(raw) != requested_limit or len(reports) != len(raw) or not getattr(inspection, "api_pages_fetched", 0):
+        return incomplete("RAW_PARSED_LIMIT_MISMATCH")
+    ids: list[str] = []
+    dates: list[date] = []
+    parsed_ids: set[str] = set()
+    try:
+        for row, report in zip(raw, reports):
+            if not isinstance(row, dict):
+                return incomplete("RAW_ITEM_SHAPE")
+            d = row.get("writeDate")
+            if not isinstance(d, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", d):
+                return incomplete("RAW_DATE_UNKNOWN")
+            raw_date = date.fromisoformat(d)
+            raw_id = str(row.get("researchId") or row.get("nid") or "")
+            if not re.fullmatch(r"\d+", raw_id) or (row.get("researchId") and row.get("nid") and str(row["researchId"]) != str(row["nid"])):
+                return incomplete("RAW_ID_UNKNOWN_OR_CONFLICT")
+            if str(report.source_id or "") != raw_id or report.published_at.astimezone(ZoneInfo(timezone)).date() != raw_date:
+                return incomplete("RAW_PARSED_ID_DATE_MISMATCH")
+            if raw_date == target_date and report.business_date != target_date:
+                return incomplete("TARGET_BUSINESS_DATE_MISMATCH")
+            if raw_id in parsed_ids:
+                return incomplete("DUPLICATE_RAW_ID")
+            parsed_ids.add(raw_id); ids.append(raw_id); dates.append(raw_date)
+    except (TypeError, ValueError, AttributeError, OverflowError):
+        return incomplete("RAW_DATE_INVALID")
+    if dates[0] != target_date or any(a < b for a, b in zip(dates, dates[1:])) or any(d > target_date for d in dates):
+        return incomplete("DATE_ORDER_OR_HEAD_MISMATCH")
+    if dates[-1] >= target_date:
+        return incomplete("NO_EARLIER_DATE_BOUNDARY")
+    target_ids = {i for i, d in zip(ids, dates) if d == target_date}
+    raw_by_id = dict(zip(ids, dates))
+    dom_ids: set[str] = set()
+    dom_target_ids: set[str] = set()
+    for row in getattr(inspection, "candidate_rows", ()):
+        href = getattr(row, "href", None)
+        if not href:
+            continue  # nested text-only rows do not claim a report identity
+        m = re.fullmatch(r"https://stock\.naver\.com/research/company/(\d+)", str(href))
+        dm = re.search(r"\b(\d{4})\.\s*(\d{1,2})\.\s*(\d{1,2})\.", str(getattr(row, "text", "")))
+        if not m or not dm:
+            return incomplete("DOM_ID_DATE_UNKNOWN")
+        try:
+            dom_date = date(*map(int, dm.groups()))
+        except ValueError:
+            return incomplete("DOM_DATE_INVALID")
+        ident = m.group(1)
+        if raw_by_id.get(ident) != dom_date:
+            return incomplete("DOM_API_ID_DATE_CONTRADICTION")
+        dom_ids.add(ident)
+        if dom_date == target_date:
+            dom_target_ids.add(ident)
+    if not dom_target_ids:
+        return incomplete("NO_DOM_TARGET_CORROBORATION")
+    target_reports = [r for r in reports if r.business_date == target_date and str(r.source_id) in target_ids]
+    summaries = build_daily_summaries(target_reports, timezone=timezone)
+    observed_rows = [{
+        "business_date": row.business_date.isoformat(), "stock_code": row.stock_code,
+        "stock_name": row.stock_name, "mention_count": row.mention_count,
+        "broker_display": row.broker_display, "target_price_min": row.target_price_min,
+        "target_price_max": row.target_price_max, "dominant_opinion": row.dominant_opinion,
+    } for row in summaries]
+    observed_rows.sort(key=lambda r:(str(r["stock_code"] or ""), str(r["stock_name"])))
+    evidence = {"target_ids":sorted(target_ids), "dom_target_ids":sorted(dom_target_ids),
+        "first_raw_date":dates[0].isoformat(), "last_raw_date":dates[-1].isoformat(),
+        "raw_ids_dates":[[i,d.isoformat()] for i,d in zip(ids,dates)]}
+    # A date-bounded response establishes a current snapshot, not historical
+    # completeness. Partial DOM must corroborate the exact newest API prefix.
+    prefix_verified = (
+        len(dom_target_ids) >= 15 and len(dom_target_ids) < len(target_ids)
+        and dom_ids == dom_target_ids
+        and dom_target_ids == set(ids[:len(dom_target_ids)])
+    )
+    current_date_source_eligible = dom_target_ids == target_ids or prefix_verified
+    out.update({
+        "current_date_source_eligible": current_date_source_eligible,
+        "current_date_scope": "AS_OF_CAPTURE_ONLY",
+        "dom_prefix_verified": prefix_verified,
+        "state": "DATE_WINDOW_VISIBLE_VERIFIED" if dom_target_ids == target_ids else "DATE_BOUNDARY_OBSERVED_DOM_PARTIAL",
+        "reason": "DATE_BOUNDARY_AND_VISIBLE_DOM_CORROBORATION" if dom_target_ids == target_ids else "DATE_BOUNDARY_DOM_SUBSET_ONLY",
+        "target_report_count": len(target_reports), "raw_count":len(raw), "dom_report_count":len(dom_ids),
+        "dom_target_count":len(dom_target_ids), "earlier_tail_date":dates[-1].isoformat(),
+        "evidence":evidence, "observed_summary_rows":observed_rows,
+        "observed_summary_sha256":hashlib.sha256(json.dumps(observed_rows,ensure_ascii=False,sort_keys=True,separators=(",",":")).encode("utf8")).hexdigest(),
+    })
+    return out
+
+
+def _collect_independent_report_partial_news(
+    config: RuntimeConfig, repository: StockMonitorRepository, *,
+    scheduled_run_at: datetime, report_reason: str,
+) -> None:
+    """Recover the existing bounded news transport, without certifying report completeness/top ranking."""
+    today = scheduled_run_at.date()
+    targets: list[dict[str, object]] = []
+    detail = f"report_scope=INCOMPLETE; news_scope=SAME_DAY_OBSERVATION_ONLY; top2_search=0; report_reason={report_reason}; "
+    try:
+        # Existing helper uses same-day saved summaries, or derives transient summaries from
+        # same-day stored validated reports if none exist. It never changes canonical summaries.
+        summaries = _news_intelligence_briefing_target_summaries(
+            repository, target_date=today, limit=10, stock_codes=(),
+        )
+        for summary in summaries:
+            code = str(summary.stock_code or "").strip().upper()
+            if summary.business_date != today or not re.fullmatch(r"[0-9A-Z]{6}", code):
+                continue
+            if code in {str(t["stock_code"]) for t in targets}:
+                continue
+            targets.append({"stock_code": code, "stock_name": summary.stock_name})
+            if len(targets) == 2:
+                break
+        if not targets:
+            _record_scheduled_poll_news_event(config, repository, scheduled_run_at=scheduled_run_at, business_date=today,
+                targets=targets, status="skipped", detail=detail+"NO_VERIFIED_SAME_DAY_TARGETS")
+            return
+        args = argparse.Namespace(date=today, limit=len(targets),
+            stock_code=[str(t["stock_code"]) for t in targets], search_stock_codes=[],
+            scrapling_exe=_resolve_web_view_scrapling_exe(config), db_path=config.db_path,
+            save_observation=True, confirm_save=True, format="json")
+        stdout = io.StringIO()
+        with redirect_stdout(stdout):
+            status = _run_news_intelligence_briefing_collect(args)
+        payload = json.loads(stdout.getvalue())
+        report_status = "success" if status == 0 and not payload.get("error") else "failed"
+        _record_scheduled_poll_news_event(config, repository, scheduled_run_at=scheduled_run_at, business_date=today,
+            targets=targets, status=report_status, detail=detail+f"saved_observations={int(payload.get('saved_observation_count') or 0)}; saved_evidence={int(payload.get('saved_evidence_count') or 0)}")
+    except Exception as exc:
+        # Preserve the original report outcome; no second transport attempt in this slot.
+        try:
+            _record_scheduled_poll_news_event(config, repository, scheduled_run_at=scheduled_run_at, business_date=today,
+                targets=targets, status="failed", detail=detail+f"news_error_type={type(exc).__name__}; no_replay=1")
+        except Exception as record_exc:
+            print(f"Independent news receipt recording failed: {type(record_exc).__name__}", file=sys.stderr)
+        print(f"Independent news observation failed: {type(exc).__name__}", file=sys.stderr)
+
+
 def _run_manual_poll(
     config: RuntimeConfig,
     repository: StockMonitorRepository,
@@ -11048,9 +11372,19 @@ def _run_manual_poll(
     scheduled_run_at: datetime | None = None,
     candidate_capture_token: str | None = None,
 ) -> int:
-    reports, inspection = fetch_reports(config, limit=limit, headless=headless)
+    def observe_partial_news(reason: str) -> None:
+        if collect_top_candidate_news and scheduled_run_at is not None and not dry_run and not inspect_only:
+            _collect_independent_report_partial_news(config, repository, scheduled_run_at=scheduled_run_at, report_reason=reason)
+
+    try:
+        reports, inspection = fetch_reports(config, limit=limit, headless=headless)
+    except Exception:
+        observe_partial_news("REPORT_FETCH_EXCEPTION")
+        raise
     api_empty_response_confirmed = bool(getattr(inspection, "api_empty_response_confirmed", False))
     api_response_unverified = bool(getattr(inspection, "api_response_unverified", False))
+    source_mode = str(getattr(inspection, "source_mode", "unknown") or "unknown")
+    source_incomplete = _report_source_incomplete(inspection)
     print(f"API pages fetched: {inspection.api_pages_fetched}")
     print(f"API items discovered: {len(inspection.api_items)}")
     print(f"Fetched candidate rows: {len(inspection.candidate_rows)}")
@@ -11060,7 +11394,7 @@ def _run_manual_poll(
             print(json.dumps({"selector": row.selector, "text": row.text}, ensure_ascii=False))
         return 0
 
-    if not reports and candidate_capture_token and scheduled_run_at is not None and not dry_run and (
+    if not reports and scheduled_run_at is not None and not dry_run and (
         api_empty_response_confirmed
         and not api_response_unverified
         and not inspection.api_items
@@ -11075,27 +11409,58 @@ def _run_manual_poll(
             config,
             component="poll",
             event_type="manual-poll",
-            status="success",
+            status="success" if empty_population_confirmed else "partial",
             business_date=business_date,
             detail=(
                 "attempted=0; inserted=0; api_item_parse_errors=0; intraday_batches=0; "
-                f"scheduled_run_at={scheduled_run_at.isoformat()}; candidate_capture_token={candidate_capture_token}; "
-                "api_raw_item_count=0; api_empty_response_confirmed=1; api_response_unverified=0; candidate_rows_count=0; "
+                f"scheduled_run_at={scheduled_run_at.isoformat()}; "
+                + (f"candidate_capture_token={candidate_capture_token}; " if candidate_capture_token else "")
+                + "api_raw_item_count=0; api_empty_response_confirmed=1; api_response_unverified=0; candidate_rows_count=0; "
+                + f"source_mode={source_mode}; "
                 f"empty_population_confirmed={int(empty_population_confirmed)}; "
                 f"same_day_report_count={len(existing_reports)}; same_day_summary_count={len(existing_summaries)}"
             ),
         ))
-        print("Complete empty Naver research response; no reports found.")
-        return 0
+        if empty_population_confirmed:
+            print("Complete empty Naver research response; no reports found.")
+            return 0
+        print("Naver returned a confirmed empty response while stored reports remain; source check is partial.")
+        observe_partial_news("CONFIRMED_EMPTY_WITH_STORED_REPORTS")
+        return 1
 
     if not reports:
+        observation = _archive_partial_report_observation(config, reports, inspection, scheduled_run_at=scheduled_run_at)
+        repository.record_operation_event(_operation_event(
+            config,
+            component="poll",
+            event_type="manual-poll",
+            status="failed",
+            business_date=scheduled_run_at.date() if scheduled_run_at else None,
+            detail=(
+                f"attempted=0; inserted=0; source_mode={source_mode}; "
+                f"api_pages_fetched={inspection.api_pages_fetched}; api_raw_item_count={len(inspection.api_items)}; "
+                f"api_item_parse_errors={inspection.api_item_parse_error_count}; "
+                f"api_empty_response_confirmed={int(api_empty_response_confirmed)}; "
+                f"api_response_unverified={int(api_response_unverified)}; "
+                f"candidate_rows_count={len(inspection.candidate_rows)}; "
+                f"candidate_row_parse_errors={int(getattr(inspection, 'candidate_row_parse_error_count', 0) or 0)}; "
+                f"observation_archive={observation['status']}; observation_sha256={observation.get('sha256') or ''}; "
+                f"observation_file={observation.get('relative_file') or ''}; "
+                + (f"scheduled_run_at={scheduled_run_at.isoformat()}; " if scheduled_run_at else "")
+                + (f"candidate_capture_token={candidate_capture_token}" if candidate_capture_token else "")
+            ),
+        ))
+        observe_partial_news("NO_VERIFIED_REPORTS")
         raise RuntimeError(
-            "No reports were parsed from the current DOM snapshot. Run `inspect-page` or "
-            "`manual-poll --inspect-only --headed` to capture selector hints."
+            "No verified reports were parsed from the current source. Run `inspect-page` or "
+            "`manual-poll --inspect-only --headed` to capture source diagnostics."
         )
 
     unique_dates = sorted({report.business_date for report in reports})
     if dry_run:
+        if source_incomplete:
+            print(f"Dry run: would hold {len(reports)} report row(s) because source coverage is incomplete.")
+            return 1
         print(f"Dry run: would insert {len(reports)} parsed reports into {config.db_path}")
         for business_date in unique_dates:
             print(f"Would rebuild summaries for {business_date.isoformat()}")
@@ -11103,23 +11468,155 @@ def _run_manual_poll(
             print("Would queue and process intraday alert batches for newly inserted reports.")
         return 0
 
-    insert_result = repository.insert_reports(reports, queue_intraday_alerts=send_intraday_alert)
+    if _report_source_bounded_verified(inspection):
+        date_window = (_report_date_window_observation(reports, inspection,
+            target_date=scheduled_run_at.date(), requested_limit=limit, timezone=config.timezone)
+            if scheduled_run_at is not None else None)
+        observation = _archive_partial_report_observation(
+            config, reports, inspection, scheduled_run_at=scheduled_run_at, date_window=date_window,
+        )
+        insert_result = repository.insert_reports(reports, queue_intraday_alerts=False)
+        ingest_clean = insert_result.rejected_count == 0 and not insert_result.warning_counts
+        # Today-only summary and existing Top2 news path. Historical coverage
+        # stays partial, no historical rebuild or alert replay.
+        scoped_date = scheduled_run_at.date() if scheduled_run_at else None
+        if (scoped_date is not None and ingest_clean
+                and observation.get("status") == "stored"
+                and (date_window or {}).get("current_date_source_eligible") is True):
+            target_ids = set((date_window or {}).get("evidence", {}).get("target_ids", []))
+            stored = repository.list_reports_for_business_date(scoped_date)
+            stored_ids = [str(row.source_id or "") for row in stored]
+            if target_ids and len(stored_ids) == len(target_ids) and set(stored_ids) == target_ids:
+                try:
+                    repository.rebuild_daily_summaries(scoped_date)
+                    scoped_summary_ok = str(getattr(repository, "_last_summary_rebuild_status", "success") or "success") == "success"
+                except Exception:
+                    scoped_summary_ok = False
+                if scoped_summary_ok:
+                    repository.record_operation_event(_operation_event(
+                        config, component="poll", event_type="manual-poll", status="success",
+                        business_date=scoped_date,
+                        detail=f"attempted={insert_result.attempted}; inserted={insert_result.inserted}; "
+                               f"source_mode={source_mode}; same_day_coverage=VERIFIED_DATE_AS_OF_CAPTURE; "
+                               f"same_day_report_count={len(stored_ids)}; historical_coverage=partial; "
+                               f"summary_rebuild=today_only; authoritative_complete=0; "
+                               f"top2_news=eligible; alerts=withheld; scheduled_run_at={scheduled_run_at.isoformat()}; "
+                               f"observation_sha256={observation.get('sha256') or ''}",
+                    ))
+                    if collect_top_candidate_news:
+                        return _run_news_intelligence_collect_top_candidates(
+                            config, repository, business_date=scoped_date, candidate_limit=2, top_n=2,
+                            dry_run=False, confirm_collect=True,
+                            scrapling_exe=_resolve_web_view_scrapling_exe(config), as_json=False,
+                            scheduled_run_at=scheduled_run_at,
+                        )
+                    return 0
+        repository.record_operation_event(_operation_event(
+            config,
+            component="poll",
+            event_type="manual-poll",
+            status="partial" if ingest_clean or insert_result.inserted else "failed",
+            business_date=scheduled_run_at.date() if scheduled_run_at else None,
+            detail=(
+                f"attempted={insert_result.attempted}; inserted={insert_result.inserted}; "
+                f"source_mode={source_mode}; bounded_scope=verified_latest_n; api_limit_reached=1; "
+                f"same_day_coverage={(date_window or {}).get('state', 'unknown')}; historical_coverage=partial; summary_rebuild=withheld; "
+                f"date_observation_summary={(date_window or {}).get('observed_summary_sha256', '')}; authoritative_complete=0; "
+                "top2_news=withheld; alerts=withheld; "
+                f"rejected={insert_result.rejected_count}; "
+                f"warning_counts={json.dumps(dict(insert_result.warning_counts), separators=(',', ':'))}; "
+                f"observation_archive={observation['status']}; observation_sha256={observation.get('sha256') or ''}; "
+                f"observation_file={observation.get('relative_file') or ''}"
+                + (f"; scheduled_run_at={scheduled_run_at.isoformat()}" if scheduled_run_at else "")
+                + (f"; candidate_capture_token={candidate_capture_token}" if candidate_capture_token else "")
+            ),
+        ))
+        print(
+            f"Stored {insert_result.inserted} validated reports from the bounded latest-N source scope. "
+            "Daily completeness is unknown: canonical summaries and alerts remain withheld; bounded news observations are isolated."
+        )
+        observe_partial_news(str((date_window or {}).get("state", "BOUNDED_REPORT_SCOPE")))
+        return 1
+
+    if source_incomplete:
+        observation = _archive_partial_report_observation(config, reports, inspection, scheduled_run_at=scheduled_run_at)
+        repository.record_operation_event(_operation_event(
+            config,
+            component="poll",
+            event_type="manual-poll",
+            status="partial",
+            business_date=scheduled_run_at.date() if scheduled_run_at else None,
+            detail=(
+                f"attempted={len(reports)}; inserted=0; held_partial_reports={len(reports)}; "
+                f"source_mode={source_mode}; api_pages_fetched={inspection.api_pages_fetched}; "
+                f"api_raw_item_count={len(inspection.api_items)}; "
+                f"api_item_parse_errors={inspection.api_item_parse_error_count}; "
+                f"api_empty_response_confirmed={int(api_empty_response_confirmed)}; "
+                f"api_response_unverified={int(api_response_unverified)}; "
+                f"candidate_rows_count={len(inspection.candidate_rows)}; "
+                f"candidate_row_parse_errors={int(getattr(inspection, 'candidate_row_parse_error_count', 0) or 0)}; "
+                f"observation_archive={observation['status']}; observation_sha256={observation.get('sha256') or ''}; "
+                f"observation_file={observation.get('relative_file') or ''}; "
+                "canonical_insert=withheld; summary_rebuild=withheld; top2_news=withheld; alerts=withheld"
+                + (f"; scheduled_run_at={scheduled_run_at.isoformat()}" if scheduled_run_at else "")
+                + (f"; candidate_capture_token={candidate_capture_token}" if candidate_capture_token else "")
+            ),
+        ))
+        print(f"Held {len(reports)} report row(s); source coverage is incomplete and no canonical data was written.")
+        observe_partial_news("REPORT_SOURCE_INCOMPLETE")
+        return 1
+
+    insert_result = repository.insert_reports(
+        reports,
+        queue_intraday_alerts=send_intraday_alert,
+    )
+    if insert_result.rejected_count or insert_result.warning_counts:
+        observation = _archive_partial_report_observation(config, reports, inspection, scheduled_run_at=scheduled_run_at)
+        repository.record_operation_event(_operation_event(
+            config,
+            component="poll",
+            event_type="manual-poll",
+            status="partial" if insert_result.inserted else "failed",
+            business_date=scheduled_run_at.date() if scheduled_run_at else None,
+            detail=(
+                f"attempted={insert_result.attempted}; inserted={insert_result.inserted}; "
+                f"rejected={insert_result.rejected_count}; "
+                f"rejection_counts={json.dumps(dict(insert_result.rejection_counts), separators=(',', ':'))}; "
+                f"warning_counts={json.dumps(dict(insert_result.warning_counts), separators=(',', ':'))}; "
+                f"observation_archive={observation['status']}; observation_sha256={observation.get('sha256') or ''}; "
+                f"observation_file={observation.get('relative_file') or ''}; "
+                "summary_rebuild=withheld; top2_news=withheld; alerts=withheld"
+                + (f"; scheduled_run_at={scheduled_run_at.isoformat()}" if scheduled_run_at else "")
+            ),
+        ))
+        print(
+            "Held downstream work because report validation rejected or warned on input: "
+            f"rejected={insert_result.rejected_count}; warnings={dict(insert_result.warning_counts)}"
+        )
+        observe_partial_news("REPORT_INGEST_PARTIAL")
+        return 1
     current_day_reports = [
         report for report in reports
         if scheduled_run_at is not None and report.business_date == scheduled_run_at.date()
     ]
-    current_day_coded_reports = sum(1 for report in current_day_reports if re.fullmatch(r"\d{6}", report.stock_code or ""))
+    current_day_coded_reports = sum(1 for report in current_day_reports if re.fullmatch(r"[0-9A-Z]{6}", (report.stock_code or "").upper()))
     repository.record_operation_event(
         _operation_event(
             config,
             component="poll",
             event_type="manual-poll",
             status="success",
-            business_date=scheduled_run_at.date() if candidate_capture_token and scheduled_run_at else None,
+            business_date=scheduled_run_at.date() if scheduled_run_at else None,
             detail=(
                 f"attempted={insert_result.attempted}; inserted={insert_result.inserted}; "
                 f"api_item_parse_errors={inspection.api_item_parse_error_count}; "
-                f"intraday_batches={len(insert_result.intraday_batch_ids)}"
+                f"intraday_batches={len(insert_result.intraday_batch_ids)}; source_mode={source_mode}; "
+                f"api_pages_fetched={inspection.api_pages_fetched}; api_raw_item_count={len(inspection.api_items)}; "
+                f"api_empty_response_confirmed={int(api_empty_response_confirmed)}; "
+                f"api_response_unverified={int(api_response_unverified)}; "
+                f"candidate_rows_count={len(inspection.candidate_rows)}; "
+                f"candidate_row_parse_errors={int(getattr(inspection, 'candidate_row_parse_error_count', 0) or 0)}; "
+                "summary_rebuild_withheld=0"
                 + (
                     f"; scheduled_run_at={scheduled_run_at.isoformat()}"
                     if scheduled_run_at is not None
@@ -11134,7 +11631,7 @@ def _run_manual_poll(
                     f"; same_day_report_count={len(current_day_reports)}"
                     f"; same_day_coded_report_count={current_day_coded_reports}"
                     f"; same_day_uncoded_report_count={len(current_day_reports) - current_day_coded_reports}"
-                    if candidate_capture_token
+                    if scheduled_run_at is not None
                     else ""
                 )
             ),
@@ -11146,7 +11643,38 @@ def _run_manual_poll(
         f"duplicates={insert_result.attempted - insert_result.inserted}"
     )
     for business_date in unique_dates:
-        summaries = repository.rebuild_daily_summaries(business_date)
+        try:
+            summaries = repository.rebuild_daily_summaries(business_date)
+        except Exception as exc:
+            repository.record_operation_event(_operation_event(
+                config,
+                component="poll",
+                event_type="manual-poll",
+                status="failed",
+                business_date=business_date,
+                detail=(
+                    f"attempted={insert_result.attempted}; inserted={insert_result.inserted}; "
+                    f"summary_rebuild=raised; error_type={type(exc).__name__}"
+                ),
+            ))
+            observe_partial_news("REPORT_SUMMARY_EXCEPTION")
+            raise
+        rebuild_status = str(getattr(repository, "_last_summary_rebuild_status", "success") or "success")
+        if rebuild_status != "success":
+            repository.record_operation_event(_operation_event(
+                config,
+                component="poll",
+                event_type="manual-poll",
+                status="partial" if rebuild_status == "partial" else "failed",
+                business_date=business_date,
+                detail=(
+                    f"attempted={insert_result.attempted}; inserted={insert_result.inserted}; "
+                    f"summary_rebuild={rebuild_status}; top2_news=withheld; alerts=withheld"
+                ),
+            ))
+            print(f"Withheld canonical downstream work because summary rebuild status is {rebuild_status}.")
+            observe_partial_news("REPORT_SUMMARY_INCOMPLETE")
+            return 1
         print(f"Rebuilt {len(summaries)} summaries for {business_date.isoformat()}")
     if collect_top_candidate_news:
         _run_news_intelligence_collect_top_candidates(
@@ -11185,6 +11713,149 @@ def _run_manual_poll(
         if insert_result.inserted == 0 and processed_batches == 0:
             print("No new intraday reports; no Telegram broadcast sent.")
     return 0
+
+
+def _archive_partial_report_observation(
+    config: RuntimeConfig,
+    reports: list[Report],
+    inspection: object,
+    *,
+    scheduled_run_at: datetime | None,
+    date_window: dict[str, object] | None = None,
+) -> dict[str, object]:
+    data_root = Path(config.data_dir).resolve()
+    private_root = data_root / "private" / "report-observations"
+    try:
+        private_root.mkdir(parents=True, exist_ok=True)
+        resolved_root = private_root.resolve()
+        if not resolved_root.is_relative_to(data_root):
+            return {"status": "failed", "failure_code": "private_root_escape"}
+        def _safe_observation_value(value: object, *, depth: int = 0) -> object:
+            if value is None or isinstance(value, (bool, int)):
+                return value
+            if isinstance(value, float):
+                return value if math.isfinite(value) else None
+            if isinstance(value, str):
+                return value[:2048]
+            if depth >= 2:
+                return {"type": type(value).__name__}
+            if isinstance(value, (list, tuple)):
+                return [_safe_observation_value(item, depth=depth + 1) for item in list(value)[:20]]
+            if isinstance(value, dict):
+                safe_mapping: dict[str, object] = {}
+                for key, item in list(value.items())[:20]:
+                    safe_key = str(key)[:64]
+                    if re.fullmatch(r"[A-Za-z0-9_]{1,64}", safe_key):
+                        safe_mapping[safe_key] = _safe_observation_value(item, depth=depth + 1)
+                return safe_mapping
+            return {"type": type(value).__name__}
+        target_date = (
+            scheduled_run_at.date()
+            if scheduled_run_at is not None
+            else reports[0].business_date
+            if reports
+            else datetime.now(ZoneInfo(config.timezone)).date()
+        )
+        raw_items = []
+        for item in getattr(inspection, "api_items", ()):
+            if not isinstance(item, dict):
+                continue
+            safe_item: dict[str, object] = {}
+            for key, max_chars in (
+                ("researchId", 128), ("nid", 128), ("itemName", 128), ("itemCode", 32),
+                ("title", 1024), ("brokerName", 128), ("writeDate", 64),
+                ("goalPrice", 64), ("opinion", 128), ("opinionText", 128), ("endUrl", 512),
+            ):
+                value = item.get(key)
+                if value is None or isinstance(value, (bool, int)):
+                    safe_item[key] = value
+                elif isinstance(value, str):
+                    safe_value = value[:max_chars]
+                    if key == "endUrl":
+                        parts = url_parse.urlsplit(safe_value)
+                        if parts.scheme != "https" or parts.hostname not in {"stock.naver.com", "m.stock.naver.com"} or parts.username or parts.password:
+                            continue
+                        safe_value = url_parse.urlunsplit((parts.scheme, parts.netloc, parts.path, "", ""))
+                    safe_item[key] = safe_value
+                elif isinstance(value, (dict, list, tuple, float)):
+                    safe_item[key] = _safe_observation_value(value)
+            raw_items.append(safe_item)
+        candidate_rows = []
+        for row in getattr(inspection, "candidate_rows", ()):
+            if isinstance(row, dict):
+                selector, text_value = row.get("selector"), row.get("text")
+                href, cells = row.get("href"), row.get("cells", ())
+            else:
+                selector, text_value = getattr(row, "selector", None), getattr(row, "text", None)
+                href, cells = getattr(row, "href", None), getattr(row, "cells", ())
+            safe_href = None
+            if isinstance(href, str):
+                parts = url_parse.urlsplit(href[:512])
+                if parts.scheme == "https" and parts.hostname in {"stock.naver.com", "m.stock.naver.com"} and not parts.username and not parts.password:
+                    safe_href = url_parse.urlunsplit((parts.scheme, parts.netloc, parts.path, "", ""))
+            candidate_rows.append({
+                "selector": str(selector or "")[:80],
+                "text": str(text_value or "")[:2048],
+                "href": safe_href,
+                "cells": [str(cell)[:512] for cell in cells[:16]] if isinstance(cells, (list, tuple)) else [],
+            })
+        report_rows = []
+        for report in reports:
+            row = asdict(report)
+            report_rows.append({
+                key: value.isoformat() if isinstance(value, (date, datetime)) else value
+                for key, value in row.items()
+            })
+        payload = {
+            "schema": "report_source_observation_v1",
+            "captured_at": datetime.now(ZoneInfo(config.timezone)).isoformat(),
+            "business_date": target_date.isoformat(),
+            "source_mode": str(getattr(inspection, "source_mode", "unknown") or "unknown"),
+            "api_pages_fetched": max(0, int(getattr(inspection, "api_pages_fetched", 0) or 0)),
+            "api_response_unverified": bool(getattr(inspection, "api_response_unverified", False)),
+            "api_item_parse_error_count": max(0, int(getattr(inspection, "api_item_parse_error_count", 0) or 0)),
+            "candidate_row_parse_error_count": max(0, int(getattr(inspection, "candidate_row_parse_error_count", 0) or 0)),
+            "raw_item_count": len(raw_items),
+            "candidate_row_count": len(candidate_rows),
+            "reports": report_rows,
+            "api_items": raw_items,
+            "candidate_rows": candidate_rows,
+        }
+        if date_window is not None:
+            payload["date_window_observation"] = date_window
+        content = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        if len(content) > 2 * 1024 * 1024:
+            return {"status": "failed", "failure_code": "observation_too_large", "row_count": len(report_rows)}
+        digest = hashlib.sha256(content).hexdigest()
+        relative_file = f"{target_date.isoformat()}/{digest}.json"
+        target = resolved_root / relative_file
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if not target.resolve().is_relative_to(resolved_root):
+            return {"status": "failed", "failure_code": "observation_path_escape"}
+        flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0)
+        try:
+            file_descriptor = os.open(target, flags, 0o600)
+        except FileExistsError:
+            existing = target.read_bytes()
+            if hashlib.sha256(existing).hexdigest() == digest and existing == content:
+                return {"status": "reused", "sha256": digest, "relative_file": relative_file,
+                        "row_count": len(report_rows), "raw_item_count": len(raw_items)}
+            return {"status": "failed", "failure_code": "observation_hash_collision"}
+        try:
+            with os.fdopen(file_descriptor, "wb") as handle:
+                handle.write(content)
+                handle.flush()
+                os.fsync(handle.fileno())
+            persisted = target.read_bytes()
+            if hashlib.sha256(persisted).hexdigest() != digest:
+                raise OSError("observation_readback_hash_mismatch")
+        except (OSError, ValueError):
+            target.unlink(missing_ok=True)
+            return {"status": "failed", "failure_code": "observation_write_failed"}
+        return {"status": "stored", "sha256": digest, "relative_file": relative_file,
+                "row_count": len(report_rows), "raw_item_count": len(raw_items)}
+    except (OSError, TypeError, ValueError):
+        return {"status": "failed", "failure_code": "observation_write_failed"}
 
 
 def _run_summary(
@@ -11403,6 +12074,8 @@ def _run_report_backfill_manual(
         api_max_pages=api_max_pages,
         page_delay_seconds=page_delay_seconds,
     )
+    source_mode = str(getattr(inspection, "source_mode", "unknown") or "unknown")
+    source_incomplete = _report_source_incomplete(inspection)
     selected_reports = [report for report in reports if from_date <= report.business_date <= to_date]
     selected_dates = sorted({report.business_date for report in selected_reports})
     counts_by_date = Counter(report.business_date for report in selected_reports)
@@ -11413,6 +12086,7 @@ def _run_report_backfill_manual(
     print(f"- API items discovered: {len(inspection.api_items)}")
     print(f"- Parsed reports: {len(reports)}")
     print(f"- Selected reports: {len(selected_reports)}")
+    print(f"- Source mode: {source_mode}")
     for business_date in business_dates:
         print(f"  - {business_date.isoformat()}: {counts_by_date.get(business_date, 0)} reports")
 
@@ -11420,20 +12094,133 @@ def _run_report_backfill_manual(
         print("- mode: dry-run")
         print("- network used: yes")
         print("- DB writes: 0")
+        return 1 if source_incomplete else 0
+
+    if _report_source_bounded_verified(inspection):
+        observation = _archive_partial_report_observation(config, reports, inspection, scheduled_run_at=None)
+        insert_result = repository.insert_reports(selected_reports, queue_intraday_alerts=False) if selected_reports else None
+        rejected = insert_result.rejected_count if insert_result else 0
+        warnings = dict(insert_result.warning_counts) if insert_result else {}
+        repository.record_operation_event(_operation_event(
+            config,
+            component="report-backfill",
+            event_type="manual",
+            status="partial" if insert_result is None or insert_result.inserted or not rejected and not warnings else "failed",
+            business_date=None,
+            detail=(
+                f"from={from_date.isoformat()}; to={to_date.isoformat()}; source_mode={source_mode}; "
+                f"attempted={insert_result.attempted if insert_result else 0}; "
+                f"inserted={insert_result.inserted if insert_result else 0}; "
+                "bounded_scope=verified_latest_n; range_coverage=partial; summary_rebuild=withheld; "
+                f"rejected={rejected}; warning_counts={json.dumps(warnings, separators=(',', ':'))}; "
+                f"observation_archive={observation['status']}; observation_sha256={observation.get('sha256') or ''}; "
+                f"observation_file={observation.get('relative_file') or ''}"
+            ),
+        ))
+        print("Stored validated reports only within the bounded latest-N source scope; backfill coverage and summaries remain incomplete.")
+        return 1
+
+    if source_incomplete:
+        observation = _archive_partial_report_observation(config, reports, inspection, scheduled_run_at=None)
+        repository.record_operation_event(
+            _operation_event(
+                config,
+                component="report-backfill",
+                event_type="manual",
+                status="partial" if reports else "failed",
+                business_date=None,
+                detail=(
+                    f"from={from_date.isoformat()}; to={to_date.isoformat()}; source_mode={source_mode}; "
+                    f"attempted=0; inserted=0; parsed={len(reports)}; selected={len(selected_reports)}; "
+                    f"api_pages={inspection.api_pages_fetched}; api_item_parse_errors={inspection.api_item_parse_error_count}; "
+                    f"observation_archive={observation['status']}; observation_sha256={observation.get('sha256') or ''}; "
+                    f"observation_file={observation.get('relative_file') or ''}; canonical_insert=withheld; summary_rebuild=withheld"
+                ),
+            )
+        )
+        print("Backfill source is partial or unverified; no canonical report rows were inserted.")
+        return 1
+
+    if not selected_reports:
+        repository.record_operation_event(
+            _operation_event(
+                config,
+                component="report-backfill",
+                event_type="manual",
+                status="success",
+                business_date=None,
+                detail=(
+                    f"from={from_date.isoformat()}; to={to_date.isoformat()}; source_mode={source_mode}; "
+                    "attempted=0; inserted=0; selected=0; empty_range_confirmed=1"
+                ),
+            )
+        )
+        print("Verified report source completed with no selected rows in the requested business-date range.")
         return 0
 
     insert_result = repository.insert_reports(selected_reports, queue_intraday_alerts=False)
+    if insert_result.rejected_count or insert_result.warning_counts:
+        observation = _archive_partial_report_observation(config, selected_reports, inspection, scheduled_run_at=None)
+        repository.record_operation_event(
+            _operation_event(
+                config,
+                component="report-backfill",
+                event_type="manual",
+                status="partial" if insert_result.inserted else "failed",
+                business_date=None,
+                detail=(
+                    f"from={from_date.isoformat()}; to={to_date.isoformat()}; attempted={insert_result.attempted}; "
+                    f"inserted={insert_result.inserted}; rejected={insert_result.rejected_count}; "
+                    f"rejection_counts={json.dumps(dict(insert_result.rejection_counts), separators=(',', ':'))}; "
+                    f"warning_counts={json.dumps(dict(insert_result.warning_counts), separators=(',', ':'))}; "
+                    f"observation_archive={observation['status']}; observation_sha256={observation.get('sha256') or ''}; "
+                    "summary_rebuild=withheld"
+                ),
+            )
+        )
+        return 1
+    summary_status = "success"
+    for business_date in selected_dates:
+        try:
+            summaries = repository.rebuild_daily_summaries(business_date)
+        except Exception as exc:
+            repository.record_operation_event(
+                _operation_event(
+                    config,
+                    component="report-backfill",
+                    event_type="manual",
+                    status="failed",
+                    business_date=business_date,
+                    detail=f"from={from_date.isoformat()}; to={to_date.isoformat()}; summary_rebuild=raised; error_type={type(exc).__name__}",
+                )
+            )
+            raise
+        rebuild_status = str(getattr(repository, "_last_summary_rebuild_status", "success") or "success")
+        if rebuild_status != "success":
+            summary_status = "partial" if rebuild_status == "partial" else "failed"
+            repository.record_operation_event(
+                _operation_event(
+                    config,
+                    component="report-backfill",
+                    event_type="manual",
+                    status=summary_status,
+                    business_date=business_date,
+                    detail=f"from={from_date.isoformat()}; to={to_date.isoformat()}; summary_rebuild={rebuild_status}; downstream=withheld",
+                )
+            )
+            return 1
+        print(f"Rebuilt {len(summaries)} summaries for {business_date.isoformat()}")
     repository.record_operation_event(
         _operation_event(
             config,
             component="report-backfill",
             event_type="manual",
-            status="success",
+            status=summary_status,
             detail=(
                 f"from={from_date.isoformat()}; to={to_date.isoformat()}; "
                 f"attempted={insert_result.attempted}; inserted={insert_result.inserted}; "
                 f"api_pages={inspection.api_pages_fetched}; "
-                f"api_item_parse_errors={inspection.api_item_parse_error_count}"
+                f"api_item_parse_errors={inspection.api_item_parse_error_count}; source_mode={source_mode}"
             ),
         )
     )
@@ -11442,9 +12229,6 @@ def _run_report_backfill_manual(
         f"attempted={insert_result.attempted} inserted={insert_result.inserted} "
         f"duplicates={insert_result.attempted - insert_result.inserted}"
     )
-    for business_date in selected_dates:
-        summaries = repository.rebuild_daily_summaries(business_date)
-        print(f"Rebuilt {len(summaries)} summaries for {business_date.isoformat()}")
     return 0
 
 
@@ -14380,6 +15164,21 @@ def _category_catalog_item_payload(item: CategoryCatalogItem) -> dict[str, objec
     }
 
 
+def _krx_openapi_retired(command: str, *, as_json: bool = False) -> int:
+    payload = {
+        "surface": "krx-openapi",
+        "command": command,
+        "status": KRX_OPENAPI_RETIRED,
+        "requests": 0,
+        "writes": 0,
+    }
+    if as_json:
+        print(json.dumps(payload, ensure_ascii=False))
+    else:
+        print(f"{command}: {KRX_OPENAPI_RETIRED} (requests=0, writes=0)")
+    return 3
+
+
 def _run_krx_dry_run(
     config: RuntimeConfig,
     *,
@@ -14388,44 +15187,7 @@ def _run_krx_dry_run(
     as_json: bool,
     show_first_row: bool,
 ) -> int:
-    if not config.krx_auth_key:
-        raise RuntimeError("Set STOCK_MONITOR_KRX_AUTH_KEY before calling krx-dry-run.")
-
-    results = [
-        fetch_krx_endpoint(
-            base_url=config.krx_base_url,
-            auth_key=config.krx_auth_key,
-            endpoint=endpoint,
-            business_date=business_date,
-            timeout_seconds=config.krx_timeout_seconds,
-        )
-        for endpoint in resolve_krx_endpoints(endpoint_selector)
-    ]
-
-    payload = [
-        {
-            "endpoint": result.endpoint.key,
-            "label": result.endpoint.label,
-            "path": result.endpoint.path,
-            "business_date": result.business_date.isoformat(),
-            "row_count": result.row_count,
-            "field_keys": result.field_keys,
-            "first_row": result.first_row if show_first_row else None,
-        }
-        for result in results
-    ]
-    if as_json:
-        print(json.dumps(payload, ensure_ascii=False, indent=2))
-        return 0
-
-    print(f"KRX dry-run date: {business_date.isoformat()}")
-    for result in results:
-        print(f"- {result.endpoint.key} | {result.endpoint.label} | rows={result.row_count}")
-        print("  fields=" + (", ".join(result.field_keys) if result.field_keys else "(none)"))
-        if show_first_row:
-            print("  first_row=" + json.dumps(result.first_row, ensure_ascii=False, sort_keys=True))
-    return 0
-
+    return _krx_openapi_retired("krx-dry-run", as_json=as_json)
 
 def _run_krx_flow_dry_run(
     config: RuntimeConfig,
@@ -17544,65 +18306,7 @@ def _run_krx_fetch_snapshot(
     business_date: date,
     dry_run: bool,
 ) -> int:
-    if not config.krx_auth_key:
-        raise RuntimeError("Set STOCK_MONITOR_KRX_AUTH_KEY before calling krx-fetch-snapshot.")
-
-    fetched_at = datetime.now(ZoneInfo(config.timezone))
-    stock_market_count = 0
-    etf_count = 0
-    metadata_count = 0
-    index_count = 0
-
-    for endpoint in resolve_krx_endpoints(endpoint_selector):
-        result = fetch_krx_endpoint(
-            base_url=config.krx_base_url,
-            auth_key=config.krx_auth_key,
-            endpoint=endpoint,
-            business_date=business_date,
-            timeout_seconds=config.krx_timeout_seconds,
-        )
-        stock_market = list(parse_stock_market_daily(result, fetched_at=fetched_at))
-        etf_daily = list(parse_etf_daily(result, fetched_at=fetched_at))
-        stock_metadata = list(parse_krx_stock_metadata(result, fetched_at=fetched_at))
-        market_index = list(parse_market_index_daily(result, fetched_at=fetched_at))
-
-        if not dry_run:
-            stock_market_count += repository.upsert_stock_market_daily(stock_market)
-            etf_count += repository.upsert_etf_daily_snapshots(etf_daily)
-            metadata_count += repository.upsert_krx_stock_metadata(stock_metadata)
-            index_count += repository.upsert_market_index_daily(market_index)
-        else:
-            stock_market_count += len(stock_market)
-            etf_count += len(etf_daily)
-            metadata_count += len(stock_metadata)
-            index_count += len(market_index)
-
-    action = "Would upsert" if dry_run else "Upserted"
-    print(f"{action} KRX snapshots for {business_date.isoformat()}.")
-    print(f"- stock_market_daily: {stock_market_count}")
-    print(f"- etf_daily_snapshots: {etf_count}")
-    print(f"- krx_stock_metadata: {metadata_count}")
-    print(f"- market_index_daily: {index_count}")
-    parsed_row_count = stock_market_count + etf_count + metadata_count + index_count
-    if parsed_row_count == 0:
-        empty_action = "would be stored" if dry_run else "were stored"
-        print(f"No parsed KRX rows {empty_action} for {business_date.isoformat()}.")
-    if not dry_run:
-        repository.record_operation_event(
-            _operation_event(
-                config,
-                component="krx",
-                event_type="fetch-snapshot",
-                status="success" if parsed_row_count else "empty",
-                business_date=business_date,
-                detail=(
-                    f"endpoint={endpoint_selector}; rows={parsed_row_count}; stock_market={stock_market_count}; "
-                    f"etf={etf_count}; metadata={metadata_count}; index={index_count}"
-                ),
-            )
-        )
-    return 0
-
+    return _krx_openapi_retired("krx-fetch-snapshot")
 
 def _resolve_krx_openapi_availability_probe_date(config: RuntimeConfig, explicit_date: date | None) -> date:
     if explicit_date is not None:
@@ -17620,96 +18324,7 @@ def _run_krx_openapi_availability_probe(
     dry_run: bool,
     as_json: bool,
 ) -> int:
-    if not config.krx_auth_key:
-        raise RuntimeError("Set STOCK_MONITOR_KRX_AUTH_KEY before calling krx-openapi-availability-probe.")
-
-    endpoint_keys = _resolve_krx_backfill_endpoint_keys(endpoint_selector)
-    probed_at = datetime.now(ZoneInfo(config.timezone))
-    endpoint_results = [
-        _build_krx_openapi_availability_probe_endpoint(
-            config,
-            repository,
-            endpoint_key=endpoint_key,
-            business_date=business_date,
-            probed_at=probed_at,
-        )
-        for endpoint_key in endpoint_keys
-    ]
-
-    stored_event_count = 0
-    if not dry_run:
-        for endpoint_result in endpoint_results:
-            if not _should_record_krx_openapi_probe_event(endpoint_result):
-                endpoint_result["operation_event_stored"] = False
-                continue
-            endpoint_result["operation_event_stored"] = True
-            stored_event_count += 1
-            repository.record_operation_event(
-                _operation_event(
-                    config,
-                    component="krx",
-                    event_type="openapi-availability-probe",
-                    status=str(endpoint_result["status"]),
-                    business_date=business_date,
-                    detail=json.dumps(endpoint_result, ensure_ascii=False, sort_keys=True),
-                )
-            )
-
-    summary = Counter(str(row["status"]) for row in endpoint_results)
-    payload = {
-        "surface": "krx-openapi-availability-probe",
-        "live_fetch": True,
-        "dry_run": dry_run,
-        "writes_snapshot_tables": False,
-        "records_operation_event": stored_event_count > 0 if not dry_run else False,
-        "operation_events_stored_count": stored_event_count,
-        "sends_telegram": False,
-        "registers_scheduler": False,
-        "public_scoring": False,
-        "recommendation": False,
-        "endpoint_selector": endpoint_selector,
-        "endpoints_requested": list(endpoint_keys),
-        "probe_observed_at": probed_at.isoformat(),
-        "target_business_date": business_date.isoformat(),
-        "summary": {
-            "available_count": summary.get("available", 0),
-            "partial_count": summary.get("partial", 0),
-            "empty_rows_count": summary.get("empty_rows", 0),
-            "not_published_count": summary.get("not_published", 0),
-            "error_count": summary.get("error", 0),
-            "transport_blocked_count": summary.get("transport_blocked", 0),
-        },
-        "scheduler_candidate": {
-            "status": "candidate_only",
-            "recommended_slots_kst": [
-                "official next-business-day 08:00 KST publication",
-                "08:10 scheduled backfill after official window",
-            ],
-            "registration_allowed": False,
-            "gate": "Do not register same-day probe automation; use this command only for manual diagnostics.",
-        },
-        "endpoints": endpoint_results,
-    }
-    if as_json:
-        print(json.dumps(payload, ensure_ascii=False, indent=2))
-        return 0
-
-    print("KRX OpenAPI availability probe")
-    print(f"- target_business_date: {business_date.isoformat()}")
-    print(f"- writes_snapshot_tables: false")
-    print(f"- records_operation_event: {str(payload['records_operation_event']).lower()}")
-    print(f"- operation_events_stored_count: {payload['operation_events_stored_count']}")
-    for row in endpoint_results:
-        print(
-            f"- {row['endpoint']}: status={row['status']}, raw={row['raw_row_count']}, "
-            f"parsed={row['parsed_row_count']}, reference_date={row['reference_date'] or '(none)'}"
-        )
-    return 0
-
-
-def _should_record_krx_openapi_probe_event(endpoint_result: dict[str, object]) -> bool:
-    return str(endpoint_result.get("status") or "") != "transport_blocked"
-
+    return _krx_openapi_retired("krx-openapi-availability-probe", as_json=as_json)
 
 def _build_krx_openapi_availability_probe_endpoint(
     config: RuntimeConfig,
@@ -17719,83 +18334,16 @@ def _build_krx_openapi_availability_probe_endpoint(
     business_date: date,
     probed_at: datetime,
 ) -> dict[str, object]:
-    endpoint_previous_probe = _find_previous_krx_openapi_availability_probe(
-        repository,
-        endpoint_key=endpoint_key,
-        business_date=business_date,
-    )
-    result_payload: dict[str, object] = {
-        "called_at": probed_at.isoformat(),
-        "target_business_date": business_date.isoformat(),
+    return {
         "endpoint": endpoint_key,
-        "http_api_success": False,
+        "status": KRX_OPENAPI_RETIRED,
+        "called_at": probed_at.isoformat(),
         "raw_row_count": 0,
         "parsed_row_count": 0,
         "reference_date": None,
-        "response_business_date": None,
-        "stored": False,
-        "operation_event_stored": False,
-        "status": "error",
-        "previous_probe": endpoint_previous_probe,
+        "requests": 0,
+        "writes_snapshot_tables": False,
     }
-    try:
-        endpoint = resolve_krx_endpoints(endpoint_key)[0]
-        result = fetch_krx_endpoint(
-            base_url=config.krx_base_url,
-            auth_key=config.krx_auth_key,
-            endpoint=endpoint,
-            business_date=business_date,
-            timeout_seconds=config.krx_timeout_seconds,
-        )
-        stock_market = list(parse_stock_market_daily(result, fetched_at=probed_at))
-        etf_daily = list(parse_etf_daily(result, fetched_at=probed_at))
-        market_index = list(parse_market_index_daily(result, fetched_at=probed_at))
-        parsed_rows = [*stock_market, *etf_daily, *market_index]
-        reference_date = _resolve_krx_openapi_probe_reference_date(parsed_rows, result.first_row)
-        parsed_row_count = len(parsed_rows)
-        result_payload.update(
-            {
-                "http_api_success": True,
-                "raw_row_count": result.row_count,
-                "parsed_row_count": parsed_row_count,
-                "reference_date": reference_date.isoformat() if reference_date else None,
-                "response_business_date": reference_date.isoformat() if reference_date else None,
-                "expected_min_rows": KRX_DAILY_BACKFILL_MIN_ROWS.get(endpoint_key),
-                "meets_expected_min_rows": (
-                    parsed_row_count >= KRX_DAILY_BACKFILL_MIN_ROWS[endpoint_key]
-                    if endpoint_key in KRX_DAILY_BACKFILL_MIN_ROWS
-                    else None
-                ),
-            }
-        )
-        result_payload["status"] = _classify_krx_openapi_availability_status(
-            config,
-            business_date=business_date,
-            raw_row_count=result.row_count,
-            parsed_row_count=parsed_row_count,
-            reference_date=reference_date,
-        )
-    except Exception as exc:
-        result_payload["error"] = str(exc)
-        if _is_local_transport_blocked_error(exc):
-            result_payload["status"] = "transport_blocked"
-            result_payload["transport_error"] = True
-            result_payload["excluded_from_provider_timeline"] = True
-        else:
-            result_payload["status"] = "error"
-
-    result_payload["previous_probe"] = _with_krx_probe_deltas(
-        result_payload["previous_probe"],
-        raw_row_count=int(result_payload["raw_row_count"]),
-        parsed_row_count=int(result_payload["parsed_row_count"]),
-        status=str(result_payload["status"]),
-    )
-    return result_payload
-
-
-def _is_local_transport_blocked_error(exc: Exception) -> bool:
-    return _is_local_transport_blocked_text(str(exc))
-
 
 def _is_local_transport_blocked_text(text: str) -> bool:
     return "WinError 10013" in text or "액세스 권한에 의해 숨겨진 소켓" in text
@@ -17923,55 +18471,6 @@ def _krx_openapi_probe_summary_slot(called_at: str, rows: list[dict[str, object]
     }
 
 
-def _resolve_krx_openapi_probe_reference_date(rows: Sequence[object], first_row: dict | None) -> date | None:
-    parsed_dates = sorted(
-        {
-            row.business_date
-            for row in rows
-            if getattr(row, "business_date", None) is not None
-        }
-    )
-    if len(parsed_dates) == 1:
-        return parsed_dates[0]
-    if parsed_dates:
-        return parsed_dates[-1]
-    if not first_row:
-        return None
-    return _parse_krx_openapi_reference_date(first_row.get("BAS_DD"))
-
-
-def _parse_krx_openapi_reference_date(value: object) -> date | None:
-    raw = str(value or "").strip()
-    if not raw:
-        return None
-    try:
-        if len(raw) == 8 and raw.isdigit():
-            return date(int(raw[0:4]), int(raw[4:6]), int(raw[6:8]))
-        return date.fromisoformat(raw)
-    except ValueError:
-        return None
-
-
-def _classify_krx_openapi_availability_status(
-    config: RuntimeConfig,
-    *,
-    business_date: date,
-    raw_row_count: int,
-    parsed_row_count: int,
-    reference_date: date | None,
-) -> str:
-    if parsed_row_count > 0:
-        if raw_row_count > parsed_row_count:
-            return "partial"
-        return "available"
-    if raw_row_count > 0:
-        return "partial"
-    latest_expected = previous_business_day(datetime.now(ZoneInfo(config.timezone)).date(), config.holiday_overrides)
-    if business_date >= latest_expected and reference_date is None:
-        return "not_published"
-    return "empty_rows"
-
-
 def _find_previous_krx_openapi_availability_probe(
     repository: StockMonitorRepository,
     *,
@@ -18043,43 +18542,26 @@ def _run_krx_backfill_missing(
     dry_run: bool,
     as_json: bool = False,
 ) -> int:
+    if not dry_run:
+        return _krx_openapi_retired("krx-backfill-missing", as_json=as_json)
     if lookback_days < 1:
         raise ValueError("--lookback-days must be at least 1.")
     if max_dates is not None and max_dates < 1:
         raise ValueError("--max-dates must be at least 1 when provided.")
     if sleep_seconds < 0:
         raise ValueError("--sleep-seconds must be 0 or greater.")
-    if as_json and not dry_run:
-        print(
-            json.dumps(
-                {
-                    "surface": "krx-backfill-missing-plan",
-                    "read_only": True,
-                    "error": "--json is supported only with --dry-run for KRX backfill planning.",
-                },
-                ensure_ascii=False,
-                indent=2,
-            )
-        )
-        return 2
     if max_dates is None and not allow_large_batch:
         max_dates = KRX_BACKFILL_DEFAULT_MAX_DATES
     if max_dates is not None and max_dates > KRX_BACKFILL_SAFE_MAX_DATES and not allow_large_batch:
         if as_json:
-            print(
-                json.dumps(
-                    {
-                        "surface": "krx-backfill-missing-plan",
-                        "read_only": True,
-                        "error": (
-                            f"Refusing KRX backfill above {KRX_BACKFILL_SAFE_MAX_DATES} business dates without "
-                            "--allow-large-batch. Use --dry-run first."
-                        ),
-                    },
-                    ensure_ascii=False,
-                    indent=2,
-                )
-            )
+            print(json.dumps({
+                "surface": "krx-backfill-missing-plan",
+                "read_only": True,
+                "error": (
+                    f"Refusing KRX backfill above {KRX_BACKFILL_SAFE_MAX_DATES} business dates without "
+                    "--allow-large-batch. Use --dry-run first."
+                ),
+            }, ensure_ascii=False, indent=2))
             return 2
         print(
             f"Refusing KRX backfill above {KRX_BACKFILL_SAFE_MAX_DATES} business dates without "
@@ -18088,14 +18570,15 @@ def _run_krx_backfill_missing(
         return 2
 
     endpoint_keys = _resolve_krx_backfill_endpoint_keys(endpoint_selector)
-    current_date = to_date or datetime.now(ZoneInfo(config.timezone)).date()
+    current_date = to_date or previous_business_day(
+        datetime.now(ZoneInfo(config.timezone)).date(), config.holiday_overrides,
+    )
     start_date = current_date - timedelta(days=lookback_days - 1)
     candidate_dates = [
         current_date - timedelta(days=offset)
         for offset in range(lookback_days)
         if is_business_day(current_date - timedelta(days=offset), config.holiday_overrides)
     ]
-
     plan: list[tuple[date, list[str]]] = []
     for business_date in candidate_dates:
         counts = repository.count_krx_snapshot_rows_for_date(business_date)
@@ -18105,97 +18588,23 @@ def _run_krx_backfill_missing(
             if max_dates is not None and len(plan) >= max_dates:
                 break
 
-    action = "Would fetch" if dry_run else "Prepared to fetch"
-    missing_endpoint_count = sum(len(missing) for _, missing in plan)
+    payload = _build_krx_backfill_missing_plan_payload(
+        endpoint_selector=endpoint_selector,
+        endpoint_keys=endpoint_keys,
+        lookback_days=lookback_days,
+        start_date=start_date,
+        current_date=current_date,
+        max_dates=max_dates,
+        sleep_seconds=sleep_seconds,
+        plan=plan,
+    )
     if as_json:
-        payload = _build_krx_backfill_missing_plan_payload(
-            endpoint_selector=endpoint_selector,
-            endpoint_keys=endpoint_keys,
-            lookback_days=lookback_days,
-            start_date=start_date,
-            current_date=current_date,
-            max_dates=max_dates,
-            sleep_seconds=sleep_seconds,
-            plan=plan,
-        )
         print(json.dumps(payload, ensure_ascii=False, indent=2))
-        return 0
-    print(f"{action} {missing_endpoint_count} missing KRX endpoint snapshot(s).")
-    print(f"- endpoint_selector: {endpoint_selector}")
-    print(f"- endpoints: {', '.join(endpoint_keys)}")
-    print(f"- lookback_days: {lookback_days}")
-    print(f"- window: {start_date.isoformat()}..{current_date.isoformat()}")
-    print(f"- max_dates: {max_dates if max_dates is not None else '(unbounded)'}")
-    print(f"- sleep_seconds: {sleep_seconds:g}")
-    print(f"- business_dates_with_missing_data: {len(plan)}")
-    for business_date, missing in plan[:20]:
-        print(f"  - {business_date.isoformat()}: {', '.join(missing)}")
-    if len(plan) > 20:
-        print(f"  - ... {len(plan) - 20} more date(s)")
-
-    if dry_run or not plan:
-        return 0
-
-    if not confirm:
-        print("Refusing KRX backfill without --confirm. Use --dry-run to preview request volume.")
-        return 2
-    if not backup_confirmed:
-        print("Refusing KRX backfill without --i-backed-up. Run db-verify and db-backup first.")
-        return 2
-
-    if not config.krx_auth_key:
-        raise RuntimeError("Set STOCK_MONITOR_KRX_AUTH_KEY before calling krx-backfill-missing.")
-
-    processed_dates = 0
-    processed_endpoints = 0
-    incomplete_endpoints = 0
-    total_endpoint_requests = missing_endpoint_count
-    for business_date, missing in plan:
-        for endpoint_key in missing:
-            result = _run_krx_fetch_snapshot(
-                config,
-                repository,
-                endpoint_selector=endpoint_key,
-                business_date=business_date,
-                dry_run=False,
-            )
-            if result != 0:
-                return result
-            processed_endpoints += 1
-            counts_after_fetch = repository.count_krx_snapshot_rows_for_date(business_date)
-            if endpoint_key in _incomplete_krx_daily_endpoints(counts_after_fetch, (endpoint_key,)):
-                incomplete_endpoints += 1
-            if sleep_seconds and processed_endpoints < total_endpoint_requests:
-                time.sleep(sleep_seconds)
-        processed_dates += 1
-
-    if incomplete_endpoints == 0:
-        backfill_status = "success"
-    elif incomplete_endpoints == processed_endpoints:
-        backfill_status = "empty"
     else:
-        backfill_status = "partial"
-    repository.record_operation_event(
-        _operation_event(
-            config,
-            component="krx",
-            event_type="backfill-missing",
-            status=backfill_status,
-            business_date=current_date,
-            detail=(
-                f"endpoint={endpoint_selector}; lookback_days={lookback_days}; "
-                f"dates={processed_dates}; endpoints={processed_endpoints}; "
-                f"incomplete_endpoints={incomplete_endpoints}"
-            ),
-        )
-    )
-    print(
-        "Completed KRX backfill: "
-        f"dates={processed_dates}, endpoints={processed_endpoints}, "
-        f"incomplete_endpoints={incomplete_endpoints}."
-    )
+        print(f"Would fetch {payload['missing_endpoint_count']} missing KRX endpoint snapshot(s).")
+        for item in plan[:20]:
+            print(f"  - {item[0].isoformat()}: {', '.join(item[1])}")
     return 0
-
 
 def _build_krx_backfill_missing_plan_payload(
     *,
@@ -18243,6 +18652,8 @@ def _run_scheduled_krx_daily_backfill(
     dry_run: bool,
     as_json: bool = False,
 ) -> int:
+    if not dry_run:
+        return _krx_openapi_retired("scheduled-krx-daily-backfill", as_json=as_json)
     current = datetime.now(ZoneInfo(config.timezone))
     today = current.date()
     skip_reason = _scheduled_skip_reason(config, today, repository)
@@ -18389,7 +18800,7 @@ def _build_krx_baseline_analysis(
     max_missing_dates: int,
 ) -> dict:
     current = datetime.now(ZoneInfo(config.timezone))
-    current_date = to_date or _latest_publishable_krx_openapi_date(current, config.holiday_overrides)
+    current_date = to_date or previous_business_day(current.date(), config.holiday_overrides)
     start_date = current_date - timedelta(days=lookback_days - 1)
     business_dates = [
         current_date - timedelta(days=offset)
@@ -18499,18 +18910,6 @@ def _build_krx_baseline_analysis(
         ],
         "notes": notes,
     }
-
-
-def _latest_publishable_krx_openapi_date(current: datetime, holiday_overrides: set[date]) -> date:
-    candidate = previous_business_day(current.date(), holiday_overrides)
-    publication_date = next_business_day(candidate, holiday_overrides)
-    if (
-        current.date() < publication_date
-        or current.date() == publication_date
-        and current.time() < KRX_OPENAPI_DAILY_PUBLICATION_TIME
-    ):
-        candidate = previous_business_day(candidate, holiday_overrides)
-    return candidate
 
 
 def _recent_krx_backfill_observations(
@@ -21246,6 +21645,18 @@ def _parse_realtime_first_snapshot_time(value: str) -> datetime_time:
     return datetime_time(hour=parsed.hour, minute=parsed.minute)
 
 
+class _StoredOnlyRealtimeReviewReader:
+    """No token or provider access when the approved shared reader is unavailable."""
+
+    configured = False
+
+    def get_quotes(self, *, priority_date: date, symbols: tuple[str, ...]) -> dict[str, object]:
+        return {
+            "configured": False, "live_fetch": False, "priority_date": priority_date.isoformat(),
+            "quotes": [], "reason": "shared_reader_unavailable",
+        }
+
+
 def _build_realtime_first_review_snapshot_payload(
     config: RuntimeConfig,
     repository: StockMonitorRepository,
@@ -21300,6 +21711,20 @@ def _build_realtime_first_review_snapshot_payload(
         for row in candidate_rows
         if str(row.get("stock_code") or "").strip()
     )
+    # The scheduled review is a reader, never a separate Toss bearer owner.
+    # Reuse the same build-pinned reader as scheduled market briefings; a missing
+    # pin, stale build or unavailable source stays stored-only without fallback.
+    if toss_quote_provider is None:
+        from stock_monitor.notify.briefing_market import approved_reader
+
+        toss_quote_provider = approved_reader()
+        if toss_quote_provider is None:
+            toss_quote_provider = _StoredOnlyRealtimeReviewReader()
+            metadata["toss_observation_mode"] = "stored_only_shared_unavailable"
+        else:
+            metadata["toss_observation_mode"] = "shared_next_reader"
+    else:
+        metadata["toss_observation_mode"] = "explicit_reader"
     toss_context = _build_market_briefing_toss_priority_context(
         config,
         repository,
@@ -23201,7 +23626,7 @@ def _build_next_market_day_observation(config: RuntimeConfig, *, now: datetime |
                 "task_name": "StockMonitor-TelegramCommands",
                 "scheduled_time": "08:00",
                 "verify_after": "08:05",
-                "evidence": "worker_state.telegram_command_loop or live_observation.telegram_command_loop",
+                "evidence": "telegram-command-loop iteration with completed getUpdates and cursor readback",
             },
             {
                 "task_name": "StockMonitor-KrxDailyBackfill",
@@ -23258,9 +23683,13 @@ def _build_market_day_observation_audit(
         current = current.replace(tzinfo=ZoneInfo(config.timezone))
     operator_python_exe = _operator_python_exe_display(config)
     is_observation_business_day = is_business_day(business_date, config.holiday_overrides)
-    events = repository.list_recent_operation_events(limit=1000)
+    events = repository.list_recent_operation_events(limit=1000, exclude_command_iterations=True)
+    iteration = repository.list_operation_events(
+        component="telegram-command-loop", event_type="iteration", business_date=business_date, limit=1,
+    )
+    if iteration and _parse_status_datetime(iteration[0].event_time, config.timezone) <= current:
+        events.extend(iteration)
     deliveries = repository.list_recent_deliveries(limit=500)
-    worker_states = _build_worker_states_snapshot(config, repository, current)
     checks = [
         _build_market_day_observation_check(
             config,
@@ -23268,14 +23697,13 @@ def _build_market_day_observation_audit(
             now=current,
             events=events,
             deliveries=deliveries,
-            worker_states=worker_states,
             key="telegram_command_loop",
             task_name="StockMonitor-TelegramCommands",
             scheduled_time="08:00",
             verify_after="08:05",
             component="telegram-command-loop",
-            event_types={"time-window", "run-guard", "iteration"},
-            evidence_label="worker_state.telegram_command_loop or operation_events telegram-command-loop",
+            event_types={"iteration"},
+            evidence_label="operation_events telegram-command-loop verified iteration",
         ),
         _build_market_day_observation_check(
             config,
@@ -23283,7 +23711,6 @@ def _build_market_day_observation_audit(
             now=current,
             events=events,
             deliveries=deliveries,
-            worker_states=worker_states,
             key="krx_daily_backfill",
             task_name="StockMonitor-KrxDailyBackfill",
             scheduled_time="08:10",
@@ -23298,7 +23725,6 @@ def _build_market_day_observation_audit(
             now=current,
             events=events,
             deliveries=deliveries,
-            worker_states=worker_states,
             key="notify",
             task_name="StockMonitor-Notify",
             scheduled_time="08:20",
@@ -23313,7 +23739,6 @@ def _build_market_day_observation_audit(
             now=current,
             events=events,
             deliveries=deliveries,
-            worker_states=worker_states,
             key="poll",
             task_name="StockMonitor-Poll",
             scheduled_time="08:30~16:30",
@@ -23328,7 +23753,6 @@ def _build_market_day_observation_audit(
             now=current,
             events=events,
             deliveries=deliveries,
-            worker_states=worker_states,
             key="krx_mentioned_flow_backfill",
             task_name="StockMonitor-KrxMentionedFlowBackfill",
             scheduled_time="16:00",
@@ -23402,7 +23826,6 @@ def _build_market_day_observation_check(
     now: datetime,
     events: list[OperationEvent],
     deliveries: list[DeliveryLog],
-    worker_states: dict[str, dict],
     key: str,
     task_name: str,
     scheduled_time: str,
@@ -23425,21 +23848,6 @@ def _build_market_day_observation_check(
             "evidence": None,
             "evidence_source": evidence_label,
         }
-
-    if key == "telegram_command_loop":
-        worker_evidence = _market_day_telegram_worker_evidence(config, business_date, worker_states)
-        if worker_evidence:
-            return {
-                "key": key,
-                "task_name": task_name,
-                "scheduled_time": scheduled_time,
-                "verify_after": verify_after,
-                "verify_after_at": verify_at.isoformat(),
-                "evidence_status": worker_evidence["status"],
-                "evidence_summary": worker_evidence["summary"],
-                "evidence": worker_evidence["evidence"],
-                "evidence_source": evidence_label,
-            }
 
     if key == "notify":
         delivery_evidence = _market_day_notify_delivery_evidence(business_date, deliveries)
@@ -23494,33 +23902,6 @@ def _market_day_evidence_summary(event: OperationEvent | None) -> str:
     if event is None:
         return "no evidence after verify_after"
     return f"{event.component}.{event.event_type} {event.status} at {event.event_time.isoformat()}"
-
-
-def _market_day_telegram_worker_evidence(
-    config: RuntimeConfig,
-    business_date: date,
-    worker_states: dict[str, dict],
-) -> dict[str, object] | None:
-    worker = worker_states.get(TELEGRAM_COMMAND_LOOP_WORKER)
-    if not worker:
-        return None
-    updated_at = _parse_status_datetime(worker.get("updated_at"), config.timezone)
-    if not updated_at or updated_at.date() != business_date:
-        return None
-    worker_status = str(worker.get("status") or "unknown")
-    evidence_status = "failed" if worker_status == "error" else "observed"
-    return {
-        "status": evidence_status,
-        "summary": f"worker_state {worker_status} at {updated_at.isoformat()}",
-        "evidence": {
-            "event_time": updated_at.isoformat(),
-            "component": "telegram-command-loop",
-            "event_type": "worker-state",
-            "status": worker_status,
-            "business_date": business_date.isoformat(),
-            "detail": f"last_success_at={worker.get('last_success_at') or '-'}",
-        },
-    }
 
 
 def _market_day_notify_delivery_evidence(
@@ -24034,10 +24415,11 @@ def _build_market_briefing_message(
                 timeout_seconds=config.telegram_timeout_seconds,
                 show_timezone=False,
                 compact_slot=slot,
+                scheduled=True,
             ),
             [
-                f"후보·뉴스 근거 https://report.kr-stock.site/daily/{business_date.isoformat()}/candidates",
-                "최근 저장 시장·ETF https://report.kr-stock.site/market",
+                f"후보·뉴스 근거 {os.environ.get('STOCK_MONITOR_PUBLIC_ORIGIN', '').rstrip('/')}/daily/{business_date.isoformat()}/candidates",
+                "최근 저장 시장·ETF /market",
             ],
         ]
         message = "\n\n".join("\n".join(section) for section in sections if section)
@@ -24053,6 +24435,7 @@ def _build_market_briefing_message(
             naver_quote_fetcher=naver_quote_fetcher,
             timeout_seconds=config.telegram_timeout_seconds,
             show_timezone=scheduled_at is None,
+            scheduled=scheduled_at is not None,
         )
         if include_live_candidate_quotes
         else []
@@ -24416,6 +24799,7 @@ def _build_market_briefing_priority_candidate_lines(
     timeout_seconds: float,
     show_timezone: bool = True,
     compact_slot: str | None = None,
+    scheduled: bool = False,
 ) -> list[str]:
     compact = compact_slot is not None
     if not candidate_rows:
@@ -24480,7 +24864,11 @@ def _build_market_briefing_priority_candidate_lines(
                     lines.append("- Naver 시세 참고: 이번 회차에 확인하지 못했습니다.")
             else:
                 quote_time_kst = _market_briefing_datetime_kst(quote.trade_time)
-                if quote_time_kst is not None and quote_time_kst.date() == business_date:
+                if (quote_time_kst is not None and quote_time_kst.date() == business_date
+                        and (not scheduled or (
+                            quote.stock_code == stock_code and quote_time_kst.hour >= 9
+                            and timedelta(0) <= datetime.now(ZoneInfo("Asia/Seoul")) - quote_time_kst <= timedelta(minutes=5)
+                        ))):
                     if not compact:
                         lines.append(f"- Naver 시세 참고: {_format_market_briefing_naver_quote(quote, show_timezone=show_timezone)}")
                     elif quote.current_price is not None and quote.current_price > 0 and quote_time_kst.time() != datetime_time():
@@ -24994,7 +25382,10 @@ def _build_market_briefing_source_freshness_summary(
     toss_context: dict[str, object] | None = None,
     summaries: list[DailyStockSummary] | None = None,
     priority_stock_codes: tuple[str, ...] | list[str] | None = None,
+    now: datetime | None = None,
 ) -> dict:
+    current = now or datetime.now(ZoneInfo("Asia/Seoul"))
+    capture_state = _web_view_toss_capture_state(repository, business_date, include_event_time=True)
     if report_count is None:
         report_count = sum(summary.mention_count for summary in repository.list_daily_summaries(business_date))
     summary = _build_web_view_source_freshness_summary(
@@ -25019,6 +25410,9 @@ def _build_market_briefing_source_freshness_summary(
             if summaries is not None
             else None
         ),
+        repository=repository,
+        capture_state=capture_state,
+        now=current,
     )
     toss_market_item = next(
         (item for item in summary.get("items", []) if isinstance(item, dict) and item.get("key") == "toss_market"),
@@ -25026,7 +25420,8 @@ def _build_market_briefing_source_freshness_summary(
     )
     _apply_toss_capture_state_to_freshness_item(
         toss_market_item,
-        _web_view_toss_capture_state(repository, business_date),
+        capture_state,
+        now=current,
     )
     if not toss_context:
         return summary
@@ -25281,61 +25676,141 @@ def _send_market_briefing_message(
     source: str,
     channel: str = MARKET_BRIEFING_DELIVERY_CHANNEL,
     allow_ambiguous_repeat: bool = False,
-) -> str:
+    window_valid: Callable[[datetime], bool] | None = None,
+) -> str | None:
+    from stock_monitor.notify.paper_briefing import MAX_MESSAGE_UNITS, message_units
+
+    if not message.strip() or message_units(message) > MAX_MESSAGE_UNITS:
+        repository.record_operation_event(_operation_event(
+            config, component="market-briefing", event_type="message-size", status="failed",
+            business_date=business_date, detail=f"source={source}; utf16_units={message_units(message)}",
+        ))
+        raise ValueError("market briefing exceeds the single-message contract")
     if not config.telegram_bot_token or not config.telegram_chat_id:
         raise RuntimeError(
             "Telegram configuration is missing. Set STOCK_MONITOR_TELEGRAM_BOT_TOKEN and "
             "STOCK_MONITOR_TELEGRAM_CHAT_ID."
         )
     attempted_at = datetime.now(ZoneInfo(config.timezone))
+    if window_valid and not window_valid(attempted_at):
+        return None
+    if window_valid is not None and not allow_ambiguous_repeat:
+        with repository.connect() as connection:
+            prior = connection.execute(
+                """
+                SELECT 1 FROM delivery_log
+                WHERE business_date=? AND channel=? AND instr(detail, 'rate_limit_retry_used=1')>0
+                LIMIT 1
+                """,
+                (business_date.isoformat(), channel),
+            ).fetchone()
+        if prior:
+            raise RuntimeError("Telegram scheduled retry budget is already spent for this slot.")
     previous_success = repository.has_successful_delivery(business_date, channel)
     attempt_id = repository.claim_delivery(
         business_date,
         channel,
         claimed_at=attempted_at,
         stale_before=attempted_at - timedelta(seconds=config.telegram_timeout_seconds + 30),
-        detail=f"source={source}; market briefing",
+        detail=(
+            f"source={source}; market briefing; "
+            f"message_sha256={hashlib.sha256(message.encode('utf-8')).hexdigest()}; "
+            f"utf16_units={message_units(message)}"
+        ),
         allow_ambiguous_repeat=allow_ambiguous_repeat,
-        allow_sent_repeat=True,
+        allow_sent_repeat=window_valid is None,
     )
     if attempt_id is None:
         raise RuntimeError("Telegram delivery is already in progress or requires operator review.")
-    try:
-        message_id = send_telegram_message(
-            config.telegram_bot_token,
-            config.telegram_chat_id,
-            message,
-            timeout_seconds=config.telegram_timeout_seconds,
-            max_retries=1,
-            retry_delay_seconds=config.telegram_retry_delay_seconds,
-        )
-    except Exception as exc:
-        ambiguous_send = _is_ambiguous_telegram_send_error(exc)
-        error_detail = str(exc)
-        repository.update_delivery_attempt(
-            attempt_id,
-            status="ambiguous" if ambiguous_send else "failed",
-            delivered_at=attempted_at,
-            message_id=None,
-            detail=f"source={source}; {error_detail}",
-        )
-        repository.record_operation_event(
-            _operation_event(
-                config,
-                component="market-briefing",
-                event_type="telegram-send",
-                status="ambiguous" if ambiguous_send else "failed",
-                business_date=business_date,
-                detail=f"source={source}; ambiguous_send={str(ambiguous_send).lower()}; {error_detail}",
+    if window_valid:
+        before_post = datetime.now(ZoneInfo(config.timezone))
+        if not window_valid(before_post):
+            repository.update_delivery_attempt(
+                attempt_id, status="failed", delivered_at=before_post, message_id=None,
+                detail=f"source={source}; slot expired before Telegram POST",
             )
-        )
-        raise
+            return None
+    message_id = None
+    for attempt in range(2):
+        try:
+            message_id = send_telegram_message(
+                config.telegram_bot_token,
+                config.telegram_chat_id,
+                message,
+                timeout_seconds=config.telegram_timeout_seconds,
+                max_retries=1,
+                retry_delay_seconds=config.telegram_retry_delay_seconds,
+            )
+            break
+        except Exception as exc:
+            retry_after = getattr(exc, "retry_after_seconds", None)
+            rate_limited = isinstance(exc, TelegramRequestError) and exc.status_code == 429
+            if (attempt == 0 and not allow_ambiguous_repeat and window_valid is not None and rate_limited
+                    and not exc.ambiguous and exc.error_kind == "HTTPError 429" and source.startswith("scheduled:")
+                    and source.removeprefix("scheduled:") in SCHEDULED_MARKET_BRIEFING_SLOT_TIMES
+                    and type(retry_after) is int and 0 < retry_after <= 30):
+                retry_at = datetime.now(ZoneInfo(config.timezone)) + timedelta(seconds=retry_after)
+                start, end = _market_briefing_slot_window(source.removeprefix("scheduled:"))
+                if window_valid(retry_at) and retry_at.date() == business_date and start <= retry_at.time() <= end:
+                    # A stopped process leaves the same in-flight row for ambiguous-send review.
+                    repository.update_delivery_attempt(
+                        attempt_id, status="sending", delivered_at=attempted_at, message_id=None,
+                        detail=(f"source={source}; definite 429; rate_limit_retry_used=1; retry_after={retry_after}; "
+                                f"message_sha256={hashlib.sha256(message.encode('utf-8')).hexdigest()}; "
+                                f"utf16_units={message_units(message)}"),
+                    )
+                    time.sleep(retry_after)
+                    retry_now = datetime.now(ZoneInfo(config.timezone))
+                    if window_valid(retry_now) and retry_now.date() == business_date and start <= retry_now.time() <= end:
+                        attempted_at = retry_now
+                        continue
+                repository.update_delivery_attempt(
+                    attempt_id, status="failed", delivered_at=datetime.now(ZoneInfo(config.timezone)),
+                    message_id=None,
+                    detail=(
+                        f"source={source}; definite 429; rate_limit_retry_used=1; retry window expired; "
+                        f"message_sha256={hashlib.sha256(message.encode('utf-8')).hexdigest()}; "
+                        f"utf16_units={message_units(message)}"
+                    ),
+                )
+                return None
+            ambiguous_send = _is_ambiguous_telegram_send_error(exc)
+            error_detail = exc.error_kind if isinstance(exc, TelegramRequestError) else type(exc).__name__
+            repository.update_delivery_attempt(
+                attempt_id,
+                status="ambiguous" if ambiguous_send else "failed",
+                delivered_at=attempted_at,
+                message_id=None,
+                detail=(
+                    f"source={source}; {error_detail}; rate_limit_retry_used={int(attempt > 0 or rate_limited)}; "
+                    f"message_sha256={hashlib.sha256(message.encode('utf-8')).hexdigest()}; "
+                    f"utf16_units={message_units(message)}"
+                ),
+            )
+            repository.record_operation_event(
+                _operation_event(
+                    config,
+                    component="market-briefing",
+                    event_type="telegram-send",
+                    status="ambiguous" if ambiguous_send else "failed",
+                    business_date=business_date,
+                    detail=f"source={source}; ambiguous_send={str(ambiguous_send).lower()}; {error_detail}",
+                )
+            )
+            raise
+    if message_id is None:
+        raise RuntimeError("Telegram retry ended without a message result.")
     repository.update_delivery_attempt(
         attempt_id,
         status="sent_repeat" if previous_success else "sent",
         delivered_at=attempted_at,
         message_id=str(message_id),
-        detail=f"source={source}; market briefing",
+        detail=(
+            f"source={source}; market briefing; "
+            f"rate_limit_retry_used={int(attempt > 0)}; "
+            f"message_sha256={hashlib.sha256(message.encode('utf-8')).hexdigest()}; "
+            f"utf16_units={message_units(message)}"
+        ),
     )
     repository.record_operation_event(
         _operation_event(
@@ -25430,6 +25905,17 @@ def _run_scheduled_market_briefing_slot(
             print(f"Skipping market briefing {slot}: {detail}")
             return 0
     window_start, window_end = _market_briefing_slot_window(slot)
+    def window_valid(at: datetime) -> bool:
+        clock = at.timetz().replace(tzinfo=None)
+        if at.date() == today and clock >= window_start and (allow_late or clock <= window_end):
+            return True
+        if not dry_run:
+            repository.record_operation_event(_operation_event(
+                config, component=component, event_type="window-expired", status="failed", business_date=today,
+                detail=f"slot={slot}; started={now.isoformat()}; stopped={at.isoformat()}; no_post=true",
+            ))
+        return False
+
     current_time = now.timetz().replace(tzinfo=None)
     if current_time < window_start:
         detail = (
@@ -25478,19 +25964,22 @@ def _run_scheduled_market_briefing_slot(
         return 0
 
     if not dry_run:
-        news_collection = _collect_scheduled_market_briefing_news_observations(
-            config,
-            repository,
-            business_date=today,
-            limit=min(max(limit, 1), 2),
-        )
-        collection_status = "completed" if news_collection.get("ok") else "failed"
+        try:
+            news_collection = _collect_scheduled_market_briefing_news_observations(
+                config, repository, business_date=today, limit=min(max(limit, 1), 2),
+            )
+        except (OSError, ValueError, RuntimeError, sqlite3.Error, subprocess.SubprocessError) as error:
+            news_collection = {"collection_status":"failed", "checks":[type(error).__name__],
+                               "target_stock_codes":[], "ok":False}
+        collection_status = str(news_collection.get("collection_status") or "unverified")
         collection_detail = (
             f"saved_observation_count={int(news_collection.get('saved_observation_count') or 0)}; "
-            f"saved_evidence_count={int(news_collection.get('saved_evidence_count') or 0)}"
+            f"saved_evidence_count={int(news_collection.get('saved_evidence_count') or 0)}; "
+            f"verified_targets={int(news_collection.get('verified_targets') or 0)}/"
+            f"{len(news_collection.get('target_stock_codes') or [])}; full_day_complete=false"
         )
-        if news_collection.get("error"):
-            collection_detail += f"; error={str(news_collection['error'])}"
+        if news_collection.get("checks"):
+            collection_detail += "; checks=" + ",".join(news_collection["checks"])
         repository.record_operation_event(
             _operation_event(
                 config,
@@ -25502,21 +25991,43 @@ def _run_scheduled_market_briefing_slot(
             )
         )
 
+    if not window_valid(datetime.now(ZoneInfo(config.timezone))):
+        return 1
     candidate_stock_codes = tuple(
         str(code).strip()
         for code in news_collection.get("target_stock_codes") or []
         if re.fullmatch(r"\d{6}", str(code).strip())
     )
+    from stock_monitor.notify.briefing_market import approved_reader
+    shared_reader = None if dry_run else approved_reader()
     message = _build_market_briefing_message(
         config,
         repository,
         business_date=today,
         limit=limit,
         slot=slot,
-        include_live_candidate_quotes=True,
+        # Never let the scheduled process construct its own Toss client.
+        toss_quote_provider=shared_reader,
+        toss_context=None if shared_reader is not None else {"payload": {}, "market_context": {}, "names_by_symbol": {}},
+        include_live_candidate_quotes=not dry_run,
         candidate_stock_codes=candidate_stock_codes or None,
         scheduled_at=now,
     )
+    from stock_monitor.notify.paper_briefing import append_section, scheduled_section
+
+    paper_now = datetime.now(ZoneInfo(config.timezone))
+    if not window_valid(paper_now):
+        return 1
+    paper_lines = scheduled_section(now=paper_now, preview=dry_run)
+    news_state = news_collection.get("collection_status")
+    if news_state:
+        label = {"sample_verified":"현재 표본 확인", "sample_no_match":"확인한 표본에서 일치 기사 없음",
+                 "partial":"일부 자료만 확인", "no_targets":"관찰 후보 없음"}.get(news_state, "수집 근거 미확인")
+        verified = int(news_collection.get("verified_targets") or 0)
+        coverage = f" · {verified}/{len(candidate_stock_codes)}종목" if candidate_stock_codes else ""
+        paper_lines.append(f"- 후보 뉴스 {label}{coverage} · 당일 전체 수집 미확정")
+    message = append_section(message, [line for line in paper_lines if not _collect_market_briefing_message_issues(line)])
+    _ensure_market_briefing_message_public_safe(message)
     if dry_run:
         print(message)
         return 0
@@ -25546,7 +26057,10 @@ def _run_scheduled_market_briefing_slot(
             source=send_source,
             channel=send_channel,
             allow_ambiguous_repeat=allow_repeat,
+            window_valid=window_valid,
         )
+        if message_id is None:
+            return 1
     print(f"Market briefing {slot} sent with message_id={message_id}")
     return 0
 
@@ -28757,6 +29271,13 @@ def _collect_web_view_news_observations(
             for row in list(candidate_snapshot.get("rows") or [])[:limit]
         ]
     )
+    if not stock_codes:
+        return HTTPStatus.OK, {
+            "surface":"web-view-news-observation-collect", "ok":False, "business_date":business_date.isoformat(),
+            "target_stock_codes":[], "target_stock_count":0, "live_fetch":False, "writes_db":False,
+            "saved_observation_count":0, "saved_evidence_count":0, "items":[],
+            "verification":{"collection_status":"no_targets", "verified_targets":0, "checks":[]},
+        }
     args = argparse.Namespace(
         date=business_date,
         limit=limit,
@@ -28767,6 +29288,7 @@ def _collect_web_view_news_observations(
         confirm_save=True,
         format="json",
     )
+    started = datetime.now(ZoneInfo(config.timezone))
     stdout = io.StringIO()
     with redirect_stdout(stdout):
         exit_code = _run_news_intelligence_briefing_collect(args)
@@ -28775,7 +29297,11 @@ def _collect_web_view_news_observations(
         raw_payload = json.loads(raw_output) if raw_output else {}
     except json.JSONDecodeError:
         raw_payload = {"error": "news collect did not return JSON"}
+    if not isinstance(raw_payload, dict):
+        raw_payload = {"error": "invalid news collection receipt"}
     ok = exit_code == 0 and int(raw_payload.get("saved_observation_count") or 0) > 0
+    verification = _verify_briefing_news(repository, business_date, stock_codes, raw_payload, started,
+                                         datetime.now(ZoneInfo(config.timezone)), ok)
     summary = _build_web_view_news_observation_summary(
         repository,
         business_date,
@@ -28784,6 +29310,7 @@ def _collect_web_view_news_observations(
     payload = {
         "surface": "web-view-news-observation-collect",
         "ok": ok,
+        "verification": verification,
         "operator_triggered": True,
         "live_fetch": bool(raw_payload.get("live_fetch", True)),
         "writes_db": bool(raw_payload.get("writes_db", False)),
@@ -28817,6 +29344,65 @@ def _collect_web_view_news_observations(
     return (HTTPStatus.OK if ok else HTTPStatus.BAD_GATEWAY), payload
 
 
+def _verify_briefing_news(
+    repository: StockMonitorRepository, day: date, codes: list[str], raw: dict, started: datetime,
+    finished: datetime, ok: bool,
+) -> dict[str, object]:
+    """Reconcile this bounded five-source sample. It cannot certify full-day coverage."""
+    from stock_monitor.news.collectors import build_naver_news_request_specs
+
+    expected = {spec.source.value for spec in build_naver_news_request_specs(day)}
+    items = [row for row in raw.get("items") or [] if isinstance(row, dict)]
+    verified = saved = evidence_count = 0
+    checks = []
+    for code in codes:
+        entries = [row for row in items if row.get("stock_code") == code and row.get("saved") is True]
+        if len(entries) != 1 or not re.fullmatch(r"\d{6}", code):
+            checks.append("missing_target")
+            continue
+        item = entries[0]
+        runs = repository.list_news_intelligence_runs(target_date=day, stock_code=code, limit=1)
+        run = runs[0] if runs else None
+        if (not run or run.run_id != item.get("saved_run_id") or not run.live_fetch or run.matched_count < 0
+                or run.created_at.utcoffset() is None or not started <= run.created_at <= finished
+                or run.created_at.astimezone(started.tzinfo).date() != day
+                or run.source_mode != "naver_5_lane_preview" or run.page_limit != 1):
+            checks.append(f"{code}:run_unverified")
+            continue
+        evidence = repository.list_report_linked_news_evidence(run_id=run.run_id, limit=run.matched_count+1)
+        if (type(item.get("matched_count")) is not int or type(item.get("saved_evidence_count")) is not int
+                or len(evidence) != run.matched_count or run.matched_count != item.get("matched_count")
+                or len(evidence) != item.get("saved_evidence_count")
+                or any(e.target_date != day or e.stock_code != code or e.source_lane not in expected
+                       or e.created_at != run.created_at or e.published_at.utcoffset() is None
+                       or e.published_at.astimezone(started.tzinfo).date() != day
+                       or e.published_at > run.created_at for e in evidence)):
+            checks.append(f"{code}:evidence_unverified")
+            continue
+        saved += 1
+        evidence_count += len(evidence)
+        lanes = [lane for lane in item.get("source_checks") or [] if isinstance(lane, dict)]
+        valid = {lane["source"] for lane in lanes if isinstance(lane.get("source"), str)
+                 and lane.get("target_date") == day.isoformat() and lane.get("fetched") is True
+                 and lane.get("error") is False and type(lane.get("parsed_count")) is int and lane["parsed_count"] > 0}
+        if (len(lanes) != len(expected) or valid != expected
+                or sum(lane["parsed_count"] for lane in lanes) != run.parsed_count
+                or not 0 <= run.matched_count <= run.deduped_count <= run.parsed_count):
+            checks.append(f"{code}:source_gap=" + "+".join(sorted(expected - valid)))
+            continue
+        verified += 1
+        checks.append(f"{code}:verified")
+    if (codes and verified == len(codes) and ok and not raw.get("error") and raw.get("writes_db") is True
+            and all(type(raw.get(k)) is int for k in ("target_stock_count","saved_observation_count","saved_evidence_count"))
+            and raw.get("live_fetch") is True and len(items) == raw.get("target_stock_count") == len(codes)
+            and raw.get("saved_observation_count") == saved and raw.get("saved_evidence_count") == evidence_count):
+        state = "sample_verified" if evidence_count else "sample_no_match"
+    else:
+        state = "partial" if saved else "failed"
+    return {"collection_status":state, "verified_targets":verified, "checks":checks,
+            "verified_observation_count":saved, "verified_evidence_count":evidence_count}
+
+
 def _collect_scheduled_market_briefing_news_observations(
     config: RuntimeConfig,
     repository: StockMonitorRepository,
@@ -28830,10 +29416,12 @@ def _collect_scheduled_market_briefing_news_observations(
         business_date=business_date,
         limit=min(max(limit, 1), 2),
     )
+    proof = payload.get("verification") or {}
     return {
-        "ok": status == HTTPStatus.OK and payload.get("ok") is True,
-        "saved_observation_count": int(payload.get("saved_observation_count") or 0),
-        "saved_evidence_count": int(payload.get("saved_evidence_count") or 0),
+        **proof,
+        "ok": status == HTTPStatus.OK and proof.get("collection_status") in {"sample_verified", "sample_no_match"},
+        "saved_observation_count": int(proof.get("verified_observation_count") or 0),
+        "saved_evidence_count": int(proof.get("verified_evidence_count") or 0),
         "target_stock_codes": list(payload.get("target_stock_codes") or []),
         "error": payload.get("error"),
     }
@@ -35009,7 +35597,7 @@ def build_operator_status_snapshot(
     raw_scheduler_tasks = scheduler_tasks if scheduler_tasks is not None else _load_scheduler_task_statuses(config.scheduler_task_prefix)
     classified_scheduler_tasks = _classify_scheduler_task_statuses(config, repository, current, raw_scheduler_tasks)
     worker_states = _build_worker_states_snapshot(config, repository, current)
-    live_events = repository.list_recent_operation_events(limit=max(100, limit))
+    live_events = repository.list_recent_operation_events(limit=max(100, limit), exclude_command_iterations=True)
     live_observation = _build_live_observation_snapshot(
         config,
         repository,
@@ -35267,7 +35855,13 @@ def _build_operator_recovery_actions(
         )
 
     telegram_state = worker_states.get("telegram_command_loop") or {}
-    if telegram_state.get("is_stale") or telegram_state.get("status") == "error":
+    if telegram_state.get("status") in {"lock_busy", "send_ambiguous"}:
+        actions.append({
+            "key": "review_telegram_poll", "severity": "attention", "title": "텔레그램 처리 기록 확인",
+            "detail": "중복 실행 여부와 마지막 조회·커서 저장을 확인하세요. 수신 불명 답변은 재발송하지 마세요.",
+            "safe_next_step": "Review the worker generation and latest iteration.", "control": None,
+        })
+    elif telegram_state.get("is_stale") or telegram_state.get("status") == "error":
         actions.append(
             {
                 "key": "restart_telegram_commands",
@@ -35820,7 +36414,10 @@ def build_web_view_daily_snapshot(
     category_contract = _web_view_category_contract(sectors + themes, category_mapping=category_mapping)
     mood = _build_market_mood_snapshot(business_date, summaries, sectors)
     watch_candidates = _build_web_view_watch_candidates(summaries)
-    recent_toss_snapshot_dates = repository.list_recent_toss_market_snapshot_dates(on_or_before=business_date, limit=3)
+    recent_toss_snapshot_dates = [
+        day for day in repository.list_recent_toss_market_snapshot_dates(on_or_before=business_date, limit=3)
+        if _verified_toss_day(repository, day)
+    ]
     toss_capture_state = _web_view_toss_capture_state(repository, business_date)
     recent_toss_etf_snapshot_dates = repository.list_recent_toss_etf_snapshot_dates(
         on_or_before=business_date, limit=1
@@ -35901,6 +36498,9 @@ def build_web_view_daily_snapshot(
         summaries=summaries,
         priority_stock_codes=priority_stock_codes,
     )
+    toss_freshness_capture_state = _web_view_toss_capture_state(
+        repository, business_date, include_event_time=True,
+    )
     source_freshness_summary = _build_web_view_source_freshness_summary(
         business_date=business_date,
         report_count=report_count,
@@ -35909,12 +36509,14 @@ def build_web_view_daily_snapshot(
         recent_flow_dates=recent_flow_dates,
         toss_openapi_ready=_web_view_toss_openapi_ready(config),
         investor_flow_item=investor_flow_item,
+        repository=repository,
+        capture_state=toss_freshness_capture_state,
+        now=current,
     )
-    if toss_capture_state:
-        toss_market_item = next(
-            item for item in source_freshness_summary["items"] if item.get("key") == "toss_market"
-        )
-        _apply_toss_capture_state_to_freshness_item(toss_market_item, toss_capture_state)
+    toss_market_item = next(
+        item for item in source_freshness_summary["items"] if item.get("key") == "toss_market"
+    )
+    _apply_toss_capture_state_to_freshness_item(toss_market_item, toss_freshness_capture_state, now=current)
     return {
         "now": current.isoformat(),
         "timezone": config.timezone,
@@ -35989,6 +36591,108 @@ def build_web_view_daily_snapshot(
     }
 
 
+def _web_view_stored_receipt_evidence(
+    repository: StockMonitorRepository,
+    reference_dates: dict[str, date | None],
+    capture_state: dict[str, object] | None,
+    now: datetime,
+) -> dict[str, dict[str, object]]:
+    sources = {
+        "toss_market": (
+            ("toss_market_context_snapshots", "checked_at", None),
+            ("stock_market_daily", "fetched_at", "(change_amount IS NOT NULL OR change_percent IS NOT NULL OR volume IS NOT NULL OR turnover IS NOT NULL OR market_cap IS NOT NULL OR listed_shares IS NOT NULL OR open_price IS NOT NULL OR high_price IS NOT NULL OR low_price IS NOT NULL)"),
+            ("market_index_daily", "fetched_at", None),
+        ),
+        "toss_etf": (("etf_daily_snapshots", "fetched_at", None),),
+        "investor_flow": (
+            ("stock_investor_flow_daily", "fetched_at", None),
+            ("market_investor_flow_daily", "fetched_at", None),
+            ("investor_net_buy_top_daily", "fetched_at", None),
+        ),
+    }
+    current = now if now.tzinfo is not None else now.replace(tzinfo=ZoneInfo("Asia/Seoul"))
+    output: dict[str, dict[str, object]] = {}
+    with repository.read_session(), repository.connect() as connection:
+        connection.execute("PRAGMA query_only = ON")
+        if not connection.in_transaction:
+            connection.execute("BEGIN")
+        for key, tables in sources.items():
+            reference_date = reference_dates.get(key)
+            if reference_date is None:
+                receipts = []
+            else:
+                clauses = [
+                    "SELECT " + column + " AS known_at FROM " + table +
+                    " WHERE business_date = ? AND source = ?" + (" AND " + filter_sql if filter_sql else "")
+                    for table, column, filter_sql in tables
+                ]
+                receipts = connection.execute(
+                    "SELECT known_at FROM (" + " UNION ALL ".join(clauses) + ")",
+                    tuple(value for _ in tables for value in (reference_date.isoformat(), "toss_openapi")),
+                ).fetchall()
+            row_count = len(receipts)
+            valid = []
+            for receipt in receipts:
+                raw = receipt[0]
+                if not isinstance(raw, str):
+                    continue
+                try:
+                    parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+                except (ValueError, TypeError, OverflowError):
+                    continue
+                if parsed.tzinfo is not None and parsed.utcoffset() is not None:
+                    valid.append((raw, parsed))
+            valid.sort(key=lambda entry: entry[1].timestamp(), reverse=True)
+            latest = valid[0] if valid else None
+            age = int(current.timestamp() - latest[1].timestamp()) if latest and latest[1] <= current else None
+            capture_status = capture_state.get("status") if capture_state else None
+            missing = capture_state.get("missing_domains", []) if capture_state else []
+            if row_count:
+                state = "present"
+            elif capture_status == "empty" or capture_status in {"complete", "completed"} and not missing:
+                state = "empty"
+            elif capture_status in {"partial", "failed"}:
+                state = capture_status
+            else:
+                state = "missing" if capture_state else "unknown"
+            output[key] = {
+                "state": state,
+                "row_count": row_count,
+                "known_at": latest[0] if latest and age is not None else None,
+                "age_seconds": age,
+                "time_state": "no_receipt" if not row_count else "unverified" if not latest else "future" if age is None else "verified",
+                "unverified_count": row_count - len(valid),
+            }
+    return output
+
+
+def _web_view_capture_proof(capture_state: dict[str, object] | None, now: datetime) -> dict[str, object]:
+    status = capture_state.get("status") if capture_state else None
+    raw = capture_state.get("event_time") if capture_state else None
+    current = now if now.tzinfo is not None else now.replace(tzinfo=ZoneInfo("Asia/Seoul"))
+    known_at = None
+    age_seconds = None
+    time_state = "unverified"
+    if isinstance(raw, str):
+        try:
+            parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+            if parsed.tzinfo is not None and parsed.utcoffset() is not None:
+                if parsed <= current:
+                    known_at = raw
+                    age_seconds = int(current.timestamp() - parsed.timestamp())
+                    time_state = "verified"
+                else:
+                    time_state = "future"
+        except (ValueError, TypeError, OverflowError):
+            pass
+    return {
+        "status": status or "unknown",
+        "known_at": known_at,
+        "age_seconds": age_seconds,
+        "time_state": time_state,
+    }
+
+
 def _build_web_view_source_freshness_summary(
     *,
     business_date: date,
@@ -35998,12 +36702,23 @@ def _build_web_view_source_freshness_summary(
     recent_flow_dates: list[date],
     toss_openapi_ready: bool = False,
     investor_flow_item: dict[str, object] | None = None,
+    stored_evidence: dict[str, dict[str, object]] | None = None,
+    repository: StockMonitorRepository | None = None,
+    capture_state: dict[str, object] | None = None,
+    now: datetime | None = None,
 ) -> dict:
     toss_reference_date = recent_toss_snapshot_dates[0] if recent_toss_snapshot_dates else None
     toss_etf_reference_date = recent_toss_etf_snapshot_dates[0] if recent_toss_etf_snapshot_dates else None
     flow_reference_date = recent_flow_dates[0] if recent_flow_dates else None
     report_reference_date = business_date if report_count > 0 else None
-    return {
+    current = now or datetime.now(ZoneInfo("Asia/Seoul"))
+    if repository is not None:
+        stored_evidence = _web_view_stored_receipt_evidence(repository, {
+            "toss_market": toss_reference_date,
+            "toss_etf": toss_etf_reference_date,
+            "investor_flow": flow_reference_date,
+        }, capture_state, current)
+    result = {
         "source": "stored_source_freshness",
         "read_only": True,
         "business_date": business_date.isoformat(),
@@ -36073,6 +36788,15 @@ def _build_web_view_source_freshness_summary(
             },
         ],
     }
+    if stored_evidence:
+        for item in result["items"]:
+            if item.get("key") in stored_evidence:
+                item["stored_evidence"] = stored_evidence[item["key"]]
+    proof = _web_view_capture_proof(capture_state, current)
+    for item in result["items"]:
+        if item.get("key") in {"toss_market", "toss_etf", "investor_flow"}:
+            item["capture_proof"] = proof
+    return result
 
 
 def _web_view_toss_openapi_ready(config: RuntimeConfig) -> bool:
@@ -36751,6 +37475,7 @@ def _build_decision_journal_dry_run_payload(
     rows = list(candidate_snapshot.get("rows") or [])
     summaries = [summary for summary in repository.list_daily_summaries(resolved_date) if summary.stock_code]
     report_count = sum(summary.mention_count for summary in summaries)
+    source_capture_state = _web_view_toss_capture_state(repository, resolved_date, include_event_time=True)
     source_freshness = _build_web_view_source_freshness_summary(
         business_date=resolved_date,
         report_count=report_count,
@@ -36774,7 +37499,14 @@ def _build_decision_journal_dry_run_payload(
                 if row.get("selected") is True and str(row.get("stock_code") or "").strip()
             ],
         ),
+        repository=repository,
+        capture_state=source_capture_state,
+        now=generated_at,
     )
+    toss_market_item = next(
+        item for item in source_freshness["items"] if item.get("key") == "toss_market"
+    )
+    _apply_toss_capture_state_to_freshness_item(toss_market_item, source_capture_state, now=generated_at)
     candidates = [
         _decision_journal_candidate_from_web_view_row(row, rank=index + 1, business_date=resolved_date)
         for index, row in enumerate(rows)
@@ -37862,11 +38594,15 @@ def _build_web_view_news_observation_summary(
         for run in representative_runs
     ]
     if not evidence_rows:
-        display_label = "뉴스 수집 완료"
-        reason = "5-lane 뉴스 수집은 완료됐지만 우선 후보와 매칭된 기사는 없습니다."
-        connection_label = "매칭 뉴스 없음"
-        connection_reason = "수집은 실행됐고, 선택 날짜의 후보와 직접 연결된 뉴스는 없었습니다."
-        connection_note = "뉴스 수집 결과 매칭 0건입니다."
+        statuses = [str(item.get("latest_collection_status") or "unverified") for item in items]
+        all_no_match = bool(statuses) and all(status == "no_match" for status in statuses)
+        all_failed = bool(statuses) and all(status == "failed" for status in statuses)
+        has_partial = "partial" in statuses
+        display_label = '뉴스 수집 완료' if all_no_match else '뉴스 수집 실패' if all_failed else '뉴스 일부 수집' if has_partial else '뉴스 수집 상태 확인 필요'
+        reason = '뉴스 수집 경로 확인을 마쳤지만 우선 후보와 매칭된 기사는 없습니다.' if all_no_match else '뉴스 수집 경로가 모두 실패해 매칭 없음으로 판정할 수 없습니다.' if all_failed else '일부 뉴스 수집 경로가 실패해 매칭 없음으로 판정할 수 없습니다.' if has_partial else '뉴스 실행 기록만 있고 경로별 완전성 영수증이 없어 매칭 여부를 확정할 수 없습니다.'
+        connection_label = '매칭 뉴스 없음' if all_no_match else display_label
+        connection_reason = reason
+        connection_note = '확인된 뉴스 수집 결과에서 매칭 0건입니다.' if all_no_match else reason
     else:
         display_label, reason = _web_view_news_observation_connection(
             direct_count=direct_count,
@@ -37934,21 +38670,22 @@ def _web_view_news_observation_summary_item(
 ) -> dict[str, object]:
     collection_state = _web_view_news_collection_state(collection_runs or [run], rows)
     if not rows:
+        label, reason = _web_view_news_collection_empty_labels(collection_state.get("latest_collection_status"))
         return {
             **collection_state,
             "available": True,
             "stock_name": run.stock_name,
             "stock_code": run.stock_code,
-            "display_label": "매칭 뉴스 없음",
-            "reason": "수집은 완료됐지만 이 후보와 직접 연결된 뉴스는 없었습니다.",
+            "display_label": label,
+            "reason": reason,
             "direct_count": 0,
             "caution_count": 0,
             "market_context_count": 0,
             "krx_reference_status": "missing",
             "observed_at": run.created_at.isoformat(),
             "top_title": None,
-            "connection_label": "매칭 뉴스 없음",
-            "connection_reason": "수집은 실행됐고, 선택 날짜의 후보와 직접 연결된 뉴스는 없었습니다.",
+            "connection_label": label,
+            "connection_reason": reason,
         }
     badge = _web_view_candidate_news_badge(rows, business_date=business_date)
     return {
@@ -39376,14 +40113,106 @@ def _web_view_candidate_news_badges_by_code(
             else _web_view_empty_candidate_news_badge()
         )
         if runs_by_code.get(stock_code):
-            badge.update(_web_view_news_collection_state(runs_by_code[stock_code], rows))
+            state = _web_view_news_collection_state(runs_by_code[stock_code], rows, expected_stock_code=stock_code)
+            badge.update(state)
+            if not rows:
+                _web_view_apply_empty_news_coverage(badge, state)
         badges[stock_code] = badge
     return badges
+
+
+def _web_view_news_source_receipt_status(run: NewsIntelligenceRun) -> str | None:
+    """Match the Next receipt contract; unverified zero matches are not no-match."""
+    prefix = "source_receipt_v1:"
+    warnings = [w for w in run.warnings if isinstance(w, str) and w.startswith(prefix)]
+    if len(warnings) != 1:
+        return None
+    try:
+        receipt = json.loads(warnings[0][len(prefix):])
+    except (ValueError, TypeError, RecursionError):
+        return None
+    if not isinstance(receipt, dict) or type(receipt.get("schema")) is not int or receipt["schema"] != 1:
+        return None
+    if receipt.get("target_date") != run.target_date.isoformat():
+        return None
+
+    def integer(value: object) -> bool:
+        return type(value) is int and value >= 0
+
+    def digest(value: object) -> bool:
+        return isinstance(value, str) and re.fullmatch(r"[a-f0-9]{64}", value) is not None
+
+    sources = receipt.get("sources")
+    expected = receipt.get("expected_source_count")
+    if not integer(expected) or expected < 1 or not isinstance(sources, list) or len(sources) != expected:
+        return None
+    lanes: set[str] = set()
+    for source in sources:
+        if not isinstance(source, dict):
+            return None
+        lane = source.get("lane")
+        if not isinstance(lane, str) or not re.fullmatch(r"[a-z0-9_]{1,40}", lane) or lane in lanes:
+            return None
+        lanes.add(lane)
+        if (
+            type(source.get("fetched")) is not bool or type(source.get("body_archived")) is not bool
+            or "error_stage" not in source or source.get("error_stage") not in (None, "transport", "parse", "unknown_error")
+            or source.get("parse_state") not in ("parsed", "confirmed_empty", "unverified_empty", "failed", "not_attempted")
+            or "response_sha256" not in source
+            or (source["response_sha256"] is not None and not digest(source["response_sha256"]))
+            or not integer(source.get("parsed_count")) or not integer(source.get("matched_count"))
+            or (source["fetched"] and not digest(source["response_sha256"]))
+        ):
+            return None
+
+    fetched = [source for source in sources if source["fetched"]]
+    archived = [source for source in sources if source["body_archived"]]
+    if (
+        not integer(receipt.get("fetched_source_count")) or receipt["fetched_source_count"] != len(fetched)
+        or not integer(receipt.get("archived_source_count")) or receipt["archived_source_count"] != len(archived)
+    ):
+        return None
+    archive_file = receipt.get("raw_archive_file")
+    if archive_file is not None and (
+        not isinstance(archive_file, str) or archive_file.startswith("/") or "\\" in archive_file
+        or any(part in ("", ".", "..") for part in archive_file.split("/"))
+    ):
+        return None
+    archive_complete = (
+        receipt.get("raw_archive_status") in ("stored", "reused")
+        and len(archived) == len(fetched) and digest(receipt.get("raw_archive_sha256"))
+    )
+    source_complete = len(fetched) == expected and all(
+        source["error_stage"] is None and digest(source["response_sha256"])
+        and source["parse_state"] in ("parsed", "confirmed_empty") for source in fetched
+    )
+    status = "complete" if source_complete and archive_complete else ("failed" if not fetched else "partial")
+    return status if receipt.get("status") == status else None
+
+
+def _web_view_legacy_news_lane_failure(run: NewsIntelligenceRun) -> bool:
+    lanes = {"flashnews", "mainnews", "ranknews", "section_market_outlook", "section_company_analysis", "top2_search"}
+    return any(isinstance(w, str) and ":" in w and w.split(":", 1)[0] in lanes for w in run.warnings)
+
+
+def _web_view_news_collection_empty_labels(status: object) -> tuple[str, str]:
+    labels = {'no_match': '매칭 뉴스 없음', 'partial': '뉴스 일부 수집', 'failed': '뉴스 수집 실패', 'matched': '뉴스 매칭', 'unverified': '뉴스 수집 상태 확인 필요'}
+    reasons = {'no_match': '수집 경로를 확인했고, 이 후보와 직접 연결된 뉴스는 없었습니다.', 'partial': '일부 뉴스 수집 경로가 실패해 매칭 없음으로 판정하지 않았습니다.', 'failed': '뉴스 수집 경로가 실패해 매칭 여부를 판정할 수 없습니다.', 'matched': '저장된 뉴스 근거가 이 후보와 연결돼 있습니다.', 'unverified': '경로별 완전성 영수증이 없어 매칭 여부를 확정할 수 없습니다.'}
+    key = str(status)
+    return labels.get(key, labels["unverified"]), reasons.get(key, reasons["unverified"])
+
+
+def _web_view_apply_empty_news_coverage(badge: dict[str, object], state: dict[str, object]) -> None:
+    if state.get("latest_collection_status") != "no_match":
+        label, reason = _web_view_news_collection_empty_labels(state.get("latest_collection_status"))
+        badge.update(display_label=label, reason=reason, connection_label=label, connection_reason=reason)
 
 
 def _web_view_news_collection_state(
     runs: list[NewsIntelligenceRun],
     rows: list[ReportLinkedNewsEvidenceRecord],
+    *,
+    expected_stock_code: str | None = None,
 ) -> dict[str, object]:
     if not runs:
         return {
@@ -39393,7 +40222,19 @@ def _web_view_news_collection_state(
             "daily_evidence_retained": False,
         }
     latest_run = max(runs, key=lambda run: (run.created_at, run.run_id))
-    latest_status = "matched" if int(latest_run.matched_count or 0) > 0 else "no_match"
+    receipt_status = _web_view_news_source_receipt_status(latest_run)
+    matched = int(latest_run.matched_count or 0) > 0
+    exact_negative_scope = bool((latest_run.stock_code or "").strip()) and (
+        expected_stock_code is None or latest_run.stock_code == expected_stock_code
+    )
+    if receipt_status == "complete":
+        latest_status = "matched" if matched else "no_match" if exact_negative_scope else "unverified"
+    elif receipt_status in ("partial", "failed"):
+        latest_status = receipt_status
+    elif _web_view_legacy_news_lane_failure(latest_run):
+        latest_status = "partial" if int(latest_run.parsed_count or 0) > 0 or matched else "failed"
+    else:
+        latest_status = "matched" if matched else "unverified"
     return {
         "collection_run_count": len(runs),
         "latest_collection_at": latest_run.created_at.isoformat(),
@@ -39654,6 +40495,8 @@ def _web_view_stock_news_observation_detail(
             if matching_runs
             else _web_view_empty_candidate_news_badge()
         )
+        if matching_runs:
+            _web_view_apply_empty_news_coverage(empty,_web_view_news_collection_state(matching_runs, [], expected_stock_code=stock_code))
         return {
             "source": "stored_news_intelligence_observation",
             "read_only": True,
@@ -40122,6 +40965,7 @@ def build_web_view_candidate_evidence_snapshot(
         stock_codes=[summary.stock_code or "" for summary in summaries],
         stock_names_by_code={summary.stock_code or "": summary.stock_name for summary in summaries if summary.stock_code},
     )
+    has_close_proof = _verified_toss_day(repository, business_date)
     toss_baselines_by_code = {
         row.stock_code: row
         for row in repository.list_toss_priority_quote_baselines(
@@ -40129,6 +40973,10 @@ def build_web_view_candidate_evidence_snapshot(
             stock_codes=[summary.stock_code or "" for summary in summaries],
             baseline_time="20:00",
         )
+        if has_close_proof and (business_date < SHARED_FINAL_PROOF_START or (
+            row.source == "toss_openapi" and row.currency == "KRW" and row.last_price is not None
+            and row.last_price > 0 and _close_received_on(row.fetched_at, business_date)
+        ))
     }
     same_day_flow_by_code = batch_context["same_day_flow_by_code"]
     flow_window_rows_by_code = batch_context["flow_window_rows_by_code"]
@@ -41066,7 +41914,7 @@ def _web_view_candidate_value_profile(
         or report_recap_count > 0
         or unknown_count > 0
     )
-    news_collected_no_match = news_available and not has_matched_news
+    news_collected_no_match = news_available and not has_matched_news and news_badge.get("latest_collection_status") == "no_match"
     has_market_reference = market_reference is not None
     has_stock_flow = bool(stock_flow_rows)
     has_toss_baseline = toss_baseline_reference.get("available") is True
@@ -41088,9 +41936,12 @@ def _web_view_candidate_value_profile(
                 or news_badge.get("connection_reason")
                 or "저장 뉴스가 후보와 매칭됐습니다."
             )
-        elif news_available:
+        elif news_collected_no_match:
             evidence_direction = "뉴스 매칭 없음"
             evidence_direction_reason = "뉴스 수집은 완료됐지만 후보와 매칭된 기사는 없습니다."
+        elif news_available:
+            evidence_direction = news_label
+            evidence_direction_reason = str(news_badge.get("connection_reason") or _web_view_news_collection_empty_labels(news_badge.get("latest_collection_status"))[1])
         else:
             evidence_direction = "뉴스 수집 전"
             evidence_direction_reason = "후보 뉴스 수집이 아직 실행되지 않았습니다."
@@ -41152,6 +42003,10 @@ def _web_view_candidate_value_profile(
         observation_priority = base_priority
         value_label = "뉴스 매칭 없음"
         value_reason = "뉴스 수집은 완료됐지만 후보와 직접 연결된 기사는 없었습니다."
+    elif news_available and not has_matched_news:
+        observation_priority = base_priority
+        value_label = news_label
+        value_reason = str(news_badge.get("connection_reason") or _web_view_news_collection_empty_labels(news_badge.get("latest_collection_status"))[1])
     elif not news_available and time_mode == "intraday":
         observation_priority = base_priority
         value_label = "실시간 확인 대기"
@@ -41169,8 +42024,10 @@ def _web_view_candidate_value_profile(
             reference_notes.append("뉴스: 종목 직접 매칭")
         else:
             reference_notes.append("뉴스: 시장 맥락 근거 있음")
-    elif news_available:
+    elif news_collected_no_match:
         reference_notes.append("뉴스: 직접 매칭 없음")
+    elif news_available:
+        reference_notes.append("뉴스: "+news_label)
     else:
         reference_notes.append("뉴스: 수집 전")
     if not has_market_reference:
@@ -41981,10 +42838,96 @@ def _web_view_opinion_display(value: str | None) -> str:
     return f"리포트 표기: {label}"
 
 
+def _close_received_on(at: datetime, day: date) -> bool:
+    if at.utcoffset() is None:
+        return False
+    local = at.astimezone(ZoneInfo("Asia/Seoul"))
+    return (local.date() == day and SCHEDULED_TOSS_MARKET_CONTEXT_EARLIEST_TIME <= local.time()
+            <= SCHEDULED_TOSS_MARKET_CONTEXT_LATEST_TIME)
+
+
+def _shared_final_proof(detail: str, day: date, *, event_time: datetime | None = None) -> bool:
+    fields = {}
+    for part in detail.split(";"):
+        name, sep, value = part.strip().partition("=")
+        if sep:
+            if name in fields:
+                return False
+            fields[name] = value
+    if not (fields.get("owner") == "shared_next" and fields.get("scope") == "toss_kr_top20_and_daily_candidates"
+            and fields.get("formal_proof") == "1" and fields.get("missing_domains") == "-"
+            and fields.get("source_issues") == "[]" and fields.get("saved_count") == "20"
+            and fields.get("candidate_missing") == "0"
+            and all(re.fullmatch(r"[0-9A-F]{64}", fields.get(key, "")) for key in ("roster_sha256", "packet_sha256"))):
+        return False
+    try:
+        times = json.loads(fields["source_times"])
+        if not isinstance(times, dict):
+            return False
+        codes = {key[6:] for key in times if re.fullmatch(r"price:[0-9]{6}", key)}
+        if not codes or str(len(codes)) != fields["candidate_targets"]:
+            return False
+        required = {"ranking", "indices:KOSPI", "indices:KOSDAQ", "flow:KOSPI", "flow:KOSDAQ",
+                    f"candles:KOSPI:{day}", f"candles:KOSDAQ:{day}"}
+        required.update(f"{field}:{code}" for field in ("price", "investor") for code in codes)
+        for key in required:
+            stamp = datetime.fromisoformat(times[key])
+            if stamp.utcoffset() is None or event_time is not None and stamp > event_time:
+                return False
+            local = stamp.astimezone(ZoneInfo("Asia/Seoul"))
+            if local.date() != day:
+                return False
+            if key in {f"candles:KOSPI:{day}", f"candles:KOSDAQ:{day}"} and local.time() == datetime_time(0):
+                # Daily candle time is a session bucket, not a trade time.
+                # Exact post-close receipt and matched, independently proven index
+                # last price remain mandatory; never invent a timestamp.
+                candle_receipts = json.loads(fields["candle_receipt_times"])
+                if not isinstance(candle_receipts, dict) or set(candle_receipts) != {"candles:KOSPI", "candles:KOSDAQ"}:
+                    return False
+                receipt = datetime.fromisoformat(candle_receipts[key.rsplit(":", 1)[0]])
+                if receipt.utcoffset() is None or event_time is not None and receipt > event_time:
+                    return False
+                receipt = receipt.astimezone(ZoneInfo("Asia/Seoul"))
+                if receipt.date() != day or not datetime_time(20, 5) <= receipt.time() <= SCHEDULED_TOSS_MARKET_CONTEXT_LATEST_TIME:
+                    return False
+            elif not datetime_time(20) <= local.time() <= SCHEDULED_TOSS_MARKET_CONTEXT_LATEST_TIME:
+                return False
+    except (ValueError, KeyError, TypeError, OverflowError, RecursionError):
+        return False
+    return True
+
+
+def _verified_toss_day(repository: StockMonitorRepository, day: date) -> bool:
+    if day < SHARED_FINAL_PROOF_START:
+        return True
+    state = _web_view_toss_capture_state(repository, day)
+    return bool(state and state["status"] == "completed" and not state["missing_domains"])
+
+
 def _web_view_toss_capture_state(
     repository: StockMonitorRepository,
     snapshot_date: date | None,
+    *,
+    include_event_time: bool = False,
 ) -> dict[str, object] | None:
+    with repository.read_session(), repository.connect() as db:
+        if not db.in_transaction:
+            db.execute("BEGIN")
+        state = _read_toss_capture_state(repository, db, snapshot_date)
+        if include_event_time and state:
+            row = db.execute(
+                "SELECT event_time FROM operation_events WHERE component=? AND event_type=? " +
+                ("AND business_date=? " if snapshot_date is not None else "") +
+                "ORDER BY event_time DESC,id DESC LIMIT 1",
+                ("toss-market-context", "capture", snapshot_date.isoformat()) if snapshot_date is not None
+                else ("toss-market-context", "capture"),
+            ).fetchone()
+            if row and row[0]:
+                return {**state, "event_time": str(row[0])}
+        return state
+
+
+def _read_toss_capture_state(repository, db, snapshot_date):
     events = repository.list_operation_events(
         component="toss-market-context",
         event_type="capture",
@@ -41994,6 +42937,16 @@ def _web_view_toss_capture_state(
     if not events:
         return None
     detail = events[0].detail or ""
+    day = events[0].business_date
+    if day and day >= SHARED_FINAL_PROOF_START and events[0].status != "completed":
+        return {"status": "failed" if events[0].status == "failed" else "partial",
+                "business_date": day.isoformat(), "missing_domains": ["source_validation"]}
+    if day and day >= SHARED_FINAL_PROOF_START and events[0].status == "completed":
+        from stock_monitor import final_ledger
+        verified = final_ledger.inspect(db, repository.db_path.parent, day)
+        if not verified or not verified.get("canonicalStored"):
+            return {"status": "partial", "business_date": day.isoformat(),
+                    "missing_domains": (verified or {}).get("coverage", {}).get("missing_domains", ["source_validation"])}
     missing_raw = next(
         (
             part.split("=", 1)[1].strip()
@@ -42009,6 +42962,7 @@ def _web_view_toss_capture_state(
         "market_flow",
         "candidate_close_reassessment",
         "stock_universe",
+        "source_validation",
     }
     missing_domains = [
         value
@@ -42025,14 +42979,30 @@ def _web_view_toss_capture_state(
 def _apply_toss_capture_state_to_freshness_item(
     item: dict[str, object] | None,
     capture_state: dict[str, object] | None,
+    *,
+    now: datetime | None = None,
 ) -> None:
-    if item is None or capture_state is None:
+    if item is None:
         return
-    capture_status = capture_state.get("status")
+    current = now or datetime.now(ZoneInfo("Asia/Seoul"))
+    state = capture_state or {}
+    capture_status = state.get("status")
+    reference_date = item.get("reference_date")
+    requested_date = state.get("business_date")
+    item["data_state"] = (
+        "present" if reference_date is not None and reference_date == requested_date else
+        "stale" if reference_date else
+        "empty" if capture_status == "empty" else
+        capture_status if capture_status in {"partial", "failed"} else
+        "missing" if capture_state else "unknown"
+    )
+    item["capture_proof"] = _web_view_capture_proof(capture_state, current)
+    if capture_state is None:
+        return
     item["capture_status"] = capture_status
-    item["capture_date"] = capture_state.get("business_date")
-    item["missing_domains"] = list(capture_state.get("missing_domains") or [])
-    if capture_status in {"partial", "empty", "failed"} and item.get("reference_date") == capture_state.get("business_date"):
+    item["capture_date"] = state.get("business_date")
+    item["missing_domains"] = list(state.get("missing_domains") or [])
+    if capture_status in {"partial", "empty", "failed"} and reference_date == state.get("business_date"):
         item["status"] = "partial" if capture_status in {"partial", "failed"} else "missing"
         item["exact_date_available"] = False
 
@@ -42050,6 +43020,10 @@ def _build_web_view_toss_context(
     top_kosdaq = repository.list_stock_market_daily_by_turnover(business_date, market="KOSDAQ", limit=stock_limit, source="toss_openapi")
     top_etfs = repository.list_etf_daily_by_turnover(business_date, limit=etf_limit, source="toss_openapi")
     indices = repository.list_market_index_daily(business_date, limit=index_limit, source="toss_openapi")
+    if business_date >= SHARED_FINAL_PROOF_START:
+        capture_state = _web_view_toss_capture_state(repository, business_date)
+        if not capture_state or capture_state["status"] != "completed" or capture_state["missing_domains"]:
+            top_kospi, top_kosdaq, top_etfs, indices = [], [], [], []
     available = bool(top_kospi or top_kosdaq or top_etfs or indices)
     capture_status = str(capture_state.get("status") or "") if capture_state else None
     missing_domains = list(capture_state.get("missing_domains") or []) if capture_state else []
@@ -42094,6 +43068,8 @@ def _build_web_view_toss_recent_flow(
     )
     items = []
     for snapshot_date in snapshot_dates:
+        if not _verified_toss_day(repository, snapshot_date):
+            continue
         kospi_top = repository.list_stock_market_daily_by_turnover(snapshot_date, market="KOSPI", limit=1, source="toss_openapi")
         kosdaq_top = repository.list_stock_market_daily_by_turnover(snapshot_date, market="KOSDAQ", limit=1, source="toss_openapi")
         etf_top = repository.list_etf_daily_by_turnover(snapshot_date, limit=1, source="toss_openapi")
@@ -42131,7 +43107,10 @@ def build_web_view_etf_trend_snapshot(
     now: datetime | None = None,
 ) -> dict:
     current = now or datetime.now(ZoneInfo(config.timezone))
-    snapshot_dates = repository.list_recent_toss_etf_snapshot_dates(on_or_before=business_date, limit=limit)
+    snapshot_dates = [
+        day for day in repository.list_recent_toss_etf_snapshot_dates(on_or_before=business_date, limit=limit)
+        if _verified_toss_day(repository, day)
+    ]
     reference_date = snapshot_dates[0] if snapshot_dates else None
     reference_status = _web_view_etf_reference_status(reference_date, business_date)
     items = []
@@ -42177,8 +43156,9 @@ def _build_web_view_toss_investor_flow_context(
     business_date: date,
 ) -> dict:
     market_rows: list[MarketInvestorFlowDaily] = []
-    for market in ("KOSPI", "KOSDAQ"):
-        market_rows.extend(repository.list_market_investor_flow_daily(business_date, market, source="toss_openapi"))
+    if _verified_toss_day(repository, business_date):
+        for market in ("KOSPI", "KOSDAQ"):
+            market_rows.extend(repository.list_market_investor_flow_daily(business_date, market, source="toss_openapi"))
     market_rows = sorted(
         market_rows,
         key=lambda item: (_web_view_market_sort_key(item.market), _web_view_investor_sort_key(item.investor_type)),
@@ -42634,32 +43614,55 @@ def build_web_view_market_snapshot(
     *,
     now: datetime | None = None,
 ) -> dict:
+    with repository.read_session(), repository.connect() as db:
+        if not db.in_transaction:
+            db.execute("BEGIN")
+        return _read_market_snapshot(config, repository, now)
+
+
+def _read_market_snapshot(config, repository, now):
     current = now or datetime.now(ZoneInfo(config.timezone))
-    toss_snapshot_date = repository.latest_toss_market_snapshot_date()
-    toss_capture_state = _web_view_toss_capture_state(repository, toss_snapshot_date)
     latest_capture_attempt = _web_view_toss_capture_state(repository, None)
+    try:
+        toss_snapshot_date = repository.latest_toss_market_snapshot_date()
+    except sqlite3.OperationalError as error:
+        if not str(error).lower().startswith(("no such table:", "no such column:")):
+            raise
+        attempt_day = (latest_capture_attempt or {}).get("business_date")
+        toss_snapshot_date = (date.fromisoformat(attempt_day) if attempt_day and
+                              date.fromisoformat(attempt_day) >= SHARED_FINAL_PROOF_START else None)
+    toss_capture_state = (latest_capture_attempt if not toss_snapshot_date or
+                          (latest_capture_attempt or {}).get("business_date") == toss_snapshot_date.isoformat()
+                          else _web_view_toss_capture_state(repository, toss_snapshot_date))
+    gaps = set()
+    if toss_snapshot_date and toss_snapshot_date >= SHARED_FINAL_PROOF_START:
+        gaps = set((toss_capture_state or {}).get("missing_domains", []))
+        if (not toss_capture_state or "source_validation" in gaps or
+                (toss_capture_state["status"] != "completed" and not gaps)):
+            toss_snapshot_date = None
+    show_stocks = toss_snapshot_date and not gaps.intersection({"top20", "stock_universe"})
     toss_top_kospi_stocks = (
         repository.list_stock_market_daily_by_turnover(
             toss_snapshot_date, market="KOSPI", limit=5, source="toss_openapi"
         )
-        if toss_snapshot_date
+        if show_stocks
         else []
     )
     toss_top_kosdaq_stocks = (
         repository.list_stock_market_daily_by_turnover(
             toss_snapshot_date, market="KOSDAQ", limit=5, source="toss_openapi"
         )
-        if toss_snapshot_date
+        if show_stocks
         else []
     )
     toss_top_etfs = (
         repository.list_etf_daily_by_turnover(toss_snapshot_date, limit=5, source="toss_openapi")
-        if toss_snapshot_date
+        if show_stocks
         else []
     )
     toss_market_indices = (
         repository.list_market_index_daily(toss_snapshot_date, limit=10, source="toss_openapi")
-        if toss_snapshot_date
+        if toss_snapshot_date and "market_indices" not in gaps
         else []
     )
     return {
@@ -42818,6 +43821,11 @@ def _build_worker_states_snapshot(
         }
     telegram_state = dict(telegram_state)
     telegram_state["is_stale"] = _is_telegram_worker_stale(config, repository, current, telegram_state)
+    telegram_state["current_iteration_polled"] = (
+        telegram_state["status"] == "ok" and not telegram_state["is_stale"]
+        and datetime_time(8) <= current.time() <= config.poll_end_time
+        and not _scheduled_skip_reason(config, current.date(), repository)
+    )
     states[TELEGRAM_COMMAND_LOOP_WORKER] = telegram_state
     return states
 
@@ -42834,9 +43842,19 @@ def _is_telegram_worker_stale(
     if current_time < datetime_time(hour=8, minute=0) or current_time > config.poll_end_time:
         return False
     last_success_raw = state.get("last_success_at")
-    if not last_success_raw:
+    if not last_success_raw or state.get("status") not in {"ok", "lock_busy", "send_ambiguous", "error"}:
         return True
     last_success = _parse_status_datetime(last_success_raw, config.timezone)
+    started = _parse_status_datetime(state.get("last_started_at"), config.timezone)
+    if not last_success or last_success.date() != current.date() or last_success > current or started and last_success < started:
+        return True
+    # A busy/skipped tick is a warning. Age the previous real poll without advancing its timestamp.
+    events = repository.list_operation_events(
+        component="telegram-command-loop", event_type="iteration", business_date=current.date(),
+        status=None if state.get("status")=="ok" else "polled", limit=1,
+    )
+    if not events or _verified_command_poll(events[0]) != last_success or events[0].event_time > current:
+        return True
     interval = int(state.get("interval_seconds") or 60)
     grace_seconds = max(interval * 3, 180)
     return (current - last_success).total_seconds() > grace_seconds
@@ -42868,6 +43886,8 @@ def _build_operator_health_snapshot(
             warning_checks.append(f"scheduler.{task_key}.{status_class}")
 
     telegram_worker = worker_states.get(TELEGRAM_COMMAND_LOOP_WORKER, {})
+    if telegram_worker.get("status") in {"lock_busy", "send_ambiguous"}:
+        warning_checks.append("telegram_worker." + telegram_worker["status"])
     if telegram_worker.get("is_stale"):
         failing_checks.append("telegram_worker.heartbeat_stale")
     elif telegram_worker.get("status") == "error":
@@ -42933,7 +43953,7 @@ def _build_live_observation_snapshot(
         "toss_market_context": ("toss-market-context", {"capture", "time-window", "run-guard"}),
         "krx_daily_backfill": ("krx", {"scheduled-daily-backfill", "backfill-missing"}),
         "krx_mentioned_flow_backfill": ("krx-flow", {"scheduled-mentioned-flow-backfill"}),
-        "telegram_command_loop": ("telegram-command-loop", {"time-window", "run-guard", "iteration"}),
+        "telegram_command_loop": ("telegram-command-loop", {"iteration"}),
     }
     components: dict[str, dict] = {}
     for key, (component, event_types) in specs.items():
@@ -42991,20 +44011,14 @@ def _build_live_observation_snapshot(
                 component_status["attention_reason"] = "missing"
         components[key] = component_status
 
-    telegram_worker = worker_states.get(TELEGRAM_COMMAND_LOOP_WORKER)
-    if telegram_worker and components["telegram_command_loop"]["evidence_status"] == "missing":
-        worker_updated_at = _parse_status_datetime(telegram_worker.get("updated_at"), config.timezone)
-        if worker_updated_at and worker_updated_at.date() == current.date():
+    if components["telegram_command_loop"]["evidence_status"] == "missing":
+        iterations = repository.list_operation_events(
+            component="telegram-command-loop", event_type="iteration", business_date=current.date(), limit=1,
+        )
+        if iterations and _parse_status_datetime(iterations[0].event_time, config.timezone) <= current:
             components["telegram_command_loop"] = {
-                "evidence_status": "observed" if telegram_worker.get("status") != "error" else "failed",
-                "last_event": {
-                    "event_time": worker_updated_at.isoformat(),
-                    "component": "telegram-command-loop",
-                    "event_type": "worker-state",
-                    "status": str(telegram_worker.get("status") or "unknown"),
-                    "business_date": current.date().isoformat(),
-                    "detail": f"last_success_at={telegram_worker.get('last_success_at') or '-'}",
-                },
+                "evidence_status": _live_event_evidence_status(iterations[0]),
+                "last_event": _operation_event_to_status_dict(iterations[0]),
             }
 
     operator_action = None
@@ -43105,9 +44119,40 @@ def _live_event_time_sort_key(event: OperationEvent) -> tuple[datetime, int]:
     return (event.event_time, _live_event_status_priority(event))
 
 
+def _verified_command_poll(event: OperationEvent) -> datetime | None:
+    if event.component != "telegram-command-loop" or event.event_type != "iteration" or event.status != "polled":
+        return None
+    try:
+        item = json.loads(event.detail or "{}")
+        start, polled, finish, deadline = (
+            datetime.fromisoformat(item[k]) for k in ("started_at", "polled_at", "finished_at", "deadline")
+        )
+        before, target, after = (item[k] for k in ("cursor_before", "cursor_target", "cursor_after"))
+        if (item["schema"] != 1 or item["outcome"] != "POLLED" or item["stage"] != "COMPLETE"
+                or item["get_updates_completed"] is not True or item["error_type"] is not None
+                or not re.fullmatch(r"[a-f0-9]{32}", item["generation"]) or not item["owner"]
+                or any(type(item[k]) is not int or item[k] < 1 for k in ("pid","iteration"))
+                or any(type(v) is not int or v < 0 for v in (before,target,after,item["update_count"]))
+                or before > target or target != after or (not item["update_count"] and target != before)
+                or not (item["cursor_durable"] is True or target == 0 and item["cursor_durable"] is None)
+                or any(at.utcoffset() != timedelta(hours=9) or at.date() != event.business_date
+                       for at in (start,polled,finish,deadline))
+                or not start <= polled <= finish <= deadline or finish != event.event_time or start.hour < 8):
+            return None
+        return polled
+    except (TypeError, ValueError, KeyError, OverflowError, RecursionError):
+        return None
+
+
 def _live_event_evidence_status(event: OperationEvent | None) -> str:
     if event is None:
         return "missing"
+    if event.component == "telegram-command-loop":
+        if event.event_type != "iteration":
+            return "missing"
+        if event.status in {"lock_busy","send_ambiguous"}:
+            return "attention"
+        return "observed" if _verified_command_poll(event) else "failed"
     if event.status in {"failed", "error"}:
         return "failed"
     if event.status == "ambiguous":
@@ -43758,7 +44803,32 @@ def _run_krx_kind_market_action_check(
         )
         return 0
 
-    notices = fetch_krx_kind_market_actions(today)
+    receipt = fetch_krx_kind_market_actions_with_receipt(today)
+    notices = list(receipt.notices)
+    collection_status = receipt.coverage_status
+    if not dry_run:
+        repository.record_operation_event(
+            _operation_event(
+                config,
+                component="krx-kind-market-action",
+                event_type="collection",
+                status=("success" if collection_status in {"complete", "confirmed_empty"}
+                        else "partial" if collection_status == "partial" or notices else "failed"),
+                business_date=today,
+                detail=(
+                    f"coverage={collection_status}; pages={receipt.pages_fetched}; page_size={receipt.requested_page_size}; "
+                    f"raw_rows={receipt.raw_row_count}; parsed={receipt.parsed_count}; "
+                    f"rejected={receipt.rejected_row_count}; response_sha256={receipt.response_sha256}; "
+                    f"termination={receipt.termination_reason or 'unknown'}"
+                ),
+            )
+        )
+    if not notices and collection_status != "confirmed_empty":
+        print(
+            "KRX KIND market-action collection is incomplete; no alert is sent. "
+            f"coverage={collection_status}; pages={receipt.pages_fetched}; rejected={receipt.rejected_row_count}"
+        )
+        return 1
     for notice in notices:
         channel = f"{KRX_KIND_MARKET_ACTION_DELIVERY_CHANNEL_PREFIX}:{notice.acceptance_number}"
         if dry_run:
@@ -43792,7 +44862,7 @@ def _run_krx_kind_market_action_check(
             )
         except Exception as exc:
             ambiguous_send = _is_ambiguous_telegram_send_error(exc)
-            error_detail = f"{delivery_detail}; {exc}"
+            error_detail = f"{delivery_detail}; error_type={type(exc).__name__}"
             repository.update_delivery_attempt(
                 delivery_id,
                 status="ambiguous" if ambiguous_send else "failed",
@@ -43829,7 +44899,7 @@ def _run_krx_kind_market_action_check(
             )
         )
         print(f"KRX KIND market-action alert sent for {notice.acceptance_number} with message_id={message_id}")
-    return 0
+    return 1 if collection_status not in {"complete", "confirmed_empty"} else 0
 
 
 def _format_krx_kind_market_action_message(notice: KrxKindMarketAction) -> str:
@@ -43848,6 +44918,36 @@ def _format_krx_kind_market_action_message(notice: KrxKindMarketAction) -> str:
     return "\n".join(lines)
 
 
+@dataclass
+class _TelegramIteration:
+    generation: str
+    iteration: int
+    started_at: datetime
+    deadline: datetime
+    kind_check: str = "NOT_DUE"
+    stage: str = "LOCK"
+    outcome: str = "FAILED"
+    polled_at: datetime | None = None
+    update_count: int | None = None
+    cursor_before: int | None = None
+    cursor_target: int | None = None
+    cursor_after: int | None = None
+    cursor_durable: bool | None = None
+    reply_update_id: int | None = None
+    error_type: str | None = None
+
+    def event(self, finished: datetime) -> OperationEvent:
+        detail = {
+            **asdict(self), "schema": 1, "owner": socket.gethostname().upper(), "pid": os.getpid(),
+            "get_updates_completed": self.polled_at is not None, "finished_at": finished.isoformat(),
+        }
+        return OperationEvent(
+            event_time=finished, component="telegram-command-loop", event_type="iteration",
+            status=self.outcome.lower(), business_date=self.started_at.date(),
+            detail=json.dumps(detail, ensure_ascii=True, separators=(",", ":"), default=lambda at: at.isoformat()),
+        )
+
+
 def _run_scheduled_telegram_command_loop(
     config: RuntimeConfig,
     repository: StockMonitorRepository,
@@ -43858,6 +44958,10 @@ def _run_scheduled_telegram_command_loop(
     if interval_seconds < 1:
         raise ValueError("interval_seconds must be at least 1.")
     repository.initialize()
+    generation = os.urandom(16).hex()
+    iteration = 0
+    zone = ZoneInfo(config.timezone)
+    session_day = datetime.now(zone).date()
     _record_telegram_worker_state(
         config,
         repository,
@@ -43895,8 +44999,9 @@ def _run_scheduled_telegram_command_loop(
             )
             print(f"Skipping Telegram command loop: {skip_reason}")
             return 0
-        if now.timetz().replace(tzinfo=None) > end_time:
-            detail = f"{now.strftime('%H:%M')} is after {end_time.strftime('%H:%M')}."
+        deadline = datetime.combine(today, end_time, tzinfo=zone)
+        if today != session_day or now.hour < 8 or now > deadline:
+            detail = f"{now.strftime('%H:%M')} outside 08:00~{end_time.strftime('%H:%M')}."
             _record_telegram_worker_state(
                 config,
                 repository,
@@ -43917,53 +45022,45 @@ def _run_scheduled_telegram_command_loop(
             print(f"Stopping Telegram command loop: {detail}")
             return 0
 
-        try:
-            _run_krx_kind_market_action_check(config, repository, current=now)
-        except Exception as exc:
-            repository.record_operation_event(
-                _operation_event(
-                    config,
-                    component="krx-kind-market-action",
-                    event_type="check",
-                    status="failed",
-                    business_date=today,
-                    detail=str(exc),
-                )
-            )
-            print(f"KRX KIND market-action check failed: {exc}", file=sys.stderr)
+        iteration += 1
+        proof = _TelegramIteration(generation, iteration, now, deadline)
+        if SCHEDULED_KRX_KIND_MARKET_ACTION_EARLIEST_TIME <= now.time() <= SCHEDULED_KRX_KIND_MARKET_ACTION_LATEST_TIME:
+            try:
+                _run_krx_kind_market_action_check(config, repository, current=now)
+                proof.kind_check = "RETURNED"
+            except Exception as exc:
+                proof.kind_check = "FAILED"
+                repository.record_operation_event(_operation_event(
+                    config, component="krx-kind-market-action", event_type="check", status="failed",
+                    business_date=today, detail=f"error_type={type(exc).__name__}",
+                ))
+                print("KRX KIND market-action check failed.", file=sys.stderr)
 
-        try:
-            _run_process_telegram_commands(config, repository)
-            _record_telegram_worker_state(
-                config,
-                repository,
-                status="ok",
-                interval_seconds=interval_seconds,
-                end_time=end_time,
-                last_success=True,
-            )
-        except Exception as exc:  # keep the scheduled worker alive through transient Telegram/network failures
-            _record_telegram_worker_state(
-                config,
-                repository,
-                status="error",
-                interval_seconds=interval_seconds,
-                end_time=end_time,
-                last_error=str(exc),
-            )
-            repository.record_operation_event(
-                _operation_event(
-                    config,
-                    component="telegram-command-loop",
-                    event_type="iteration",
-                    status="failed",
-                    business_date=today,
-                    detail=str(exc),
-                )
-            )
-            print(f"Telegram command loop iteration failed: {exc}", file=sys.stderr)
-
-        time.sleep(interval_seconds)
+        if not now <= datetime.now(zone) <= deadline:
+            proof.stage = "WINDOW_ENDED"
+        else:
+            try:
+                _run_process_telegram_commands(config, repository, proof=proof)
+            except Exception as exc:  # Keep the next scheduled poll independent of this attempt.
+                proof.error_type = type(exc).__name__
+                print(f"Telegram command iteration {proof.outcome} at {proof.stage}.", file=sys.stderr)
+        finished = datetime.now(zone)
+        if proof.outcome == "POLLED" and not now <= proof.polled_at <= finished <= deadline:
+            proof.outcome, proof.stage = "FAILED", "WINDOW_ENDED"
+        repository.record_operation_event(proof.event(finished))
+        _record_telegram_worker_state(
+            config, repository, interval_seconds=interval_seconds, end_time=end_time,
+            status={"POLLED":"ok", "LOCK_BUSY":"lock_busy", "SEND_AMBIGUOUS":"send_ambiguous"}.get(proof.outcome, "error"),
+            last_success_at=proof.polled_at if proof.outcome == "POLLED" else None,
+            last_error=None if proof.outcome == "POLLED" else proof.outcome + "/" + proof.stage,
+        )
+        checkpoint = datetime.now(zone)
+        if checkpoint >= deadline or checkpoint < now:
+            _record_telegram_worker_state(config, repository, status="stopped", interval_seconds=interval_seconds, end_time=end_time)
+            return 0
+        # Poll on the original cadence. Never replay missed ticks or sleep past the session boundary.
+        delay = interval_seconds - (checkpoint - now).total_seconds() % interval_seconds
+        time.sleep(min(delay, (deadline - checkpoint).total_seconds()))
 
 
 def _record_telegram_worker_state(
@@ -43974,7 +45071,7 @@ def _record_telegram_worker_state(
     interval_seconds: int,
     end_time: datetime_time,
     last_started: bool = False,
-    last_success: bool = False,
+    last_success_at: datetime | None = None,
     last_error: str | None = None,
 ) -> None:
     current = datetime.now(ZoneInfo(config.timezone))
@@ -43984,7 +45081,7 @@ def _record_telegram_worker_state(
             status=status,
             updated_at=current,
             last_started_at=current if last_started else None,
-            last_success_at=current if last_success else None,
+            last_success_at=last_success_at,
             last_error_at=current if last_error is not None else None,
             last_error=last_error,
             interval_seconds=interval_seconds,
@@ -44131,7 +45228,9 @@ def _build_telegram_photo_command_response(
     return f"사진 저장 완료 · {saved_name}"
 
 
-def _run_process_telegram_commands(config: RuntimeConfig, repository: StockMonitorRepository) -> int:
+def _run_process_telegram_commands(
+    config: RuntimeConfig, repository: StockMonitorRepository, *, proof: _TelegramIteration | None = None,
+) -> int:
     state_path = config.telegram_control_state_path
     lock_path = state_path.with_name(f"{state_path.name}.lock")
     lock_stack = ExitStack()
@@ -44139,12 +45238,18 @@ def _run_process_telegram_commands(config: RuntimeConfig, repository: StockMonit
         lock_stack.enter_context(exclusive_file_lock(lock_path, blocking=False))
     except BlockingIOError:
         print("Telegram command processor is already running.")
-        return 0
+        if proof:
+            proof.outcome = "LOCK_BUSY"
+        return 3
     with lock_stack:
-        return _run_process_telegram_commands_locked(config, repository)
+        return _run_process_telegram_commands_locked(config, repository, proof=proof)
 
 
-def _run_process_telegram_commands_locked(config: RuntimeConfig, repository: StockMonitorRepository) -> int:
+def _run_process_telegram_commands_locked(
+    config: RuntimeConfig, repository: StockMonitorRepository, *, proof: _TelegramIteration | None = None,
+) -> int:
+    if proof:
+        proof.stage = "CONFIG"
     if not config.telegram_bot_token or not config.telegram_chat_id:
         raise RuntimeError(
             "Telegram configuration is missing. Set STOCK_MONITOR_TELEGRAM_BOT_TOKEN and "
@@ -44152,8 +45257,26 @@ def _run_process_telegram_commands_locked(config: RuntimeConfig, repository: Sto
         )
 
     state_path = config.telegram_control_state_path
+    if proof:
+        proof.stage = "CURSOR_READ"
     with control_state_lock(state_path):
         last_update_id = load_control_state(state_path).last_update_id
+    if proof:
+        proof.cursor_before = last_update_id
+        pending = repository.list_operation_events(
+            component="telegram-command-loop", event_type="cursor-pending", limit=1,
+        )
+        if pending:
+            target = int(pending[0].detail)
+            if target > last_update_id:
+                proof.outcome = "SEND_AMBIGUOUS" if pending[0].status == "send_ambiguous" else "FAILED"
+                proof.stage = "CURSOR_PENDING"
+                proof.cursor_after, proof.cursor_target, proof.cursor_durable = last_update_id, target, False
+                return 3
+        if not proof.started_at <= datetime.now(proof.started_at.tzinfo) <= proof.deadline:
+            proof.stage = "WINDOW_ENDED"
+            return 3
+        proof.stage = "GET_UPDATES"
     data = get_telegram_updates(
         config.telegram_bot_token,
         offset=last_update_id + 1 if last_update_id else None,
@@ -44161,26 +45284,63 @@ def _run_process_telegram_commands_locked(config: RuntimeConfig, repository: Sto
         max_retries=config.telegram_max_retries,
         retry_delay_seconds=config.telegram_retry_delay_seconds,
     )
-    updates = data.get("result", [])
-    if not updates:
-        print("No new Telegram commands.")
-        return 0
-
+    updates = data.get("result") if isinstance(data, dict) and data.get("ok") is True else None
+    if not isinstance(updates,list) or any(
+        not isinstance(item,dict) or type(item.get("update_id")) is not int or item["update_id"] < 1 for item in updates
+    ):
+        raise ValueError("Invalid Telegram getUpdates response")
+    if proof:
+        proof.polled_at = datetime.now(proof.started_at.tzinfo)
+        proof.update_count = len(updates)
+        proof.cursor_target = max([last_update_id, *(item["update_id"] for item in updates)])
+        if not proof.started_at <= proof.polled_at <= proof.deadline:
+            proof.stage = "WINDOW_ENDED"
+            return 3
+        proof.stage = "APPLY_UPDATES"
     with control_state_lock(state_path):
-        return _apply_telegram_updates_locked(config, repository, updates)
+        try:
+            if updates:
+                _apply_telegram_updates_locked(config, repository, updates, proof=proof)
+            else:
+                print("No new Telegram commands.")
+        finally:
+            if proof:
+                proof.cursor_durable = False
+                try:
+                    proof.cursor_after = load_control_state(state_path).last_update_id
+                    if not state_path.exists() and proof.cursor_target == 0:
+                        proof.cursor_durable = None
+                    else:
+                        proof.cursor_durable = state_path.is_file() and proof.cursor_after == proof.cursor_target
+                finally:
+                    # Do not replay an accepted or ambiguous reply if its cursor write was lost.
+                    if proof.reply_update_id is not None and (proof.cursor_after or 0) < proof.reply_update_id:
+                        repository.record_operation_event(_operation_event(
+                            config, component="telegram-command-loop", event_type="cursor-pending",
+                            business_date=proof.started_at.date(), status=proof.outcome.lower(),
+                            detail=str(proof.reply_update_id),
+                        ))
+        if proof:
+            if proof.cursor_durable is False:
+                proof.stage = "CURSOR_READBACK"
+                raise RuntimeError("Telegram cursor readback failed")
+            proof.outcome, proof.stage = "POLLED", "COMPLETE"
+    return 0
 
 
 def _apply_telegram_updates_locked(
     config: RuntimeConfig,
     repository: StockMonitorRepository,
     updates: list[dict],
+    *,
+    proof: _TelegramIteration | None = None,
 ) -> int:
     state = load_control_state(config.telegram_control_state_path)
     processed = 0
 
     def send_update_reply(update_id: int, text: str) -> str:
         try:
-            return send_telegram_message(
+            sent = send_telegram_message(
                 config.telegram_bot_token,
                 config.telegram_chat_id,
                 text,
@@ -44188,8 +45348,17 @@ def _apply_telegram_updates_locked(
                 max_retries=config.telegram_max_retries,
                 retry_delay_seconds=config.telegram_retry_delay_seconds,
             )
+            if proof:
+                proof.reply_update_id = update_id
+            return sent
         except Exception as exc:
+            if proof:
+                proof.stage = "SEND_REPLY"
             if _is_ambiguous_telegram_send_error(exc):
+                if proof:
+                    proof.outcome = "SEND_AMBIGUOUS"
+                    proof.reply_update_id = update_id
+                    proof.cursor_target = update_id
                 state.last_update_id = max(state.last_update_id, update_id)
                 save_control_state(config.telegram_control_state_path, state)
             raise
@@ -45333,15 +46502,117 @@ def _run_progress_manual_poll_recovery(
     started = time.perf_counter()
     repository.initialize()
     reports, inspection = fetch_reports(config, limit=limit, headless=True)
+    source_mode = str(getattr(inspection, "source_mode", "unknown") or "unknown")
+    source_incomplete = _report_source_incomplete(inspection)
     if not reports:
+        if not source_incomplete and source_mode == "naver_confirmed_empty":
+            existing_reports = repository.list_reports_for_business_date(now.date())
+            existing_summaries = repository.list_daily_summaries(now.date())
+            empty_confirmed = not existing_reports and not existing_summaries
+            repository.record_operation_event(_operation_event(
+                config,
+                component="poll",
+                event_type="manual-poll",
+                status="success" if empty_confirmed else "partial",
+                business_date=now.date(),
+                detail=(
+                    f"source=telegram-progress; source_mode={source_mode}; attempted=0; inserted=0; "
+                    f"api_pages_fetched={inspection.api_pages_fetched}; api_raw_item_count={len(inspection.api_items)}; "
+                    f"api_empty_response_confirmed=1; api_response_unverified=0; "
+                    f"empty_population_confirmed={int(empty_confirmed)}; "
+                    f"same_day_report_count={len(existing_reports)}; same_day_summary_count={len(existing_summaries)}"
+                ),
+            ))
+            return ProgressAutoRunResult(
+                title="오늘 리포트 수집",
+                summary="확인된 빈 응답으로 오늘 신규 리포트가 없음을 확인했습니다." if empty_confirmed
+                else "빈 응답이지만 기존 저장 행이 남아 있어 상태를 확인해야 합니다.",
+                elapsed_seconds=time.perf_counter() - started,
+                status="completed" if empty_confirmed else "blocked",
+            )
         return ProgressAutoRunResult(
             title="오늘 리포트 수집",
-            summary="파싱된 리포트가 없어 저장하지 않았습니다.",
+            summary=(
+                "미검증 또는 일부 수집 결과를 private 관측본으로 보존했으며 정식 저장은 보류했습니다."
+                if source_incomplete else "확인된 원본에서 파싱된 리포트가 없어 정식 저장을 보류했습니다."
+            ),
+            elapsed_seconds=time.perf_counter() - started,
+            status="blocked",
+        )
+
+    if _report_source_bounded_verified(inspection):
+        observation = _archive_partial_report_observation(config, reports, inspection, scheduled_run_at=now)
+        insert_result = repository.insert_reports(reports, queue_intraday_alerts=False)
+        ingest_clean = insert_result.rejected_count == 0 and not insert_result.warning_counts
+        repository.record_operation_event(_operation_event(
+            config,
+            component="poll",
+            event_type="manual-poll",
+            status="partial" if ingest_clean or insert_result.inserted else "failed",
+            business_date=now.date(),
+            detail=(
+                f"source=telegram-progress; source_mode={source_mode}; bounded_scope=verified_latest_n; "
+                f"attempted={insert_result.attempted}; inserted={insert_result.inserted}; rejected={insert_result.rejected_count}; "
+                f"warning_counts={json.dumps(dict(insert_result.warning_counts), separators=(',', ':'))}; "
+                "same_day_coverage=unknown; summary_rebuild=withheld; downstream=withheld; "
+                f"observation_archive={observation['status']}; observation_sha256={observation.get('sha256') or ''}; "
+                f"observation_file={observation.get('relative_file') or ''}"
+            ),
+        ))
+        return ProgressAutoRunResult(
+            title="오늘 리포트 수집",
+            summary=(
+                f"최신 {insert_result.inserted}건을 제한된 원본 범위에서 저장했습니다. "
+                "당일 전체성은 미확인이라 요약과 후속 작업을 보류했습니다."
+            ),
+            elapsed_seconds=time.perf_counter() - started,
+            status="blocked",
+        )
+
+    if source_incomplete:
+        observation = _archive_partial_report_observation(config, reports, inspection, scheduled_run_at=now)
+        repository.record_operation_event(_operation_event(
+            config,
+            component="poll",
+            event_type="manual-poll",
+            status="partial",
+            business_date=now.date(),
+            detail=(
+                f"source=telegram-progress; source_mode={source_mode}; attempted={len(reports)}; inserted=0; "
+                f"api_item_parse_errors={inspection.api_item_parse_error_count}; "
+                f"api_response_unverified={int(bool(getattr(inspection, 'api_response_unverified', False)))}; "
+                f"observation_archive={observation['status']}; observation_sha256={observation.get('sha256') or ''}; "
+                f"observation_file={observation.get('relative_file') or ''}; canonical_insert=withheld; downstream=withheld"
+            ),
+        ))
+        return ProgressAutoRunResult(
+            title="오늘 리포트 수집",
+            summary=f"일부 원본을 관측으로 보존했습니다. 정식 저장 보류 ({observation['status']}).",
             elapsed_seconds=time.perf_counter() - started,
             status="blocked",
         )
 
     insert_result = repository.insert_reports(reports, queue_intraday_alerts=False)
+    if insert_result.rejected_count or insert_result.warning_counts:
+        observation = _archive_partial_report_observation(config, reports, inspection, scheduled_run_at=now)
+        repository.record_operation_event(_operation_event(
+            config,
+            component="poll",
+            event_type="manual-poll",
+            status="partial" if insert_result.inserted else "failed",
+            business_date=now.date(),
+            detail=(
+                f"source=telegram-progress; attempted={insert_result.attempted}; inserted={insert_result.inserted}; "
+                f"rejected={insert_result.rejected_count}; warning_counts={json.dumps(dict(insert_result.warning_counts), separators=(',', ':'))}; "
+                f"observation_archive={observation['status']}; summary_rebuild=withheld; downstream=withheld"
+            ),
+        ))
+        return ProgressAutoRunResult(
+            title="오늘 리포트 수집",
+            summary="원본 검증에서 거절 또는 경고가 있어 요약과 후속 알림을 보류했습니다.",
+            elapsed_seconds=time.perf_counter() - started,
+            status="blocked",
+        )
     repository.record_operation_event(
         _operation_event(
             config,
@@ -45351,13 +46622,45 @@ def _run_progress_manual_poll_recovery(
             detail=(
                 "source=telegram-progress; "
                 f"attempted={insert_result.attempted}; inserted={insert_result.inserted}; "
-                f"api_item_parse_errors={inspection.api_item_parse_error_count}; intraday_batches=0"
+                f"api_item_parse_errors={inspection.api_item_parse_error_count}; intraday_batches=0; source_mode={source_mode}"
             ),
         )
     )
     rebuilt = []
     for business_date in sorted({report.business_date for report in reports}):
-        summaries = repository.rebuild_daily_summaries(business_date)
+        try:
+            summaries = repository.rebuild_daily_summaries(business_date)
+        except Exception as exc:
+            repository.record_operation_event(_operation_event(
+                config,
+                component="poll",
+                event_type="manual-poll",
+                status="failed",
+                business_date=business_date,
+                detail=f"source=telegram-progress; summary_rebuild=raised; error_type={type(exc).__name__}; downstream=withheld",
+            ))
+            return ProgressAutoRunResult(
+                title="오늘 리포트 수집",
+                summary=f"요약 생성이 실패했습니다 ({type(exc).__name__}). 알림과 뉴스 수집을 보류했습니다.",
+                elapsed_seconds=time.perf_counter() - started,
+                status="blocked",
+            )
+        rebuild_status = str(getattr(repository, "_last_summary_rebuild_status", "success") or "success")
+        if rebuild_status != "success":
+            repository.record_operation_event(_operation_event(
+                config,
+                component="poll",
+                event_type="manual-poll",
+                status="partial" if rebuild_status == "partial" else "failed",
+                business_date=business_date,
+                detail=f"source=telegram-progress; summary_rebuild={rebuild_status}; downstream=withheld",
+            ))
+            return ProgressAutoRunResult(
+                title="오늘 리포트 수집",
+                summary=f"요약이 {rebuild_status} 상태라 후속 알림과 뉴스 수집을 보류했습니다.",
+                elapsed_seconds=time.perf_counter() - started,
+                status="blocked",
+            )
         rebuilt.append((business_date, len(summaries)))
     latest_rebuilt = rebuilt[-1] if rebuilt else (now.date(), 0)
     duplicate_count = insert_result.attempted - insert_result.inserted

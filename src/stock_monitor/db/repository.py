@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import sqlite3
 import time
 from contextlib import contextmanager
@@ -56,11 +57,121 @@ from stock_monitor.models import (
     WorkerState,
     collapse_whitespace,
 )
-from stock_monitor.report_source_integrity import is_confirmed_fixture_market_snapshot, is_confirmed_fixture_report
+from stock_monitor.report_source_integrity import (
+    is_confirmed_fixture_market_snapshot,
+    is_confirmed_fixture_report,
+    validate_report_source,
+)
 from stock_monitor.summary import build_daily_summary_groups
 
 
 SQLITE_READ_CACHE_SIZE_PAGES = -32768
+SQLITE_WRITE_RETRY_TOTAL_SECONDS = 5.0
+SQLITE_WRITE_RETRY_INITIAL_BACKOFF_SECONDS = 0.05
+SQLITE_WRITE_RETRY_MAX_BACKOFF_SECONDS = 0.5
+SQLITE_WRITE_RETRY_BUSY_TIMEOUT_MS = 100
+
+
+def _sqlite_error_class(exc: sqlite3.Error) -> str:
+    error_code = getattr(exc, "sqlite_errorcode", None)
+    base_code = int(error_code) & 0xFF if isinstance(error_code, int) else None
+    if base_code == sqlite3.SQLITE_FULL or "disk is full" in str(exc).lower():
+        return "SQLITE_FULL"
+    if base_code == sqlite3.SQLITE_IOERR or "i/o error" in str(exc).lower():
+        return "SQLITE_IOERR"
+    if base_code == sqlite3.SQLITE_BUSY or "database is locked" in str(exc).lower() or "database is busy" in str(exc).lower():
+        return "SQLITE_BUSY"
+    if base_code == sqlite3.SQLITE_LOCKED or "database table is locked" in str(exc).lower():
+        return "SQLITE_LOCKED"
+    return str(getattr(exc, "sqlite_errorname", None) or type(exc).__name__)
+
+
+def _begin_immediate_with_bounded_retry(connection: sqlite3.Connection) -> int:
+    deadline = time.monotonic() + max(0.0, SQLITE_WRITE_RETRY_TOTAL_SECONDS)
+    backoff = SQLITE_WRITE_RETRY_INITIAL_BACKOFF_SECONDS
+    attempts = 0
+    last_error: sqlite3.OperationalError | None = None
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            if last_error is not None:
+                last_error.add_note("SQLite BEGIN IMMEDIATE bounded retry window exhausted; transaction body was not replayed.")
+                raise last_error
+            raise sqlite3.OperationalError("SQLite write admission window was not available.")
+        busy_timeout_ms = max(1, min(SQLITE_WRITE_RETRY_BUSY_TIMEOUT_MS, int(remaining * 1000)))
+        connection.execute(f"PRAGMA busy_timeout = {busy_timeout_ms}")
+        attempts += 1
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+            return attempts
+        except sqlite3.OperationalError as exc:
+            if _sqlite_error_class(exc) not in {"SQLITE_BUSY", "SQLITE_LOCKED"}:
+                raise
+            last_error = exc
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                exc.add_note("SQLite BEGIN IMMEDIATE bounded retry window exhausted; transaction body was not replayed.")
+                raise
+            time.sleep(min(backoff, remaining))
+            backoff = min(backoff * 2, SQLITE_WRITE_RETRY_MAX_BACKOFF_SECONDS)
+
+
+def _write_local_sqlite_failure_receipt(
+    db_path: Path,
+    *,
+    operation: str,
+    stage: str,
+    error: sqlite3.Error,
+    attempted_count: int,
+    business_date: date | None,
+    rollback_status: str = "not_needed",
+) -> dict[str, str | None]:
+    db_parent = Path(db_path).resolve().parent
+    data_root = db_parent if db_parent.name.lower() == "data" else db_parent / "data"
+    private_root = data_root / "private" / "sqlite-write-failures"
+    try:
+        if private_root.exists() and private_root.is_symlink():
+            return {"status": "failed", "failure_code": "private_root_symlink", "sha256": None, "relative_file": None}
+        private_root.mkdir(parents=True, exist_ok=True)
+        root = private_root.resolve()
+        if not root.is_relative_to(data_root.resolve()):
+            return {"status": "failed", "failure_code": "private_root_escape", "sha256": None, "relative_file": None}
+        error_class = _sqlite_error_class(error)
+        payload = {
+            "schema": "sqlite_write_failure_v1",
+            "operation": operation,
+            "stage": stage,
+            "recorded_at": datetime.now(ZoneInfo("Asia/Seoul")).isoformat(),
+            "business_date": business_date.isoformat() if business_date else None,
+            "attempted_count": max(0, attempted_count),
+            "error_class": error_class,
+            "sqlite_error_code": getattr(error, "sqlite_errorcode", None),
+            "rollback_status": rollback_status,
+            "retry_policy": "bounded_begin_only; no transaction-body replay",
+            "operator_action": "verify local lock, disk space, and filesystem health before an explicit rerun",
+        }
+        content = json.dumps(payload, ensure_ascii=True, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        digest = hashlib.sha256(content).hexdigest()
+        relative_file = f"{operation}/{payload['recorded_at'][:10]}/{digest}.json"
+        target = root / relative_file
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if not target.resolve().is_relative_to(root):
+            return {"status": "failed", "failure_code": "receipt_path_escape", "sha256": None, "relative_file": None}
+        descriptor = os.open(target, os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0), 0o600)
+        try:
+            with os.fdopen(descriptor, "wb") as handle:
+                handle.write(content)
+                handle.flush()
+                os.fsync(handle.fileno())
+            persisted = target.read_bytes()
+            if persisted != content or hashlib.sha256(persisted).hexdigest() != digest:
+                raise OSError("receipt_readback_mismatch")
+        except OSError:
+            target.unlink(missing_ok=True)
+            raise
+        return {"status": "stored", "failure_code": None, "sha256": digest, "relative_file": relative_file}
+    except OSError:
+        return {"status": "failed", "failure_code": "receipt_write_failed", "sha256": None, "relative_file": None}
 
 
 @dataclass(frozen=True)
@@ -69,6 +180,9 @@ class InsertResult:
     inserted: int
     inserted_reports: tuple[Report, ...] = ()
     intraday_batch_ids: tuple[str, ...] = ()
+    rejected_count: int = 0
+    rejection_counts: tuple[tuple[str, int], ...] = ()
+    warning_counts: tuple[tuple[str, int], ...] = ()
 
 
 class StockMonitorRepository:
@@ -644,67 +758,163 @@ class StockMonitorRepository:
         ]
 
     def insert_reports(self, reports: list[Report], *, queue_intraday_alerts: bool = False) -> InsertResult:
-        normalized = [report.with_identity() for report in reports]
-        if any(is_confirmed_fixture_report(report) for report in normalized):
-            raise RuntimeError("Report insert refused: confirmed test fixture in input")
+        normalized: list[Report] = []
+        rejected: dict[str, int] = {}
+        warnings: dict[str, int] = {}
+        rejected_rows = 0
+        for report in reports:
+            if not isinstance(report, Report):
+                rejected["invalid_report_object"] = rejected.get("invalid_report_object", 0) + 1
+                rejected_rows += 1
+                continue
+            try:
+                fixture_match = is_confirmed_fixture_report(report)
+            except (AttributeError, TypeError, ValueError):
+                rejected["invalid_report_object"] = rejected.get("invalid_report_object", 0) + 1
+                rejected_rows += 1
+                continue
+            if fixture_match:
+                rejected["confirmed_test_fixture"] = rejected.get("confirmed_test_fixture", 0) + 1
+                rejected_rows += 1
+                continue
+            try:
+                validation = validate_report_source(report, timezone=self.timezone)
+            except (AttributeError, TypeError, ValueError):
+                rejected["invalid_report_object"] = rejected.get("invalid_report_object", 0) + 1
+                rejected_rows += 1
+                continue
+            if not validation.accepted:
+                rejected_rows += 1
+                for reason in validation.reasons:
+                    rejected[reason] = rejected.get(reason, 0) + 1
+                continue
+            for warning in validation.warnings:
+                warnings[warning] = warnings.get(warning, 0) + 1
+            normalized.append(report.with_identity())
         inserted = 0
         inserted_reports: list[Report] = []
         intraday_batch_ids: list[str] = []
         reports_by_business_date: dict[date, list[Report]] = {}
+        queue_alerts = queue_intraday_alerts and not rejected_rows and not warnings
         with self.connect() as connection:
-            with connection:
-                for report in normalized:
-                    cursor = connection.execute(
-                        """
-                        INSERT OR IGNORE INTO reports (
-                            identity_key,
-                            stock_name,
-                            stock_code,
-                            title,
-                            broker_name,
-                            published_at,
-                            business_date,
-                            target_price_raw,
-                            target_price_value,
-                            opinion_raw,
-                            opinion_normalized,
-                            collected_at,
-                            source_url,
-                            source_id
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        """,
-                        (
-                            report.identity_key,
-                            report.stock_name,
-                            report.stock_code,
-                            report.title,
-                            report.broker_name,
-                            report.published_at.isoformat(),
-                            report.business_date.isoformat(),
-                            report.target_price_raw,
-                            report.target_price_value,
-                            report.opinion_raw,
-                            report.opinion_normalized,
-                            report.collected_at.isoformat(),
-                            report.source_url,
-                            report.source_id,
-                        ),
-                    )
-                    inserted += cursor.rowcount
-                    if cursor.rowcount:
-                        inserted_reports.append(report)
-                        if queue_intraday_alerts:
-                            reports_by_business_date.setdefault(report.business_date, []).append(report)
-                if queue_intraday_alerts:
-                    for business_date, batch_reports in sorted(reports_by_business_date.items()):
-                        intraday_batch_ids.append(
-                            self._create_intraday_alert_batch(connection, business_date, batch_reports)
+            transaction_stage = "begin"
+            try:
+                _begin_immediate_with_bounded_retry(connection)
+                transaction_stage = "write"
+                with connection:
+                    for report in normalized:
+                        cursor = connection.execute(
+                            """
+                            INSERT OR IGNORE INTO reports (
+                                identity_key,
+                                stock_name,
+                                stock_code,
+                                title,
+                                broker_name,
+                                published_at,
+                                business_date,
+                                target_price_raw,
+                                target_price_value,
+                                opinion_raw,
+                                opinion_normalized,
+                                collected_at,
+                                source_url,
+                                source_id
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (
+                                report.identity_key,
+                                report.stock_name,
+                                report.stock_code,
+                                report.title,
+                                report.broker_name,
+                                report.published_at.isoformat(),
+                                report.business_date.isoformat(),
+                                report.target_price_raw,
+                                report.target_price_value,
+                                report.opinion_raw,
+                                report.opinion_normalized,
+                                report.collected_at.isoformat(),
+                                report.source_url,
+                                report.source_id,
+                            ),
                         )
+                        inserted += cursor.rowcount
+                        if cursor.rowcount:
+                            inserted_reports.append(report)
+                            if queue_alerts:
+                                reports_by_business_date.setdefault(report.business_date, []).append(report)
+                    if queue_alerts:
+                        for business_date, batch_reports in sorted(reports_by_business_date.items()):
+                            intraday_batch_ids.append(
+                                self._create_intraday_alert_batch(connection, business_date, batch_reports)
+                            )
+                    if rejected_rows or warnings:
+                        candidate_dates = {
+                            report.business_date.isoformat()
+                            for report in reports
+                            if isinstance(report, Report) and isinstance(report.business_date, date)
+                        }
+                        event_date = candidate_dates.pop() if len(candidate_dates) == 1 else None
+                        connection.execute(
+                            """
+                            INSERT INTO operation_events (
+                                event_time, component, event_type, status, business_date, detail
+                            ) VALUES (?, ?, ?, ?, ?, ?)
+                            """,
+                            (
+                                datetime.now(ZoneInfo(self.timezone)).isoformat(),
+                                "report-ingest",
+                                "insert-validation",
+                                "partial" if normalized else "failed",
+                                event_date,
+                                "attempted=" + str(len(reports))
+                                + "; accepted=" + str(len(normalized))
+                                + "; rejected=" + str(rejected_rows)
+                                + "; rejection_counts=" + json.dumps(dict(sorted(rejected.items())), separators=(",", ":"))
+                                + "; warning_counts=" + json.dumps(dict(sorted(warnings.items())), separators=(",", ":")),
+                            ),
+                        )
+                    transaction_stage = "commit"
+            except sqlite3.Error as exc:
+                # The connection context has already rolled back a begun transaction on
+                # a body/commit exception.  Only a failed BEGIN needs no rollback.
+                rollback_status = "rolled_back" if transaction_stage != "begin" and not connection.in_transaction else "not_needed"
+                if connection.in_transaction:
+                    try:
+                        connection.rollback()
+                        rollback_status = "rolled_back"
+                    except sqlite3.Error:
+                        rollback_status = "failed"
+                        try:
+                            exc.add_note("SQLite rollback after a failed report insert also failed; manual integrity check is required.")
+                        except AttributeError:
+                            pass
+                receipt = _write_local_sqlite_failure_receipt(
+                    self.db_path,
+                    operation="insert_reports",
+                    stage=transaction_stage,
+                    error=exc,
+                    attempted_count=len(reports),
+                    business_date=next(iter({report.business_date for report in reports if isinstance(report, Report)}), None),
+                    rollback_status=rollback_status,
+                )
+                try:
+                    exc.add_note(
+                        f"local_failure_receipt={receipt.get('status')};sha256={receipt.get('sha256') or '-'};"
+                        f"file={receipt.get('relative_file') or '-'};code={receipt.get('failure_code') or '-'}"
+                    )
+                except AttributeError:
+                    pass
+                raise
         return InsertResult(
-            attempted=len(normalized),
+            attempted=len(reports),
             inserted=inserted,
             inserted_reports=tuple(inserted_reports),
             intraday_batch_ids=tuple(intraday_batch_ids),
+            rejected_count=rejected_rows,
+            rejection_counts=tuple(sorted(rejected.items())),
+            warning_counts=tuple(sorted(warnings.items())),
         )
 
     def list_reports_for_business_date(self, business_date: date) -> list[Report]:
@@ -766,33 +976,157 @@ class StockMonitorRepository:
         return [self._row_to_report(row) for row in rows]
 
     def rebuild_daily_summaries(self, business_date: date) -> list[DailyStockSummary]:
-        with self.connect() as connection, connection:
-            connection.execute("BEGIN IMMEDIATE")
-            date_key = business_date.isoformat()
-            reports = self._list_reports_for_business_date(connection, business_date)
-            if any(is_confirmed_fixture_report(report) for report in reports):
-                raise RuntimeError(
-                    f"Report publication refused for {date_key}: confirmed test fixture in stored reports"
-                )
-            published_at = datetime.now(ZoneInfo(self.timezone))
-            groups = build_daily_summary_groups(reports, timezone=self.timezone, generated_at=published_at)
-            summaries = [summary for summary, _ in groups]
-            previous_generation = connection.execute(
-                "SELECT 1 FROM report_membership_days WHERE business_date = ?", (date_key,)
-            ).fetchone()
-            if not reports or previous_generation is None:
-                previous_summaries = self._list_daily_summaries(connection, business_date)
-                current_counts = {
-                    self._report_summary_group_key(summary): summary.mention_count
-                    for summary in summaries
-                }
-                # Keep older aggregates when the surviving raw rows cannot cover a stored group.
-                if any(
-                    current_counts.get(self._report_summary_group_key(summary), 0) < summary.mention_count
-                    for summary in previous_summaries
-                ):
+        self._last_summary_rebuild_status = "running"
+        attempted_count = 0
+        transaction_stage = "begin"
+        with self.connect() as connection:
+            try:
+                _begin_immediate_with_bounded_retry(connection)
+                transaction_stage = "write"
+                date_key = business_date.isoformat()
+                reports = self._list_reports_for_business_date(connection, business_date)
+                attempted_count = len(reports)
+                if any(is_confirmed_fixture_report(report) for report in reports):
+                    previous_summaries = self._list_daily_summaries(connection, business_date)
+                    connection.execute(
+                        """
+                        INSERT INTO operation_events (
+                            event_time, component, event_type, status, business_date, detail
+                        ) VALUES (?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            datetime.now(ZoneInfo(self.timezone)).isoformat(),
+                            "report-summary",
+                            "rebuild",
+                            "partial" if previous_summaries else "failed",
+                            date_key,
+                            f"summary_rebuild=withheld; reason=confirmed_test_fixture; preserved_summaries={len(previous_summaries)}",
+                        ),
+                    )
+                    self._last_summary_rebuild_status = "partial" if previous_summaries else "failed"
+                    transaction_stage = "commit"
+                    connection.commit()
                     return previous_summaries
-            self._publish_daily_report_groups(connection, business_date, groups, published_at)
+                published_at = datetime.now(ZoneInfo(self.timezone))
+                validations = [validate_report_source(report, timezone=self.timezone) for report in reports]
+                invalid_rows = [validation for validation in validations if not validation.accepted]
+                if invalid_rows:
+                    previous_summaries = self._list_daily_summaries(connection, business_date)
+                    rejection_counts: dict[str, int] = {}
+                    for validation in invalid_rows:
+                        for reason in validation.reasons:
+                            rejection_counts[reason] = rejection_counts.get(reason, 0) + 1
+                    connection.execute(
+                        """
+                        INSERT INTO operation_events (
+                            event_time, component, event_type, status, business_date, detail
+                        ) VALUES (?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            published_at.isoformat(),
+                            "report-summary",
+                            "rebuild",
+                            "partial" if previous_summaries else "failed",
+                            date_key,
+                            f"summary_rebuild=withheld; untrusted_source_rows={len(invalid_rows)}; "
+                            + "rejection_counts=" + json.dumps(dict(sorted(rejection_counts.items())), separators=(",", ":"))
+                            + f"; preserved_summaries={len(previous_summaries)}",
+                        ),
+                    )
+                    self._last_summary_rebuild_status = "partial" if previous_summaries else "failed"
+                    transaction_stage = "commit"
+                    connection.commit()
+                    return previous_summaries
+                source_warnings: dict[str, int] = {}
+                for validation in validations:
+                    for warning in validation.warnings:
+                        source_warnings[warning] = source_warnings.get(warning, 0) + 1
+                groups = build_daily_summary_groups(reports, timezone=self.timezone, generated_at=published_at)
+                summaries = [summary for summary, _ in groups]
+                previous_summaries = self._list_daily_summaries(connection, business_date)
+                if previous_summaries:
+                    current_counts: dict[tuple[str, str], int] = {}
+                    for summary, _ in groups:
+                        key = self._report_summary_group_key(summary)
+                        current_counts[key] = summary.mention_count
+                    reduction_groups: list[str] = []
+                    for summary in previous_summaries:
+                        key = self._report_summary_group_key(summary)
+                        if current_counts.get(key, 0) < summary.mention_count:
+                            reduction_groups.append(summary.stock_code or summary.stock_name)
+                    if reduction_groups:
+                        connection.execute(
+                            """
+                            INSERT INTO operation_events (
+                                event_time, component, event_type, status, business_date, detail
+                            ) VALUES (?, ?, ?, ?, ?, ?)
+                            """,
+                            (
+                                published_at.isoformat(),
+                                "report-summary",
+                                "rebuild",
+                                "partial",
+                                date_key,
+                                "summary_rebuild=withheld; reason=source_reduction; "
+                                + f"preserved_summaries={len(previous_summaries)}; "
+                                + "reduced_groups=" + json.dumps(sorted(set(reduction_groups)), ensure_ascii=False, separators=(",", ":")),
+                            ),
+                        )
+                        self._last_summary_rebuild_status = "partial"
+                        transaction_stage = "commit"
+                        connection.commit()
+                        return previous_summaries
+                if source_warnings:
+                    connection.execute(
+                        """
+                        INSERT INTO operation_events (
+                            event_time, component, event_type, status, business_date, detail
+                        ) VALUES (?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            published_at.isoformat(),
+                            "report-summary",
+                            "rebuild-source-quality",
+                            "partial",
+                            date_key,
+                            "summary_rebuild=completed_with_source_warnings; warning_counts="
+                            + json.dumps(dict(sorted(source_warnings.items())), separators=(",", ":")),
+                        ),
+                    )
+                self._publish_daily_report_groups(connection, business_date, groups, published_at)
+                self._last_summary_rebuild_status = "success_with_warnings" if source_warnings else "success"
+                transaction_stage = "commit"
+                connection.commit()
+            except sqlite3.Error as exc:
+                rollback_status = "not_needed"
+                if connection.in_transaction:
+                    try:
+                        connection.rollback()
+                        rollback_status = "rolled_back"
+                    except sqlite3.Error:
+                        rollback_status = "failed"
+                        try:
+                            exc.add_note("SQLite rollback after a failed summary rebuild also failed; manual integrity check is required.")
+                        except AttributeError:
+                            pass
+                self._last_summary_rebuild_status = "failed"
+                receipt = _write_local_sqlite_failure_receipt(
+                    self.db_path,
+                    operation="rebuild_daily_summaries",
+                    stage=transaction_stage,
+                    error=exc,
+                    attempted_count=attempted_count,
+                    business_date=business_date,
+                    rollback_status=rollback_status,
+                )
+                try:
+                    exc.add_note(
+                        f"local_failure_receipt={receipt.get('status')};sha256={receipt.get('sha256') or '-'};"
+                        f"file={receipt.get('relative_file') or '-'};code={receipt.get('failure_code') or '-'}"
+                    )
+                except AttributeError:
+                    pass
+                raise
         return summaries
 
     @staticmethod
@@ -1821,16 +2155,19 @@ class StockMonitorRepository:
                     ),
                 )
 
-    def list_recent_operation_events(self, *, limit: int = 20) -> list[OperationEvent]:
+    def list_recent_operation_events(
+        self, *, limit: int = 20, exclude_command_iterations: bool = False,
+    ) -> list[OperationEvent]:
         with self.connect() as connection:
             rows = connection.execute(
                 """
                 SELECT event_time, component, event_type, status, business_date, detail
                 FROM operation_events
+                WHERE NOT (? AND component = 'telegram-command-loop' AND event_type = 'iteration')
                 ORDER BY event_time DESC, id DESC
                 LIMIT ?
                 """,
-                (limit,),
+                (exclude_command_iterations, limit),
             ).fetchall()
         return [
             OperationEvent(

@@ -184,8 +184,6 @@ class RuntimeConfig:
     telegram_retry_delay_seconds: float
     telegram_bot_token: str | None
     telegram_chat_id: str | None
-    krx_auth_key: str | None
-    krx_base_url: str
     krx_data_market_base_url: str
     krx_data_market_login_id: str | None
     krx_data_market_login_password: str | None
@@ -198,6 +196,7 @@ class RuntimeConfig:
         *,
         db_path: Path | None = None,
         headless: bool | None = None,
+        load_dotenv: bool = True,
     ) -> "RuntimeConfig":
         workspace = _test_workspace()
         default_root = workspace / "runtime" if workspace is not None else Path(__file__).resolve().parents[2]
@@ -206,7 +205,7 @@ class RuntimeConfig:
             project_root = project_root.resolve()
             if not project_root.is_relative_to(workspace):
                 project_root = default_root
-        env = _merged_env(project_root / ".env")
+        env = _merged_env(project_root / ".env") if load_dotenv else dict(os.environ)
         data_dir = project_root / "data"
         env_db_path = env.get("STOCK_MONITOR_DB_PATH")
         resolved_db_path = db_path or (Path(env_db_path) if env_db_path else data_dir / "stock_monitor.db")
@@ -264,8 +263,6 @@ class RuntimeConfig:
             telegram_retry_delay_seconds=float(env.get("STOCK_MONITOR_TELEGRAM_RETRY_DELAY_SECONDS", "2")),
             telegram_bot_token=env.get("STOCK_MONITOR_TELEGRAM_BOT_TOKEN"),
             telegram_chat_id=env.get("STOCK_MONITOR_TELEGRAM_CHAT_ID"),
-            krx_auth_key=env.get("STOCK_MONITOR_KRX_AUTH_KEY"),
-            krx_base_url=env.get("STOCK_MONITOR_KRX_BASE_URL", "https://data-dbg.krx.co.kr").rstrip("/"),
             krx_data_market_base_url=env.get(
                 "STOCK_MONITOR_KRX_DATA_MARKET_BASE_URL",
                 "https://data.krx.co.kr",

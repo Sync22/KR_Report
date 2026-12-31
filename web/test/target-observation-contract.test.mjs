@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { readFileSync, existsSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -37,7 +37,8 @@ test("shared Python and Next target observation contract fixtures", () => {
 });
 
 test("Python and Next return the same complete contract for shared fixtures", () => {
-  const python = spawnSync(resolve(root, ".venv/Scripts/python.exe"), ["-c", String.raw`
+  const localPython=resolve(root, ".venv/Scripts/python.exe");
+  const python = spawnSync(existsSync(localPython) ? localPython : "python", ["-c", String.raw`
 import json, sys
 from stock_monitor.analysis.target_observation import evaluate_target_observation
 fixture = json.load(open(sys.argv[1], encoding="utf-8"))
@@ -47,7 +48,7 @@ print(json.dumps([evaluate_target_observation(case["input"]) for case in fixture
     encoding: "utf8",
     env: { ...process.env, PYTHONPATH: resolve(root, "src"), PYTHONDONTWRITEBYTECODE: "1" },
   });
-  assert.equal(python.status, 0, python.stderr);
+  assert.equal(python.status, 0, python.stderr || python.error?.message);
   const pythonResults = JSON.parse(python.stdout);
   const nextResults = fixture.cases.map((item) => evaluateTargetObservation(item.input));
   assert.deepEqual(nextResults, pythonResults);

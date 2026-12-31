@@ -1,4 +1,5 @@
 import "server-only";
+import {newsCollectionStatus,collectionLabel,collectionReason,type NewsCollectionReceiptRun} from "./daily-news-observation.ts";
 
 import { readFileSync } from "node:fs";
 import type { DatabaseSync } from "node:sqlite";
@@ -683,11 +684,11 @@ function eventTypes(value: unknown): string[] {
   }
 }
 
-function newsRows(database: DatabaseSync, businessDate: string, stockCode: string, stockName: string | null): { rows: NewsRow[]; matchingRuns: boolean } {
+function newsRows(database: DatabaseSync, businessDate: string, stockCode: string, stockName: string | null): { rows: NewsRow[]; matchingRuns: (NewsCollectionReceiptRun & {run_id:string;stock_code:string|null;stock_name:string|null})[] } {
   const runs = database.prepare(`
-    SELECT run_id, stock_code, stock_name FROM news_intelligence_runs
+    SELECT run_id, target_date, stock_code, stock_name, parsed_count, matched_count, warnings_json FROM news_intelligence_runs
     WHERE target_date = ? ORDER BY created_at DESC, run_id DESC LIMIT 100
-  `).all(businessDate) as unknown as { run_id: string; stock_code: string | null; stock_name: string | null }[];
+  `).all(businessDate) as unknown as (NewsCollectionReceiptRun & {run_id:string;stock_code:string|null;stock_name:string|null})[];
   const normalizedName = normalizeNewsIdentity(stockName);
   const matching = runs.filter((run) => run.stock_code === stockCode || (!!normalizedName && normalizeNewsIdentity(run.stock_name) === normalizedName));
   const rows: NewsRow[] = [];
@@ -719,7 +720,7 @@ function newsRows(database: DatabaseSync, businessDate: string, stockCode: strin
     if (!old || compareDateTimes(row.created_at, old.created_at) > 0 ||
       (compareDateTimes(row.created_at, old.created_at) === 0 && compareText(row.run_id, old.run_id) > 0)) latest.set(key, row);
   }
-  return { rows: [...latest.values()], matchingRuns: matching.length > 0 };
+  return { rows: [...latest.values()], matchingRuns: matching };
 }
 
 function cautionNews(row: NewsRow): boolean {
@@ -819,7 +820,14 @@ function emptyNewsBadge(collected: boolean): Record<string, unknown> {
 function newsObservationDetail(database: DatabaseSync, businessDate: string, stockCode: string, stockName: string | null): Record<string, unknown> {
   const { rows, matchingRuns } = newsRows(database, businessDate, stockCode, stockName);
   if (!rows.length) {
-    const badge = emptyNewsBadge(matchingRuns);
+    const badge = emptyNewsBadge(matchingRuns.length > 0);
+    if(matchingRuns.length){
+      const status=newsCollectionStatus(matchingRuns[0], stockCode);
+      if(status!=="no_match"){
+        const label=collectionLabel(status),reason=collectionReason(status);
+        Object.assign(badge,{display_label:label,reason,connection_label:label,connection_reason:reason});
+      }
+    }
     return {
       source: "stored_news_intelligence_observation",
       read_only: true,

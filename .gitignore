@@ -134,3 +134,7 @@ paper_forward_settings.json
 paper_forward_settings.local.json
 forward.json
 access_code.json
+
+# Local-only release authority and private operational exports (never public)
+.local-private/
+ops/local/

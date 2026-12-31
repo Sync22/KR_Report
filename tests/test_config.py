@@ -70,8 +70,9 @@ def test_runtime_config_defaults_include_market_window_and_2024_to_2026_holidays
     assert config.notification_default_limit == 7
     assert config.daily_summary_min_mention_count == 2
     assert config.daily_summary_require_target_price is True
-    assert config.krx_auth_key is None
-    assert config.krx_base_url == "https://data-dbg.krx.co.kr"
+    # Retired AUTH_KEY OpenAPI configuration must not exist.
+    assert not hasattr(config, "krx_auth_key")
+    assert not hasattr(config, "krx_base_url")
     assert config.krx_data_market_base_url == "https://data.krx.co.kr"
     assert config.krx_data_market_login_id is None
     assert config.krx_data_market_login_password is None

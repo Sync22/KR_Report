@@ -54,7 +54,7 @@ const scenarios = [
 const pythonFixture = String.raw`
 import json
 import sys
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 
 from stock_monitor.cli import (
@@ -154,6 +154,8 @@ def project(scenario):
         summaries=summaries,
         priority_stock_codes=scenario["candidate_codes"],
     )
+    current=datetime.fromisoformat("2026-05-10T12:00:00+09:00")
+    capture_state = _web_view_toss_capture_state(repository,business_date,include_event_time=True)
     result = _build_web_view_source_freshness_summary(
         business_date=business_date,
         report_count=scenario["report_count"],
@@ -168,10 +170,12 @@ def project(scenario):
         ),
         toss_openapi_ready=scenario["ready"],
         investor_flow_item=investor_flow_item,
+        repository=repository,
+        capture_state=capture_state,
+        now=current,
     )
-    capture_state = _web_view_toss_capture_state(repository, business_date)
     toss_market_item = next(item for item in result["items"] if item["key"] == "toss_market")
-    _apply_toss_capture_state_to_freshness_item(toss_market_item, capture_state)
+    _apply_toss_capture_state_to_freshness_item(toss_market_item, capture_state, now=current)
     return result
 
 print(json.dumps({scenario["id"]: project(scenario) for scenario in json.loads(sys.argv[2])}, ensure_ascii=False, separators=(",", ":")))
@@ -211,6 +215,7 @@ test("daily source freshness matches Python while reading the caller's read-only
           reportCount: scenario.report_count,
           candidateStockCodes: scenario.candidate_codes,
           tossOpenApiReady: scenario.ready,
+          now:new Date("2026-05-10T12:00:00+09:00"),
         }),
       ]));
       assert.deepEqual(actualById, expectedById);
